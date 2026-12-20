@@ -1,0 +1,163 @@
+name: Sync upstream
+
+# 把上游 AmazingAmbudance/HearthPilot 的更新同步到本 fork。
+# - 上游所有分支都会检查：能快进就快进，能干净合并就自动合并到 fork 的分支；
+# - 与本地改动冲突时，不强行覆盖，而是推送 upstream-sync/<branch> 分支并开/更新一个
+#   带 `upstream-sync` 标签的 PR（GitHub 会显示冲突文件），等适配后再合并；
+# - 上游新增的分支会被创建到 fork；上游标签也会同步。
+on:
+  schedule:
+    - cron: "23 */6 * * *" # 每 6 小时检查一次（UTC）
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  UPSTREAM: AmazingAmbudance/HearthPilot
+  SYNC_LABEL: upstream-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git and fetch branches
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --prune --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch --prune --no-tags upstream '+refs/heads/*:refs/remotes/upstream/*'
+
+      - name: Sync branches from upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          SUMMARY="${RUNNER_TEMP}/summary.md"
+          : > "${SUMMARY}"
+
+          # 确保标签存在，PR 才能带上
+          gh label create "${SYNC_LABEL}" -R "${GITHUB_REPOSITORY}" \
+            --color 1D76DB --description "上游同步有冲突，需要适配后合并" >/dev/null 2>&1 || true
+
+          FAILED=0
+
+          while IFS= read -r b; do
+            up="refs/remotes/upstream/${b}"
+            echo "=== ${b} ==="
+
+            # 上游新增的分支：直接创建到 fork
+            if ! git show-ref --verify --quiet "refs/remotes/origin/${b}"; then
+              if git push origin "${up}:refs/heads/${b}"; then
+                echo "created new branch ${b}"
+                echo "- \`${b}\`: 新建分支（跟随上游）" >> "${SUMMARY}"
+              else
+                echo "::error::failed to create branch ${b}"
+                FAILED=1
+              fi
+              continue
+            fi
+
+            git checkout --quiet -B "${b}" "refs/remotes/origin/${b}"
+
+            # 上游没有新提交（fork 已包含或领先）
+            if git merge-base --is-ancestor "${up}" "refs/remotes/origin/${b}"; then
+              echo "${b}: already up to date (or fork is ahead)"
+              continue
+            fi
+
+            NEW_COMMITS="$(git log --oneline --no-decorate "refs/remotes/origin/${b}..${up}")"
+            echo "new upstream commits on ${b}:"
+            echo "${NEW_COMMITS}"
+
+            # 1) fork 分支没有本地改动：直接快进
+            if git merge --ff-only "${up}" >/dev/null 2>&1; then
+              if git push origin "HEAD:refs/heads/${b}"; then
+                echo "${b}: fast-forwarded"
+                echo "- \`${b}\`: 快进到上游最新" >> "${SUMMARY}"
+              else
+                echo "::error::failed to push fast-forward for ${b}"
+                FAILED=1
+              fi
+              continue
+            fi
+
+            # 2) 有本地改动但能干净合并：自动合并并推送
+            if git merge --no-edit -m "chore(sync): merge upstream ${UPSTREAM}@${b}" "${up}" >/dev/null 2>&1; then
+              if git push origin "HEAD:refs/heads/${b}"; then
+                echo "${b}: merged upstream cleanly"
+                echo "- \`${b}\`: 自动合并上游更新（无冲突）" >> "${SUMMARY}"
+              else
+                echo "::error::failed to push merge for ${b}"
+                FAILED=1
+              fi
+              continue
+            fi
+
+            # 3) 冲突：放弃本地合并，推送 upstream-sync/<branch>（指向上游最新）并开 PR
+            echo "::warning::conflict on ${b}; opening/updating sync PR"
+            CONFLICT_FILES="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort || true
+
+            SYNC_BRANCH="upstream-sync/${b}"
+            git push --force origin "${up}:refs/heads/${SYNC_BRANCH}"
+
+            BODY="${RUNNER_TEMP}/pr-body-$(echo "${b}" | tr '/' '_').md"
+            {
+              echo "上游 \`${b}\` 有新的更新，但与本 fork 的改动冲突，自动合并失败，需要适配后合并。"
+              echo
+              echo "### 上游新提交"
+              echo '```'
+              echo "${NEW_COMMITS}"
+              echo '```'
+              echo "### 冲突文件"
+              echo '```'
+              echo "${CONFLICT_FILES}"
+              echo '```'
+              echo "### 下一步"
+              echo "- 在本 PR 中解决冲突（或让机器人适配后提交到 \`${SYNC_BRANCH}\`），检查通过后合并。"
+              echo "- 下次上游再有更新且仍冲突时，此分支和 PR 会被自动更新。"
+            } > "${BODY}"
+
+            TITLE="chore(sync): 上游 ${b} 更新需要适配"
+            EXISTING="$(gh pr list -R "${GITHUB_REPOSITORY}" --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "${EXISTING}" ]; then
+              gh pr edit "${EXISTING}" -R "${GITHUB_REPOSITORY}" --title "${TITLE}" --body-file "${BODY}" >/dev/null
+              echo "${b}: updated existing sync PR #${EXISTING}"
+              echo "- \`${b}\`: 有冲突，已更新同步 PR #${EXISTING}" >> "${SUMMARY}"
+            else
+              gh pr create -R "${GITHUB_REPOSITORY}" --base "${b}" --head "${SYNC_BRANCH}" \
+                --title "${TITLE}" --body-file "${BODY}" --label "${SYNC_LABEL}" >/dev/null
+              echo "${b}: opened sync PR"
+              echo "- \`${b}\`: 有冲突，已开同步 PR" >> "${SUMMARY}"
+            fi
+            NEEDS_ATTENTION=1
+          done < <(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/upstream)
+
+          # 同步标签（已存在的标签不动，新标签推送过去）
+          git fetch --no-tags upstream '+refs/tags/*:refs/tags/*' >/dev/null 2>&1 || true
+          git push origin --tags >/dev/null 2>&1 || echo "tags push skipped or failed (non-fatal)"
+
+          if [ -s "${SUMMARY}" ]; then
+            {
+              echo "## 上游同步结果"
+              cat "${SUMMARY}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "## 上游同步结果" >> "${GITHUB_STEP_SUMMARY}"
+            echo "所有分支已是最新，无更新。" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${FAILED}" -ne 0 ]; then
+            echo "::error::one or more push operations failed"
+            exit 1
+          fi
