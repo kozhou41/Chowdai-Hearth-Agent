@@ -132,3 +132,13 @@ python exp/eval_autostone.py --analyze-only data/paired.jsonl
 ## 友情链接
 
 - [LINUX DO](https://linux.do/) — 新的理想型社区，真诚、友善、团结、专业的技术交流社区。
+
+## Star History
+
+<a href="https://www.star-history.com/#AmazingAmbudance/HearthPilot&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date" />
+ </picture>
+</a>

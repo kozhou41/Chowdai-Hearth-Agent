@@ -132,3 +132,13 @@ Thanks to KeyStarr/SoloStone and the HearthSim SabberStone and HearthDb contribu
 ## Community Links
 
 - [LINUX DO](https://linux.do/) — An open, friendly, and technical developer community.
+
+## Star History
+
+<a href="https://www.star-history.com/#AmazingAmbudance/HearthPilot&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=AmazingAmbudance/HearthPilot&type=Date" />
+ </picture>
+</a>
