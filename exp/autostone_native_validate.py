@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
 import sys
 import sysconfig
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 
 _SOURCE = Path(__file__).resolve().with_suffix(".c")
 _CACHE = _SOURCE.parent / "__pycache__"
-_MODULE = "_autostone_native_validate_v3"
+_MODULE = "_autostone_native_validate_v6"
 _GCC = Path("gcc")
 
 
@@ -30,9 +31,16 @@ def _artifact():
 def _load():
     path = _artifact()
     try:
-        if path is None or path.resolve() != path or not path.is_file():
+        if path is None:
             return None
-        spec = importlib.util.spec_from_file_location(_MODULE, path)
+        for module_name in (_MODULE, "_autostone_native_validate_v5", "_autostone_native_validate_v4"):
+            candidate = path.with_name(path.name.replace(_MODULE, module_name))
+            if candidate.is_file():
+                path = candidate
+                break
+        if path.resolve() != path or not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(module_name, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         if callable(module.try_validate) and callable(module.try_pack):
@@ -48,9 +56,24 @@ def _supported_config(cfg):
             or type(cfg) is getattr(sys.modules.get("train_autostone"), "AutoConfig", None))
 
 
+def decode_slim(payload, offset, count, policy, cfg, vocab_size, slot_count=256):
+    """Decode a snapshot into immutable row spans. Older builds use FrameReader."""
+    if (not hasattr(_native, "decode_slim") or not _supported_config(cfg)
+            or getattr(cfg, "comp_role_vocab", 8) != 8):
+        return NotImplemented
+    try:
+        return _native.decode_slim(payload, offset, count, policy, cfg.dense_dim, cfg.tok_attr_dim,
+                                   cfg.max_comp, vocab_size, slot_count)
+    except ValueError as exc:
+        # The Python reader folds role 8 before validating, but still rejects larger indices.
+        if str(exc) != "Invalid token component role":
+            raise
+        return NotImplemented
+
+
 def try_validate(rows, cfg, vocab_size, policy, slot_count=256):
     """Return True after validating raw wire rows, or NotImplemented for fallback."""
-    if _native is None or not _supported_config(cfg):
+    if _native is None or not _supported_config(cfg) or getattr(cfg, "comp_role_vocab", 8) != 8:
         return NotImplemented
     try:
         dense, attrs, comp, event_types = cfg.dense_dim, cfg.tok_attr_dim, cfg.max_comp, cfg.ev_type_vocab
@@ -72,6 +95,12 @@ def try_pack(rows, cfg, shape, host_bytes, views):
     return _native.try_pack(rows, shape, host_bytes, views, dense, attrs, comp)
 
 
+def try_gather(columns, shape, host_bytes, views, indices):
+    if not hasattr(_native, "try_gather"):
+        return NotImplemented
+    return _native.try_gather(columns, shape, host_bytes, views, indices)
+
+
 def _build():
     path = _artifact()
     if path is None:
@@ -87,10 +116,15 @@ def _build():
     _CACHE.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="autostone-build-", dir=_CACHE) as temp:
         output = Path(temp) / path.name
-        subprocess.run([
-            str(_GCC), "-std=c11", "-O3", "-Wall", "-Wextra", "-shared", "-static",
-            "-I", include, "-I", np.get_include(), str(_SOURCE), str(lib), "-o", str(output),
-        ], check=True)
+        if which(str(_GCC)):
+            command = [str(_GCC), "-std=c11", "-O3", "-Wall", "-Wextra", "-shared", "-static",
+                       "-I", include, "-I", np.get_include(), str(_SOURCE), str(lib), "-o", str(output)]
+        elif which("cl"):
+            command = ["cl", "/nologo", "/LD", "/O2", "/MD", "/std:c11", "/I", include,
+                       "/I", np.get_include(), str(_SOURCE), "/link", f"/LIBPATH:{lib.parent}", f"/OUT:{output}"]
+        else:
+            raise SystemExit("Build requires GCC or an x64 Visual Studio Developer PowerShell.")
+        subprocess.run(command, cwd=temp, check=True)
         os.replace(output, path)
     print(path)
 

@@ -126,6 +126,7 @@ internal static partial class TurnValueExperiment
         VerifyWickerfangLegCopy();
         Console.WriteLine("advisor-live-smoke: six 37.2.0 Standard events passed");
         VerifyStoredTreantAndOldGodAlias();
+        VerifyEctoplasmLiveSync();
         VerifyCthunDruid();
         VerifyDormantLiveSync();
         VerifyUnknownDeadMinions();
@@ -613,6 +614,46 @@ internal static partial class TurnValueExperiment
             dormant = game.Player2.BoardZone.Single(card => card.Card.Id == "CORE_UNG_809");
             Assert(!dormant.IsDormant && !dormant.Untouchable && dormant.AttackDamage == 4 && dormant.Health == 5,
                 "live dormant minion did not awaken with its hidden +3/+3 buff");
+
+            // Already-awake native-dormant minions (Dreadseeds) must stay awake and able to attack
+            // without re-firing their OnAwaken effects; still-sleeping ones must keep remaining turns.
+            var nativeReq = Request("DEMONHUNTER", []);
+            nativeReq.OwnBoard = [
+                new LiveBoardEntityDto {
+                    EntityId = 610, CardId = "EDR_840t1", Attack = 3, Health = 3, Elusive = true,
+                    Dormant = 0, Exhausted = false, NumTurnsInPlay = 2
+                },
+                new LiveBoardEntityDto {
+                    EntityId = 611, CardId = "EDR_840t", Attack = 2, Health = 2,
+                    Dormant = 0, Exhausted = false, NumTurnsInPlay = 2
+                }
+            ];
+            nativeReq.EnemyBoard = [
+                new LiveBoardEntityDto {
+                    EntityId = 612, CardId = "EDR_840t2", Attack = 4, Health = 2,
+                    Dormant = 1, DormantTurns = 1, Exhausted = true, NumTurnsInPlay = 3,
+                    Enchantments = ["EDR_840t2e1"]
+                }
+            ];
+            var nativeGame = Build(nativeReq);
+            var crow = nativeGame.Player1.BoardZone.Single(card => card.Card.Id == "EDR_840t1");
+            var hound = nativeGame.Player1.BoardZone.Single(card => card.Card.Id == "EDR_840t");
+            var serpent = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t2");
+            Assert(!crow.IsDormant && !crow.Untouchable && crow.AttackDamage == 3 && crow.Health == 3,
+                "already-awake Dreadseed Crow was re-slept by live snapshot sync");
+            Assert(!hound.IsDormant && !hound.Untouchable && nativeGame.Player1.Hero.AttackDamage == 0,
+                "already-awake Dreadseed Hound was re-slept or double-triggered OnAwaken");
+            var attackSources = nativeGame.Player1.Options().OfType<MinionAttackTask>().Select(t => t.Source).ToHashSet();
+            Assert(attackSources.Contains(crow) && attackSources.Contains(hound),
+                "already-awake Dreadseed minions did not expose legal attack actions");
+            Assert(serpent.IsDormant && serpent.Untouchable && DormantRules.TurnsRemaining(serpent) == 1,
+                "sleeping Dreadseed Serpent did not preserve its 1-turn remaining dormant timer");
+            Assert(nativeGame.Process(EndTurnTask.Any(nativeGame.Player1))
+                && nativeGame.Process(EndTurnTask.Any(nativeGame.Player2)),
+                "could not advance through sleeping Dreadseed Serpent's turn");
+            serpent = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t2");
+            Assert(!serpent.IsDormant && !serpent.Untouchable,
+                "sleeping Dreadseed Serpent did not awaken after its 1 remaining turn");
         }
 
         void VerifyStoredTreantAndOldGodAlias()
@@ -644,6 +685,31 @@ internal static partial class TurnValueExperiment
             Assert(opponentView.EventType == 13 && !opponentView.IsOwn && opponentView.SourceCardId == "BE_014" &&
                 opponentView.TargetCardId == "CATA_131" && opponentView.TargetSide == 2,
                 "burned-card history did not remain public across seat projection");
+        }
+
+        void VerifyEctoplasmLiveSync()
+        {
+            var ectoplasm = Hand("CAP_805t", 701);
+            ectoplasm.CapturedCardIds = [yeti, crocolisk];
+            var request = Request("PRIEST", [ectoplasm]);
+            var game = Build(request);
+            var spell = game.Player1.HandZone.Single();
+            Assert(spell.AppliedEnchantments?.Count(e => e.Card.Id == "CAP_805e") == 2,
+                "live CAP_805t did not attach captured CAP_805e enchantments");
+
+            foreach (var variant in new[] { game.CloneExact(), Fair(game).FingerprintGame, Restore(game) })
+            {
+                var handSpell = variant.Player1.HandZone.Single(c => c.Card.Id == "CAP_805t");
+                Play(variant, handSpell.Id);
+                Assert(variant.Player1.BoardZone.Select(m => m.Card.Id).SequenceEqual([yeti, crocolisk]),
+                    $"live CAP_805t summoned [{string.Join(',', variant.Player1.BoardZone.Select(m => m.Card.Id))}] instead of [{yeti},{crocolisk}]");
+            }
+
+            var empty = Build(Request("PRIEST", [Hand("CAP_805t", 702)]));
+            Play(empty, empty.Player1.HandZone.Single().Id);
+            Assert(empty.Player1.BoardZone.Count == 0,
+                "empty CAP_805t unexpectedly summoned minions");
+            Console.WriteLine("advisor-live-smoke: Ectoplasm live sync passed");
         }
 
         void VerifyCthunDruid()

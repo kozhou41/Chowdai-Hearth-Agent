@@ -39,8 +39,7 @@ internal static partial class TurnValueExperiment
         string summaryPath = options.GetValueOrDefault("out", "exp/runs/v98-clock/b1-summary.json");
         ClockCheckPaths(trajPath, candPath, summaryPath);
         var run = new AutoRun(options, seeds: 8);
-        SrbSeedRange(run.First, run.Games / 2);
-        if (Enumerable.Range(run.First, run.Games / 2).Any(seed => run.DeckPair(seed).Primary.Label != ClockEgg))
+        if (Enumerable.Range(0, run.Games / 2).Any(i => run.DeckPair(run.Seeds.At(i)).Primary.Label != ClockEgg))
             throw new ArgumentException("B1 requires primary_deck=Egg Warrior (the label is " + ClockEgg + ").");
         var search = AutoSearch(new()
         {

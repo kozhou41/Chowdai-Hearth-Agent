@@ -219,6 +219,11 @@ namespace SabberStoneCore.Model
         {
             TriggerHandler result = null;
             if (source == null) return null;
+            // A subscription is normally one engine-owned callback. Equality with the
+            // owner's canonical single delegate also rules out multicast observers.
+            if (game.FastSimulation && source.Target is Trigger triggerOwner &&
+                source.Equals(triggerOwner.ProcessHandler) && copies.TryGetValue(triggerOwner, out var copy))
+                return ((Trigger)copy).ProcessHandler;
             // Ownership follows code as well as target type, including compiler-generated closures.
             // External observers are intentionally not inherited; missing gameplay mappings are errors.
             int owned = 0, rebound = 0;

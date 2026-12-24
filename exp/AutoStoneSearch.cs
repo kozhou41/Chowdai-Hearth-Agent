@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -9,6 +10,133 @@ using SabberStoneCore.Tasks.PlayerTasks;
 
 internal static partial class TurnValueExperiment
 {
+    // Per-game counters follow the synchronous worker thread. Process-wide counters
+    // are sampled once around the run so concurrent games don't double count them.
+    private sealed class RolloutProfile
+    {
+        private static readonly SearchPhaseTiming.Phase[] Phases = Enum.GetValues<SearchPhaseTiming.Phase>();
+        private readonly long[] calls = new long[Phases.Length];
+        private readonly double[] milliseconds = new double[Phases.Length];
+        private readonly long[] bytesByPhase = new long[Phases.Length];
+        private readonly long allocatedStart = GC.GetTotalAllocatedBytes(precise: true);
+        private readonly TimeSpan cpuStart = ProcessCpu();
+        private readonly int gen0 = GC.CollectionCount(0), gen1 = GC.CollectionCount(1), gen2 = GC.CollectionCount(2);
+        private readonly TimeSpan pauseStart = GC.GetTotalPauseDuration();
+        private readonly long started = Stopwatch.GetTimestamp();
+        private long workerTicks, allocatedBytes, evaluationCalls, rpcTicks, cpuQueueTicks;
+        private long nnTrieHits, nnBatchDedupHits, nnTurnPolicyHits, nnTurnValueHits;
+        private long nnSubmittedPolicyRows, nnSubmittedValueRows;
+
+        private static TimeSpan ProcessCpu()
+        {
+            using var process = Process.GetCurrentProcess();
+            return process.TotalProcessorTime;
+        }
+
+        public GameTiming StartGame() => new(this);
+
+        public sealed class GameTiming : IDisposable
+        {
+            [ThreadStatic] public static GameTiming Current;
+            private readonly GameTiming previous = Current;
+            private readonly RolloutProfile profile;
+            private readonly SearchPhaseTiming timing = new();
+            private readonly long startBytes = GC.GetAllocatedBytesForCurrentThread();
+            private readonly long startTicks = Stopwatch.GetTimestamp();
+            public long EvaluationCalls, RpcTicks, CpuQueueTicks;
+            private long trieHits, batchHits, policyHits, valueHits, policyRows, valueRows;
+
+            public void AddNnTrieHits(int count) => trieHits += count;
+            public void AddNnBatchDedupHits(int count) => batchHits += count;
+
+            public void AddTurnHits(bool valueOnly, int count)
+            {
+                if (valueOnly) valueHits += count;
+                else policyHits += count;
+            }
+
+            public void AddSubmittedRows(byte opcode, int count)
+            {
+                // Single-step frames have count zero. Delta and clock frames include a root.
+                if (opcode is 1 or 11) policyRows++;
+                else if (opcode is 3 or 13) policyRows += count;
+                else if (opcode is 2 or 12) valueRows += count;
+                else if (opcode is 4 or 5) valueRows += count + 1;
+            }
+
+            public GameTiming(RolloutProfile profile)
+            {
+                this.profile = profile;
+                Current = this;
+            }
+
+            public void Dispose()
+            {
+                Current = previous;
+                timing.Dispose();
+                long elapsed = Stopwatch.GetTimestamp() - startTicks;
+                long bytes = GC.GetAllocatedBytesForCurrentThread() - startBytes;
+                lock (profile)
+                {
+                    profile.workerTicks += elapsed;
+                    profile.allocatedBytes += bytes;
+                    profile.evaluationCalls += EvaluationCalls;
+                    profile.rpcTicks += RpcTicks;
+                    profile.cpuQueueTicks += CpuQueueTicks;
+                    profile.nnTrieHits += trieHits;
+                    profile.nnBatchDedupHits += batchHits;
+                    profile.nnTurnPolicyHits += policyHits;
+                    profile.nnTurnValueHits += valueHits;
+                    profile.nnSubmittedPolicyRows += policyRows;
+                    profile.nnSubmittedValueRows += valueRows;
+                    foreach (var phase in Phases)
+                    {
+                        profile.calls[(int)phase] += timing.Calls(phase);
+                        profile.milliseconds[(int)phase] += timing.Milliseconds(phase);
+                        profile.bytesByPhase[(int)phase] += timing.Bytes(phase);
+                    }
+                }
+            }
+        }
+
+        public void Report()
+        {
+            var summary = new
+            {
+                WallMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                WorkerMs = workerTicks * 1000.0 / Stopwatch.Frequency,
+                EvaluationCalls = evaluationCalls, RpcWaitMs = rpcTicks * 1000.0 / Stopwatch.Frequency,
+                CpuQueueMs = cpuQueueTicks == 0 ? (double?)null : cpuQueueTicks * 1000.0 / Stopwatch.Frequency,
+                NnTrieHits = nnTrieHits, NnBatchDedupHits = nnBatchDedupHits,
+                NnTurnPolicyHits = nnTurnPolicyHits, NnTurnValueHits = nnTurnValueHits,
+                NnSubmittedPolicyRows = nnSubmittedPolicyRows, NnSubmittedValueRows = nnSubmittedValueRows,
+                AllocatedBytes = allocatedBytes,
+                ProcessAllocatedBytes = GC.GetTotalAllocatedBytes(precise: true) - allocatedStart,
+                Gen0 = GC.CollectionCount(0) - gen0, Gen1 = GC.CollectionCount(1) - gen1, Gen2 = GC.CollectionCount(2) - gen2,
+                GcPauseMs = (GC.GetTotalPauseDuration() - pauseStart).TotalMilliseconds,
+                CpuMs = (ProcessCpu() - cpuStart).TotalMilliseconds,
+                Phases = Phases.ToDictionary(p => p.ToString(), p => new { Calls = calls[(int)p], Ms = milliseconds[(int)p],
+                    AllocatedBytes = bytesByPhase[(int)p] })
+            };
+            Console.Error.WriteLine("PHASE_TIMING " + JsonSerializer.Serialize(summary, AutoJson));
+        }
+    }
+
+    private static GpuRpcScope MeasureGpuRpc() =>
+        RolloutProfile.GameTiming.Current is { } game ? new GpuRpcScope(game) : default;
+
+    private readonly struct GpuRpcScope(RolloutProfile.GameTiming game) : IDisposable
+    {
+        private readonly long started = Stopwatch.GetTimestamp();
+        private readonly long queueAtStart = game.CpuQueueTicks;
+        public void Dispose()
+        {
+            if (game == null) return;
+            game.RpcTicks += Stopwatch.GetTimestamp() - started - (game.CpuQueueTicks - queueAtStart);
+            game.EvaluationCalls++;
+        }
+    }
+
     private static readonly object EvDiagLogLock = new();
     private static readonly JsonSerializerOptions EvDiagJson = new()
     {
@@ -108,6 +236,52 @@ internal static partial class TurnValueExperiment
 
     private sealed record AutoSearchResult(int Chosen, double[] Q, int[] Visits, double RootValue, double[] BestQ,
         BotAction[] Path = null, FairBotState PathRoot = null, bool DeterministicWin = false);
+
+    // ProposalProb is the model prior on the first action. InclusionProb is conditional on the
+    // observed finalist set. Sampling uses a separate RNG so it never consumes search or CRN draws.
+    private sealed record FairProposal(int RootIndex, int Rank, double ProposalProb, double InclusionProb,
+        AutoStoneSeatPolicy.SearchLane Lane);
+
+    private static FairProposal[] FairSiblingPlans(GumbelSearchSnapshot snapshot, AutoSearchResult result,
+        int maxCandidates, Random rng)
+    {
+        if (snapshot.ChosenBestLane is not { } winner || maxCandidates < 1) return [];
+        // Always keep the actual incumbent, including synthetic plans selected after rollouts.
+        var active = snapshot.InitialActive.ToHashSet();
+        var ranked = snapshot.AllRollouts.Where(r => active.Contains(r.Lane.RootIndex))
+            .OrderByDescending(r => result.BestQ[r.Lane.RootIndex])
+            .ThenByDescending(r => snapshot.RootLogits[r.Lane.RootIndex])
+            .ThenByDescending(r => r.Score)
+            .Select(r => r.Lane).Prepend(winner)
+            .DistinctBy(lane => snapshot.Moves[lane.RootIndex]).ToArray();
+        var selected = new List<FairProposal>();
+        for (int i = 0; i < Math.Min(3, Math.Min(maxCandidates, ranked.Length)); i++) Add(i, 1);
+        if (maxCandidates >= 4 && ranked.Length > 3) Add(rng.Next(3, ranked.Length), 1.0 / (ranked.Length - 3));
+        return selected.ToArray();
+
+        void Add(int index, double inclusion)
+        {
+            var lane = ranked[index];
+            selected.Add(new FairProposal(lane.RootIndex, index + 1,
+                Math.Exp(AutoLogProb(snapshot.RootLogits, lane.RootIndex, 1)), inclusion, lane));
+        }
+    }
+
+    private static FairProposal[] FairFirstActions(GumbelSearchSnapshot snapshot, AutoSearchResult result,
+        int challengerPool, Random rng)
+    {
+        int incumbent = result.Chosen >= 0 ? result.Chosen : Array.IndexOf(snapshot.RootLogits, snapshot.RootLogits.Max());
+        var pool = Enumerable.Range(0, snapshot.Moves.Length)
+            .Where(i => !snapshot.Moves[i].Equals(snapshot.Moves[incumbent]))
+            .OrderByDescending(i => snapshot.RootLogits[i]).DistinctBy(i => snapshot.Moves[i])
+            .Take(challengerPool).ToArray();
+        if (pool.Length == 0) return [];
+        int index = rng.Next(pool.Length);
+        return [Proposal(incumbent, 1, 1), Proposal(pool[index], index + 2, 1.0 / pool.Length)];
+
+        FairProposal Proposal(int root, int rank, double inclusion) =>
+            new(root, rank, Math.Exp(AutoLogProb(snapshot.RootLogits, root, 1)), inclusion, null);
+    }
 
     internal static double ScoreToProb(double score) => score >= 1e5 ? 1.0 : score <= -1e5 ? 0.0
         : 1.0 / (1.0 + Math.Exp(-score));
@@ -408,8 +582,60 @@ internal static partial class TurnValueExperiment
         AutoStoneSeatPolicy.VerifyReplyBeam(game, trace);
         AutoStoneSeatPolicy.VerifyV63SwapParts(game, trace, game.CurrentPlayer.PlayerId == 1 ? deck1 : deck2, run.Brain);
         AutoStoneSeatPolicy.VerifyTruncatedCrn(game, deck1, deck2, run.Brain);
-        Console.WriteLine("{\"strict_plan_key\":true,\"cache_indexing\":true,\"q_agg_verify\":true,\"q_norm_verify\":true,\"reply_beam_verify\":true,\"reply_gate_verify\":true,\"v63_swap_parts_verify\":true,\"neural_h_verify\":true,\"trunc_crn_verify\":true}");
+        AutoStoneSeatPolicy.VerifyEvReplyCrn(game, deck1, deck2, run.Brain);
+        VerifyIsolatedOpponentSearch();
+        Console.WriteLine("{\"strict_plan_key\":true,\"cache_indexing\":true,\"q_agg_verify\":true,\"q_norm_verify\":true,\"reply_beam_verify\":true,\"reply_gate_verify\":true,\"v63_swap_parts_verify\":true,\"neural_h_verify\":true,\"trunc_crn_verify\":true,\"ev_reply_crn_verify\":true,\"ev_reply_own_sot_verify\":true,\"isolated_opponent_verify\":true}");
         return 0;
+    }
+
+    private static void VerifyIsolatedOpponentSearch()
+    {
+        var defaults = V7Options(["rollout_k=8", "ev_rerank_top=6", "ev_rerank_rollout=1", "reply_mode=none"]);
+        var expected = AutoSearch(defaults);
+        foreach (string mode in new[] { "ev_reply_own_sot", "ev_reply_crn" })
+        {
+            var args = new Dictionary<string, string>(defaults, defaults.Comparer)
+            {
+                ["reply_mode"] = mode, ["trunc_plies"] = "2", ["trunc_worlds"] = "5",
+                ["trunc_margin"] = "0.4", ["reply_top"] = "2", ["reply_w"] = "3", ["reply_blend"] = "0.5",
+                ["ev_max_per_root"] = "2", ["ev_keep_policy_top"] = "1", ["end_turn_completion"] = "1",
+                ["mull_draws"] = "23"
+            };
+            var own = AutoSearch(args);
+            if (ResolveOpponentSearch(args, own, self: false) != expected ||
+                ResolveOpponentSearch(args, own, self: true) != own ||
+                ResolveOpponentMullDraws(args, self: false, 23, 4) != 4)
+                throw new InvalidOperationException($"Learner settings leaked into the default opponent for {mode}.");
+            args["opp_ev_worlds"] = "7";
+            args["opp_ev_max_per_root"] = "1";
+            args["opp_ev_keep_policy_top"] = "1";
+            args["opp_end_turn_completion"] = "1";
+            args["opp_mull_draws"] = "3";
+            var opponent = ResolveOpponentSearch(args, own, self: false);
+            var config = AutoRolloutOpponentConfig(opponent, 15, full: true);
+            if (opponent != (expected with { EvWorlds = 7, EvMaxPerRoot = 1, EvKeepPolicyTop = true, EndTurnCompletion = true }) ||
+                ResolveOpponentMullDraws(args, self: false, 23, 4) != 3 ||
+                ResolveOpponentMullDraws(args, self: true, 23, 4) != 23 ||
+                config["ReplyMode"]?.GetValue<string>() != "none" || config["EvWorlds"]?.GetValue<int>() != 7 ||
+                config["EvMaxPerRoot"]?.GetValue<int>() != 1 ||
+                config["EndTurnCompletion"]?.GetValue<bool>() != true || config["LethalMs"]?.GetValue<int>() != 15)
+                throw new InvalidOperationException($"Explicit opponent overrides or their report were not exact for {mode}.");
+
+            args["opp_reply_mode"] = "ev_reply_crn";
+            args["opp_trunc_worlds"] = "3";
+            if (ResolveOpponentSearch(args, own, self: false) is not
+                { ReplyMode: "ev_reply_crn", TruncPlies: 1, TruncWorlds: 3, ReplyBlend: 1 })
+                throw new InvalidOperationException("The opponent's one-ply CRN inherited learner reply settings.");
+            args["opp_reply_mode"] = mode;
+            args["opp_trunc_plies"] = "2";
+            try { _ = ResolveOpponentSearch(args, own, self: false); }
+            catch (ArgumentException) { continue; }
+            throw new InvalidOperationException($"The opponent accepted learner-only {mode} with trunc_plies=2.");
+        }
+        var legacy = V7Options(["rollout_k=4", "ev_rerank_top=2", "reply_mode=ev_reply_crn", "trunc_plies=1", "reply_w=3"]);
+        var legacySearch = AutoSearch(legacy);
+        if (ResolveOpponentSearch(legacy, legacySearch, self: false) != legacySearch)
+            throw new InvalidOperationException("One-ply CRN no longer inherits its legacy reply settings.");
     }
 
     private static void VerifyReplyGate()
@@ -443,11 +669,14 @@ internal static partial class TurnValueExperiment
         public int PlanReuseMisses { get; private set; }
         public int LethalBoostHits { get; private set; }
 
+        // Passive observers receive the original search statistics and never force a fresh decision.
+        private bool ActivePolicyRecording(bool recordPolicy) => recordPolicy && !search.PassiveCapture;
+
         private PlayerTask TryReusePlan(Game game, Controller ctrl, PlayerTask[] tasks, bool recordPolicy)
         {
             if (cachedPlan is not { } plan) return null;
             bool guard = search.UseBeamEv || search.ExactLethal || search.TrailingHp;
-            if (search.PlanReuse && !recordPolicy && plan.Turn == game.Turn && ctrl.Choice == null
+            if (search.PlanReuse && !ActivePolicyRecording(recordPolicy) && plan.Turn == game.Turn && ctrl.Choice == null
                 && (guard ? TryV7Simulation(() => StrictPlanKey(game, actor)) : StrictPlanKey(game, actor)) == plan.Keys[plan.Next - 1])
             {
                 PlayerTask Match() => Array.Find(tasks, t => BotAction.From(t).Equals(plan.Moves[plan.Next]));
@@ -542,7 +771,10 @@ internal static partial class TurnValueExperiment
             {
                 ["reply_mode"] = "v63_minimax", ["reply_w"] = "6", ["reply_nodes"] = "120"
             });
-            var context = AutoV63Context.Create(search, brain);
+            // The public checkout does not ship the trained v63 checkpoint.
+            bool hasWeights = AutoModelPaths(search.V63UniStone).Split('|').All(File.Exists);
+            var context = hasWeights ? AutoV63Context.Create(search, brain) :
+                new AutoV63Context(search, brain, UniStoneEnsemble.ForPlanVerification());
             AutoStoneSeatPolicy Policy(AutoSearchOptions options) =>
                 new(null, 1, seat, primary, 0, 0, options, trace, 0, 1, context);
 
@@ -660,12 +892,28 @@ internal static partial class TurnValueExperiment
 
         internal sealed class GumbelTrieNode(FairBotState state, AutoEventLog log, AutoEventLog replyLog, int phase)
         {
-            internal readonly FairBotState State = state;
+            internal FairBotState State = state;
             internal readonly AutoEventLog Log = log, ReplyLog = replyLog;
             internal readonly int Phase = phase;
-            internal Dictionary<BotAction, GumbelTrieNode> Children;
+            // Most rollout prefixes have just one continuation. Only allocate a
+            // hash table on a genuine fork, never share a node between worlds.
+            private BotAction firstMove;
+            private GumbelTrieNode firstChild;
+            private Dictionary<BotAction, GumbelTrieNode> other;
+
+            internal GumbelTrieNode Find(BotAction move) =>
+                move.Equals(firstMove) ? firstChild : other?.GetValueOrDefault(move);
+
+            internal void Remember(BotAction move, GumbelTrieNode child)
+            {
+                if (firstChild == null) (firstMove, firstChild) = (move, child);
+                else (other ??= new()).Add(move, child);
+            }
+
+            internal bool IsLeaf => firstChild == null;
             internal PlayerTask[] Tasks;
             internal PolicyInput Input;
+            internal (float ValueLogit, float[] PolicyLogits)? StepEvaluation;
             internal PlanCheckpoint Checkpoint;
             internal AutoEndpointKey EndpointKey;
             internal TwoLayerPlay Play;
@@ -699,6 +947,7 @@ internal static partial class TurnValueExperiment
             public AutoEventLog Log = log, ReplyLog = replyLog;
             internal GumbelTrieNode Node;
             public readonly List<BotAction> Path = [];
+            internal List<string> ProposalAfter;
             internal readonly List<PlanCheckpoint> Keys = [];
             public FairBotState State = state;
             public FairBotState BeforeEnd;
@@ -731,12 +980,12 @@ internal static partial class TurnValueExperiment
         private double EffectiveGumbelScale => search.GumbelScale ?? (temperature > 0 ? 1 : 0);
 
         private bool EvRerankRequested(double gumbelScale, bool recordPolicy) =>
-            search.EvRerankTop > 0 && (search.EvRerankRollout || (gumbelScale == 0 && !recordPolicy));
+            search.EvRerankTop > 0 && (search.EvRerankRollout || (gumbelScale == 0 && !ActivePolicyRecording(recordPolicy)));
 
         private bool CanRunReply(Game game, PlayerTask[] legal, float? rootValue)
         {
             if (search.ReplyMode == "none" || search.ReplyTop <= 0 ||
-                (search.ReplyMode == "trunc_crn" ? search.TruncWorlds : search.ReplyWorlds) <= 0) return false;
+                (search.ReplyMode == "trunc_crn" || search.UseBatchedEvReply ? search.TruncWorlds : search.ReplyWorlds) <= 0) return false;
             if (search.ReplyGate == "always") return true;
 
             var own = Seat(game, actor);
@@ -922,9 +1171,87 @@ internal static partial class TurnValueExperiment
         private static string V63EotKey(FairBotState state, FairBotState beforeEnd) =>
             beforeEnd == null ? V7EotKey(state) : V7EotKey(state) + "|pre:" + V7EotKey(beforeEnd);
 
+        // At a pass the reference encoder can still read borrowed hand
+        // conditions in the pre-pass world. Keep that world for those cards.
+        private static bool NeedsHandSnapshot(Controller player)
+        {
+            var hand = player.HandZone;
+            for (int i = 0; i < hand.Count; ++i)
+                if (hand.ReadSlot(i) is { Card: { } card } and not Unknown && PoweredUp.HasCondition(card)) return true;
+            return false;
+        }
+
+        private (float ValueLogit, float[] PolicyLogits)[] EvaluateGumbelSteps(
+            List<(SearchLane Lane, PlayerTask[] Tasks)> decisions, bool cacheNodes,
+            List<(SearchLane Lane, PlayerTask[] Tasks)> pendingScratch)
+        {
+            bool transient = cacheNodes && model is AutoStoneGpuClient;
+            var pending = decisions;
+            if (cacheNodes)
+            {
+                pending = pendingScratch;
+                pending.Clear();
+                int trieHits = 0;
+                foreach (var (lane, tasks) in decisions)
+                {
+                    var node = lane.Node;
+                    if (node.StepEvaluation.HasValue) trieHits++;
+                    // Input without an evaluation marks the first lane queued in this batch.
+                    else if (node.Input == null)
+                    {
+                        node.Input = SampleSimulationPolicy(lane.State, lane.Log, tasks, transient: transient);
+                        pending.Add((lane, tasks));
+                    }
+                }
+                RolloutProfile.GameTiming.Current?.AddNnTrieHits(trieHits);
+                RolloutProfile.GameTiming.Current?.AddNnBatchDedupHits(decisions.Count - pending.Count - trieHits);
+            }
+            if (pending.Count == 0) return [];
+            var states = transient ? EvalBuffers<AutoState>.Rent(pending.Count) : new AutoState[pending.Count];
+            var events = transient ? EvalBuffers<AutoEvent[]>.Rent(pending.Count) : new AutoEvent[pending.Count][];
+            var actions = transient ? EvalBuffers<AutoAction[]>.Rent(pending.Count) : new AutoAction[pending.Count][];
+            for (int i = 0; i < pending.Count; i++)
+            {
+                var (lane, tasks) = pending[i];
+                var input = lane.Node is { } node ? node.Input ??= Sample() : Sample();
+                states[i] = input.State;
+                events[i] = input.Events;
+                actions[i] = input.Actions;
+
+                PolicyInput Sample() => SampleSimulationPolicy(lane.State, lane.Log, tasks);
+            }
+            try
+            {
+                var evaluations = model.EvaluateSteps(states, events, actions);
+                if (cacheNodes)
+                    for (int i = 0; i < pending.Count; i++)
+                        pending[i].Lane.Node.StepEvaluation = evaluations[i];
+                return evaluations;
+            }
+            finally
+            {
+                if (cacheNodes)
+                {
+                    foreach (var item in pending) item.Lane.Node.Input = null;
+                    pending.Clear();
+                }
+                if (transient)
+                {
+                    for (int i = 0; i < states.Length; i++)
+                    {
+                        ReturnTransientState(states[i]);
+                        EvalBuffers<AutoAction>.Return(actions[i]);
+                    }
+                    EvalBuffers<AutoState>.Return(states);
+                    EvalBuffers<AutoEvent[]>.Return(events);
+                    EvalBuffers<AutoAction[]>.Return(actions);
+                }
+            }
+        }
+
         public AutoSearchResult ChooseGumbelSearch(Game game, PlayerTask[] legal, float rootValue, float[] rootLogits,
             bool lethalPlausible, bool recordPolicy, int requiredRoot = -1, Action<AutoTurnCandidate> collect = null,
-            AutoState rootSample = null, bool capturePath = false)
+            AutoState rootSample = null, bool capturePath = false, FairBotState proposalRoot = null)
         {
             search.RequireClockHead(model);
             bool useClock = search.UseClock;
@@ -947,8 +1274,10 @@ internal static partial class TurnValueExperiment
             }
             int turnSeed = Salt(seed, actor, game.Turn);
             FairBotState.FairWorldTemplate template = null;
-            var root = CreateRoot(turnSeed);
+            // Labeling has already sampled a fair world. Its draws must agree with proposal replay.
+            var root = proposalRoot ?? CreateRoot(turnSeed);
             using var evalCache = CacheTurnEvaluation(root);
+            using var taskPool = FairBotState.FastPath ? SearchTaskPool.Rent() : null;
             var book = search.AnalyzeIntent && !string.IsNullOrEmpty(search.DeckPlans)
                 ? TwoLayerPlanBook.Load(search.DeckPlans) : null;
             string deckLabel = search.AnalyzeIntent ? deck?.Label ?? trace.DeckLabel(actor) : null;
@@ -993,6 +1322,7 @@ internal static partial class TurnValueExperiment
             bool neuralReplyTeacher = logSiblings && search.SiblingTeacher is ("neural_reply" or "all_neural_reply");
             bool neuralDeltaReply = search.ReplyMode == "neural_delta";
             bool truncCrnReply = search.ReplyMode == "trunc_crn";
+            bool batchedEvReply = search.UseBatchedEvReply;
             var v63Turn = (!neuralEot || staticTeacher || deepTeacher || minimaxTeacher) && root?.CanExpand == true
                 ? CreateV63Turn(game, root, deepTeacher || minimaxTeacher) : null;
             float effectiveRootValue = neuralEot || v63Turn == null ? rootValue : ScoreV63StaticLeaf(root, beforeEnd: root, v63Turn);
@@ -1001,6 +1331,7 @@ internal static partial class TurnValueExperiment
             Dictionary<int, double> replyAdjustedScores = null;
             Dictionary<int, double> evAdjustedScores = null;
             double? chosenEv = null;
+            bool blendedReply = false;
             var collected = collect == null ? null : new Dictionary<string, SearchLane>(StringComparer.Ordinal);
             var siblingLanes = logSiblings ? new Dictionary<string, (SearchLane Lane, double Score)>(StringComparer.Ordinal) : null;
             var bestLanes = new SearchLane[legal.Length];
@@ -1038,15 +1369,15 @@ internal static partial class TurnValueExperiment
             int phases = Math.Max(1, (int)Math.Ceiling(Math.Log2(active.Length)));
             var eotCache = new Dictionary<AutoEndpointKey, (float Score, float? VLogit, AutoClockEstimate? Clock)>();
             bool runReply = CanRunReply(game, legal, rootValue);
-            bool rerankEv = requiredRoot < 0 && !runReply && EvRerankRequested(gumbelScale, recordPolicy);
+            bool rerankEv = requiredRoot < 0 && (!runReply || batchedEvReply) && EvRerankRequested(gumbelScale, recordPolicy);
             var evCompleted = rerankEv ? new List<SearchLane>() : null;
             bool v63Reply = search.ReplyMode == "v63_minimax";
             var replyRoot = neuralReplyTeacher || (runReply && !v63Reply)
                 ? trace.Log(3 - actor).CloneForSampledReply(rootLog) : null;
-            bool cachePlan = search.PlanReuse && !recordPolicy;
+            bool cachePlan = search.PlanReuse && !ActivePolicyRecording(recordPolicy);
             bool keepBeforeEnd = deltaEot || search.EotEval != "neural" || search.TrailingHp || planEval ||
-                blunderGuards || runReply || logSiblings || collected != null || allRollouts != null || explain ||
-                search.EndTurnCompletion;
+                blunderGuards || runReply || logSiblings || explain || search.EndTurnCompletion ||
+                (!search.PassiveCapture && (collected != null || allRollouts != null));
             var trie = blunderGuards ? null : new[]
             {
                 new GumbelTrieNode(root, rootLog, replyRoot, -1),
@@ -1056,6 +1387,11 @@ internal static partial class TurnValueExperiment
             int budgetLeft = totalK;
             Span<int> rolloutNumbers = stackalloc int[2];
             var rootActiveSnapshot = string.IsNullOrEmpty(search.EvDiagLog) ? null : active;
+            var running = new List<SearchLane>();
+            var nextLanes = new List<SearchLane>();
+            var phaseCompleted = new List<SearchLane>();
+            var decisions = new List<(SearchLane Lane, PlayerTask[] Tasks)>();
+            var toEvaluate = search.NnDedup && trie != null ? new List<(SearchLane, PlayerTask[])>() : null;
             for (int phase = 0; phase < phases && budgetLeft > 0; phase++)
             {
                 currentPhase = phase;
@@ -1065,8 +1401,9 @@ internal static partial class TurnValueExperiment
                 if (cautiousTurn && phase == 0 && budgetLeft / active.Length >= 2)
                     perAction = Math.Max(2, perAction);
                 int extra = spendRemaining || perAction == 0 ? budgetLeft % active.Length : 0;
-                var running = new List<SearchLane>();
-                var completed = new List<SearchLane>();
+                running.Clear();
+                var completed = phaseCompleted;
+                completed.Clear();
                 for (int i = 0; i < active.Length; i++)
                 {
                     int action = active[i];
@@ -1087,41 +1424,33 @@ internal static partial class TurnValueExperiment
 
                 for (int step = 1; step < 16 && running.Count > 0; step++)
                 {
-                    var next = new List<SearchLane>();
-                    var pending = new List<(SearchLane Lane, PlayerTask[] Tasks)>();
+                    var next = nextLanes;
+                    next.Clear();
+                    decisions.Clear();
                     foreach (var lane in running)
                         if (lane.Node != null) lane.Node.RemainingLanes++;
                     foreach (var lane in running)
                     {
-                        var tasks = lane.Node is { } node ? node.Tasks ??= AutoSearchTasks(lane.State) : AutoSearchTasks(lane.State);
+                        var tasks = lane.Node is { } node ? node.Tasks ??= AutoSearchTasks(lane.State, taskPool) : AutoSearchTasks(lane.State, taskPool);
+                        fastPathAudit?.Legal(tasks);
                         if (tasks.Length == 0)
                         {
                             if (lane.Node != null) lane.Node.RemainingLanes--;
                             completed.Add(lane);
                         }
-                        else if (tasks.Length > 1) pending.Add((lane, tasks));
+                        else if (tasks.Length > 1) decisions.Add((lane, tasks));
                         else if (Advance(lane, tasks[0], BotAction.From(tasks[0]), step, next, completed)) return Win(lane);
                     }
-                    if (pending.Count > 0)
+                    if (decisions.Count > 0)
                     {
-                        var states = new AutoState[pending.Count];
-                        var events = new AutoEvent[pending.Count][];
-                        var actions = new AutoAction[pending.Count][];
-                        for (int i = 0; i < pending.Count; i++)
-                        {
-                            var (lane, tasks) = pending[i];
-                            var input = lane.Node is { } node ? node.Input ??= Sample() : Sample();
-                            states[i] = input.State;
-                            events[i] = input.Events;
-                            actions[i] = input.Actions;
+                        bool cacheNodes = search.NnDedup && trie != null;
+                        var evaluations = EvaluateGumbelSteps(decisions, cacheNodes, toEvaluate);
 
-                            PolicyInput Sample() => SampleSimulationPolicy(lane.State, lane.Log, tasks);
-                        }
-                        var evaluations = model.EvaluateSteps(states, events, actions);
-                        for (int i = 0; i < pending.Count; i++)
+                        // Only raw logits are shared. Preserve lane order for coverage, RNG and Advance.
+                        for (int i = 0; i < decisions.Count; i++)
                         {
-                            var (lane, tasks) = pending[i];
-                            var logits = evaluations[i].PolicyLogits;
+                            var (lane, tasks) = decisions[i];
+                            var logits = cacheNodes ? lane.Node.StepEvaluation.Value.PolicyLogits : evaluations[i].PolicyLogits;
                             if ((search.IntentSearch || search.TrailingHp) && lane.RolloutNumber > 0)
                                 logits = TwoLayerRolloutLogits(logits, tasks, search.IntentSearch ? sit : null,
                                     lane.RolloutNumber, search.TrailingHp);
@@ -1142,6 +1471,7 @@ internal static partial class TurnValueExperiment
                             if (Advance(lane, task, BotAction.From(task), step, next, completed)) return Win(lane);
                         }
                     }
+                    nextLanes = running;
                     running = next;
                 }
 
@@ -1166,16 +1496,17 @@ internal static partial class TurnValueExperiment
                 else if (uncached.Count > 0)
                 {
                     var batch = uncached.ToArray();
-                    var samples = new AutoState[batch.Length];
-                    var histories = new AutoEvent[batch.Length][];
+                    bool transient = !logSiblings && search.NnDedup && model is AutoStoneGpuClient;
+                    var samples = transient ? EvalBuffers<AutoState>.Rent(batch.Length) : new AutoState[batch.Length];
+                    var histories = transient ? EvalBuffers<AutoEvent[]>.Rent(batch.Length) : new AutoEvent[batch.Length][];
                     int count = 0;
                     foreach (var item in batch)
                     {
                         var lane = item.Value;
                         try
                         {
-                            samples[count] = SimulationSample(lane.State, lane.Log, out _, needPointers: false);
-                            histories[count] = lane.Log.Recent();
+                            samples[count] = SimulationSample(lane.State, lane.Log, out _, needPointers: false, transient: transient);
+                            histories[count] = deltaEot ? lane.Log.Recent() : lane.Log.ForInference(model);
                             batch[count++] = item;
                         }
                         catch (Exception error) when (lane.OriginalLane != null && error is not OutOfMemoryException) { }
@@ -1200,6 +1531,12 @@ internal static partial class TurnValueExperiment
                             }
                             catch (Exception error) when (lane.OriginalLane != null && error is not OutOfMemoryException) { }
                         }
+                    }
+                    if (transient)
+                    {
+                        foreach (var sample in samples) ReturnTransientState(sample);
+                        EvalBuffers<AutoState>.Return(samples);
+                        EvalBuffers<AutoEvent[]>.Return(histories);
                     }
                 }
                 SearchLane verifiedSibling = null;
@@ -1244,17 +1581,17 @@ internal static partial class TurnValueExperiment
             int[] scored = Enumerable.Range(0, legal.Length).Where(qStats.IsScored).ToArray();
             if (scored.Length == 0) return Finish(-1);
             int chosen;
-            if (runReply)
+            if (runReply && !(batchedEvReply && rerankEv))
             {
                 var ranked = RankByQ(scored);
                 if (!neuralDeltaReply && scored.Any(i => qStats.AggScore(i) >= 1e5))
                     chosen = ranked.First();
-                else if ((v63Reply || truncCrnReply) && Math.Min(scored.Length, search.ReplyTop) == 1)
+                else if ((v63Reply || truncCrnReply || batchedEvReply) && Math.Min(scored.Length, search.ReplyTop) == 1)
                     chosen = ranked.First();
                 else
                 {
                     var top = ranked.Take(search.ReplyTop).ToArray();
-                    if (truncCrnReply && search.TruncMargin > 0 && top.Length >= 2 &&
+                    if ((truncCrnReply || batchedEvReply) && search.TruncMargin > 0 && top.Length >= 2 &&
                         qStats.AggProb(top[0]) - qStats.AggProb(top[1]) > search.TruncMargin)
                         chosen = top[0];
                     else
@@ -1271,6 +1608,9 @@ internal static partial class TurnValueExperiment
                                 search.ReplyNodes, search.ReplyWorlds, search.ReplyBlend, search.ReplyBeta).FinalScores
                             : truncCrnReply
                             ? EvaluateTruncatedCrnReplies(endpoints, top.Select(qStats.AggProb).ToArray(), turnSeed, game.Turn)
+                            : batchedEvReply
+                            ? EvaluateBatchedEvReplyCrn(endpoints, top.Select(qStats.AggProb).ToArray(), turnSeed, game.Turn)
+                                .Select(ProbToLogit).ToArray()
                             : v63Reply
                             ? EvaluateV63MinimaxReplies(game, root, endpoints, top.Select(qStats.AggProb).ToArray(), turnSeed, v63Turn)
                             : beam
@@ -1310,9 +1650,15 @@ internal static partial class TurnValueExperiment
                 chosen = rescueLane.RootIndex;
                 bestLanes[chosen] = rescueLane;
             }
-            if (search.EndTurnCompletion && chosen >= 0 && bestLanes[chosen] is { } winnerLane)
+            if (search.EndTurnCompletion && !blendedReply && !(runReply && batchedEvReply && !rerankEv) &&
+                chosen >= 0 && bestLanes[chosen] is { } winnerLane)
             {
-                var completed = CompleteEndTurn(winnerLane, chosen);
+                (SearchLane Lane, int RootIndex)? completed = null;
+                try { completed = CompleteEndTurn(winnerLane, chosen); }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    // Optional completion must not discard the valid search winner.
+                }
                 if (completed != null)
                 {
                     chosen = completed.Value.RootIndex;
@@ -1619,10 +1965,23 @@ internal static partial class TurnValueExperiment
             {
                 var groups = evCompleted.GroupBy(PathKey, StringComparer.Ordinal)
                     .ToDictionary(group => group.Key, group => Finalist(group), StringComparer.Ordinal);
-                var finalists = groups.Values.OrderByDescending(line => line.Probabilities.Values.Average())
+                var ordered = groups.Values.OrderByDescending(line => line.Probabilities.Values.Average())
                     .ThenByDescending(line => qStats.AggScore(line.Representative.RootIndex))
-                    .ThenByDescending(line => rootLogits[line.Representative.RootIndex])
-                    .Take(search.EvRerankTop).ToList();
+                    .ThenByDescending(line => rootLogits[line.Representative.RootIndex]).ToList();
+                var finalists = new List<EvFinalist>();
+                int policyRoot = search.EvKeepPolicyTop ? Array.IndexOf(rootLogits, rootLogits.Max()) : -1;
+                var policyLine = ordered.FirstOrDefault(line => line.Representative.RootIndex == policyRoot);
+                if (policyLine != null) finalists.Add(policyLine);
+                var counts = new int[legal.Length];
+                if (policyLine != null) counts[policyRoot]++;
+                foreach (var line in ordered)
+                {
+                    if (finalists.Count == search.EvRerankTop) break;
+                    int r = line.Representative.RootIndex;
+                    if (line == policyLine || search.EvMaxPerRoot > 0 && counts[r] >= search.EvMaxPerRoot) continue;
+                    finalists.Add(line);
+                    counts[r]++;
+                }
                 // A synthetic winning line can be absent from the original rollouts.
                 var baselineLine = groups.GetValueOrDefault(PathKey(baseline)) ?? Finalist([baseline]);
                 if (!finalists.Contains(baselineLine)) finalists.Add(baselineLine);
@@ -1687,6 +2046,36 @@ internal static partial class TurnValueExperiment
                 double maxRootLogit = rootActiveSnapshot != null || search.EvPriorLambda > 0 || TrackLastRerank
                     ? rootLogits.Max() : 0;
 
+                if (!noisy && runReply && batchedEvReply && !bestProbByRoot.Values.Any(prob => prob >= 1 - 1e-9))
+                {
+                    var topRoots = RankEvRoots(combined: true).Take(search.ReplyTop).ToArray();
+                    if (topRoots.Length >= 2 && (search.TruncMargin <= 0 ||
+                        bestProbByRoot[topRoots[0]] - bestProbByRoot[topRoots[1]] <= search.TruncMargin))
+                    {
+                        var endpoints = topRoots.Select(r =>
+                        {
+                            var lane = bestLaneByRoot[r];
+                            return new AutoEndpoint(lane.State, lane.Log, r, lane.BeforeEnd, lane.ReplyLog);
+                        }).ToArray();
+                        var blendedProbs = EvaluateBatchedEvReplyCrn(endpoints, topRoots.Select(r => bestProbByRoot[r]).ToArray(),
+                            turnSeed, game.Turn);
+                        for (int i = 0; i < topRoots.Length; i++)
+                        {
+                            int r = topRoots[i];
+                            bestProbByRoot[r] = blendedProbs[i];
+                            evAdjustedScores[r] = ProbToLogit(Math.Clamp(blendedProbs[i], 1e-6, 1 - 1e-6));
+                        }
+                        // Only the selected representative of each root was rolled out.
+                        for (int i = 0; i < evaluated.Length; i++)
+                        {
+                            var lane = evaluated[i].Lane;
+                            if (ReferenceEquals(lane, bestLaneByRoot[lane.RootIndex]))
+                                evaluated[i].Probability = bestProbByRoot[lane.RootIndex];
+                        }
+                        blendedReply = true;
+                    }
+                }
+
                 int winRoot;
                 if (noisy)
                 {
@@ -1711,6 +2100,12 @@ internal static partial class TurnValueExperiment
                     chosenEv = bestProbByRoot[winRoot];
                     bestLanes[winRoot] = bestLaneByRoot[winRoot];
                 }
+                else if (blendedReply)
+                {
+                    winRoot = RankEvRoots(combined: true).First();
+                    chosenEv = bestProbByRoot[winRoot];
+                    bestLanes[winRoot] = bestLaneByRoot[winRoot];
+                }
                 else
                 {
                     var ranked = search.EvPriorLambda > 0
@@ -1727,7 +2122,10 @@ internal static partial class TurnValueExperiment
                 if (rootActiveSnapshot != null || TrackLastRerank)
                 {
                     int policyTopIdx = Array.IndexOf(rootLogits, (float)maxRootLogit);
-                    var evTop = evaluated.OrderByDescending(line => line.Probability)
+                    int blendedEvTop = blendedReply ? RankEvRoots(combined: false).First() : -1;
+                    var evTop = blendedReply
+                        ? (Lane: bestLaneByRoot[blendedEvTop], Probability: bestProbByRoot[blendedEvTop])
+                        : evaluated.OrderByDescending(line => line.Probability)
                         .ThenByDescending(line => qStats.AggScore(line.Lane.RootIndex))
                         .ThenByDescending(line => rootLogits[line.Lane.RootIndex]).First();
                     int evTopIdx = evTop.Lane.RootIndex;
@@ -1794,6 +2192,12 @@ internal static partial class TurnValueExperiment
                 double PriorGap(int r) => Math.Clamp(PolicyGap(r), -5.0, 0.0);
                 double CombinedScore(double prob, int r) =>
                     search.EvPriorLambda > 0 ? prob + search.EvPriorLambda * PriorGap(r) : prob;
+
+                IOrderedEnumerable<int> RankEvRoots(bool combined) => bestProbByRoot.Keys
+                    .OrderByDescending(r => combined ? CombinedScore(bestProbByRoot[r], r) : bestProbByRoot[r])
+                    .ThenByDescending(r => bestProbByRoot[r])
+                    .ThenByDescending(r => qStats.AggScore(r))
+                    .ThenByDescending(r => rootLogits[r]);
 
                 double ExpectedProbability(EvFinalist line)
                 {
@@ -1918,10 +2322,11 @@ internal static partial class TurnValueExperiment
                 var gameBefore = before.FingerprintGame;
                 bool pass = move.Type == PlayerTaskType.END_TURN;
                 var parent = lane.Node;
-                bool exclusive = parent == null || step > 0 && --parent.RemainingLanes == 0 &&
+                bool lastLane = step > 0 && parent != null && --parent.RemainingLanes == 0;
+                bool exclusive = parent == null || lastLane &&
                     currentPhase == phases - 1 && parent.Phase == currentPhase && !parent.Retained;
-                GumbelTrieNode child = null;
-                bool reused = parent?.Children?.TryGetValue(move, out child) == true;
+                var child = parent?.Find(move);
+                bool reused = child != null;
                 var preEndLog = pass && (search.TrailingHp || search.EndTurnCompletion) ? lane.Log.Clone() : null;
                 var preEndReplyLog = pass && search.TrailingHp ? lane.ReplyLog?.Clone() : null;
                 AutoEventLog.PendingEvent? replyEvent = null;
@@ -1931,6 +2336,14 @@ internal static partial class TurnValueExperiment
                 bool randomStep = false;
                 if (reused)
                 {
+                    // The first move of each candidate is pinned for all phases.
+                    // Deeper single-owner tails can leave a transition without
+                    // a game. Restore only revisited tails from the same world,
+                    // without replaying policy sampling or choice coverage.
+                    if (child.State == null)
+                    {
+                        child.State = ReferenceEquals(task.Game, gameBefore) ? before.ApplyLegal(move) : before.Apply(move);
+                    }
                     next = child.State;
                     lane.Log = child.Log;
                     lane.ReplyLog = child.ReplyLog;
@@ -1939,15 +2352,25 @@ internal static partial class TurnValueExperiment
                 }
                 else
                 {
-                    bool consume = allowConsume && step > 0 && exclusive && (!pass || !keepBeforeEnd) &&
-                        lane.OriginalLane == null && !blunderGuards;
+                    // Outstanding sibling lanes, retained pre-pass worlds and
+                    // lazy parents all keep their original state. A non-final
+                    // phase keeps the log and transition, never a moved game.
+                    // Keep the first three transitions through halving. These
+                    // short prefixes are frequently revisited in the next phase.
+                    bool movable = FairBotState.FastPath
+                        ? lastLane && (exclusive || step > 3) && parent is { IsLeaf: true, Retained: false } &&
+                          ReferenceEquals(before, parent.State) && before.CanConsume(move, !keepBeforeEnd) &&
+                          (!pass || !NeedsHandSnapshot(gameBefore.CurrentPlayer))
+                        : exclusive;
+                    bool consume = allowConsume && step > 0 && movable && (!pass || !keepBeforeEnd) &&
+                        lane.OriginalLane == null && !blunderGuards && fastPathAudit?.Reference != true;
                     if (parent != null && !exclusive)
                     {
                         lane.Log = lane.Log.Clone();
                         lane.ReplyLog = lane.ReplyLog?.Clone();
                     }
                     var actionEvent = lane.Log.Before(gameBefore, task);
-                    replyEvent = pass && !truncCrnReply ? null : lane.ReplyLog?.Before(gameBefore, task);
+                    replyEvent = pass && !truncCrnReply && !batchedEvReply ? null : lane.ReplyLog?.Before(gameBefore, task);
                     bool legalHere = ReferenceEquals(task.Game, gameBefore);
                     // A consumable action can mutate the game shared by the checkpoint.
                     if (cachePlan && consume && lane.Keys.Count != 0) lane.Keys[^1].Key(actor);
@@ -1961,8 +2384,23 @@ internal static partial class TurnValueExperiment
                         deckCount = ownBefore.DeckZone.Count;
                         draws = ownBefore.NumCardsDrawnThisTurn;
                     }
-                    next = TryV7Simulation(() => consume ? before.ApplyConsumable(move, legalHere, allowEndTurn: !keepBeforeEnd) :
-                        legalHere ? before.ApplyLegal(move) : before.Apply(move));
+                    if (consume && FairBotState.FastPath)
+                    {
+                        // Invalidate before resolution. A refusal can leave the
+                        // source game partially mutated, even without a result.
+                        parent.State = null;
+                        parent.Tasks = null;
+                    }
+                    try
+                    {
+                        next = consume ? before.ApplyConsumable(move, legalHere, allowEndTurn: !keepBeforeEnd) :
+                            legalHere && fastPathAudit?.Reference != true ? before.ApplyLegal(move) : before.Apply(move);
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        fastPathAudit?.Refusal(move, error);
+                        return false;
+                    }
                     if (next == null) return false;
                     if (rerankEv) randomStep = BeamStepIsRandom(rng, deckCount, draws, next.FingerprintGame, actor);
                     lane.Log.After(next.FingerprintGame, actionEvent);
@@ -1970,16 +2408,19 @@ internal static partial class TurnValueExperiment
                     if (parent != null)
                     {
                         child = new GumbelTrieNode(next, lane.Log, lane.ReplyLog, currentPhase) { Play = capturedPlay, RandomStep = randomStep };
-                        (parent.Children ??= new Dictionary<BotAction, GumbelTrieNode>()).Add(move, child);
+                        parent.Remember(move, child);
                     }
                 }
                 var gameAfter = next.FingerprintGame;
+                fastPathAudit?.Transition(move, next, reused, ReferenceEquals(gameAfter, gameBefore));
                 if (rerankEv)
                 {
                     if (pass) lane.BeforeEndRandom = lane.Random;
                     lane.Random |= randomStep;
                 }
                 lane.Path.Add(move);
+                // Snapshot the fair observation before a later move can consume this game.
+                if (proposalRoot != null) (lane.ProposalAfter ??= []).Add(FairReplayKey(gameAfter, actor));
                 if ((move.Type == PlayerTaskType.PLAY_CARD && (planEval || blunderGuards)) ||
                     (move.Type == PlayerTaskType.HERO_POWER && blunderGuards))
                 {
@@ -2020,7 +2461,7 @@ internal static partial class TurnValueExperiment
                         : world2max ? worldCount == 1 : effectiveQAgg == "max" || step == 0;
                     if (lane.OriginalLane != null)
                     {
-                        if (lane.ReplyLog != null && (!pass || truncCrnReply)) lane.ReplyLog.After(gameAfter, replyEvent);
+                        if (lane.ReplyLog != null && (!pass || truncCrnReply || batchedEvReply)) lane.ReplyLog.After(gameAfter, replyEvent);
                         lane.VerifiedSiblingWin = verified;
                         completed.Add(lane);
                         return false;
@@ -2029,7 +2470,7 @@ internal static partial class TurnValueExperiment
                     Record(lane, 1_000_000);
                     return false;
                 }
-                if (!reused && lane.ReplyLog != null && (!pass || truncCrnReply)) lane.ReplyLog.After(gameAfter, replyEvent);
+                if (!reused && lane.ReplyLog != null && (!pass || truncCrnReply || batchedEvReply)) lane.ReplyLog.After(gameAfter, replyEvent);
                 if (pass || next.IsTerminal || next.CurrentPlayerId != actor) completed.Add(lane);
                 else nextRunning.Add(lane);
                 return false;

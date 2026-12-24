@@ -275,6 +275,25 @@ namespace SabberStoneCore.Model
         private HistoryFact ProjectResolutionFact(HistoryFact f,HashSet<int> hidden,int owner)
         {
             int Visible(int id)=>hidden.Contains(id)?0:id;
+            // Reprojection after masking sees many already-anonymous movements. These
+            // facts are immutable. Share only when every projected ID is unchanged,
+            // retaining the boundary objects used to identify ledger prefixes.
+            if (f.Sequence > 1 && f.Sequence < Count)
+            {
+                switch (f)
+                {
+                    case ResidenceChangedFact move when move.EntityId == 0 ||
+                        move.ControllerId == owner && !hidden.Contains(move.EntityId):
+                    case ManaSpentFact paid when !hidden.Contains(paid.EntityId):
+                    case DamageResolvedHistoryFact hit when !hidden.Contains(hit.SourceId) && !hidden.Contains(hit.VictimId):
+                    case HeroHealthChangedFact life when !hidden.Contains(life.HeroId):
+                    case ArmorGainedFact armor when !hidden.Contains(armor.EntityId):
+                    case AttackHistoryFact attack when !hidden.Contains(attack.AttackerId) && !hidden.Contains(attack.TargetId):
+                    case PlayerActionFact moveAction when !hidden.Contains(moveAction.SourceId) && !hidden.Contains(moveAction.TargetId):
+                    case CombatStartedFact start when !hidden.Contains(start.AttackerId) && !hidden.Contains(start.TargetId):
+                        return f;
+                }
+            }
             if(f is ResidenceChangedFact r) return new ResidenceChangedFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,r.ControllerId==owner?Visible(r.EntityId):0,r.Zone,r.Entered);
             if(f is ManaSpentFact p) return new ManaSpentFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,Visible(p.EntityId),p.Mana,p.Health,p.ActionKind,p.RelatedPlayId,p.SpentLastMana);
             if(f is DamageResolvedHistoryFact d) return new DamageResolvedHistoryFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,Visible(d.SourceId),d.SourceKind,d.CastId,d.AttackId,d.ResolutionId,d.Cause,Visible(d.VictimId),d.VictimControllerId,d.VictimType,d.ArmorDamage,d.HealthDamage,d.PreHitHealth);

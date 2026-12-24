@@ -455,6 +455,8 @@ internal sealed class TurnBeam : INodeJob
         internal readonly Dictionary<int, int> DefinitionCounts = new Dictionary<int, int>();
         internal readonly Dictionary<(int, bool), int> Signatures = new Dictionary<(int, bool), int>();
         internal readonly Dictionary<string, int> RepeatedSignatures = new Dictionary<string, int>(StringComparer.Ordinal);
+        internal readonly List<(FairCard Card, bool Positional, bool Hand, int Id)> RepeatedCards =
+            new List<(FairCard, bool, bool, int)>();
         internal readonly HashSet<(PlayerTaskType, int, int, int, int, string)> Seen
             = new HashSet<(PlayerTaskType, int, int, int, int, string)>();
     }
@@ -481,7 +483,8 @@ internal sealed class TurnBeam : INodeJob
     private static BotAction[] Prune(FairFacts f, BotAction[] legal) =>
         (BotAction[])Prune(f, legal, action => new LegalAction(action));
 
-    private static IReadOnlyList<T> Prune<T>(FairFacts f, IReadOnlyList<T> legal, Func<T, LegalAction> describe)
+    private static IReadOnlyList<T> Prune<T>(FairFacts f, IReadOnlyList<T> legal, Func<T, LegalAction> describe,
+        List<T> pruneBuffer = null)
     {
         if (legal.Count <= 1) return legal;
         var scratch = pruneScratch ?? new PruneScratch();
@@ -517,7 +520,7 @@ internal sealed class TurnBeam : INodeJob
                         action.ChooseOne, action.Position, action.Choices);
                     if (!seen.Add(key)) {
                         if (kept == null) {
-                            kept = new List<T>(legal.Count);
+                            kept = pruneBuffer ?? new List<T>(legal.Count);
                             for (int j = 0; j < i; j++) kept.Add(legal[j]);
                         }
                         continue;
@@ -525,13 +528,16 @@ internal sealed class TurnBeam : INodeJob
                 }
                 kept?.Add(legal[i]);
             }
-            return kept == null ? legal : kept.ToArray();
+            if (kept == null) return legal;
+            if (pruneBuffer != null) return kept;
+            return kept.ToArray();
         } finally {
             if (legal.Count <= 256) {
                 cards.Clear();
                 scratch.DefinitionCounts.Clear();
                 signatures.Clear();
                 scratch.RepeatedSignatures.Clear();
+                scratch.RepeatedCards.Clear();
                 seen.Clear();
                 pruneScratch = scratch;
             }
@@ -561,6 +567,21 @@ internal sealed class TurnBeam : INodeJob
             // Definitions that appear only once cannot match another visible entity's signature.
             if (!known || !useTextForAll && scratch.DefinitionCounts[card.CardInternId] == 1)
                 cached = ++nextSignature;
+            else if (pruneBuffer != null && !useTextForAll)
+            {
+                // Repeated definitions are rare. Compare the exact signature fields without
+                // allocating text. Preserve the legacy spelling for IDs with a delimiter.
+                bool hand = positional && f.Own.Hand.Contains(card);
+                cached = 0;
+                foreach (var entry in scratch.RepeatedCards)
+                    if (entry.Positional == positional && entry.Hand == hand &&
+                        (!positional || entry.Card.Position == card.Position) && SameSignature(entry.Card, card))
+                    {
+                        cached = entry.Id;
+                        break;
+                    }
+                if (cached == 0) scratch.RepeatedCards.Add((card, positional, hand, cached = ++nextSignature));
+            }
             else
             {
                 signature.Clear();
@@ -581,6 +602,24 @@ internal sealed class TurnBeam : INodeJob
             signatures.Add(cacheKey, cached);
             return cached;
         }
+    }
+
+    private static bool SameSignature(FairCard a, FairCard b)
+    {
+        if (a.CardId != b.CardId || a.Cost != b.Cost || a.Attack != b.Attack || a.Health != b.Health ||
+            a.Armor != b.Armor || a.Durability != b.Durability || a.Taunt != b.Taunt ||
+            a.DivineShield != b.DivineShield || a.Frozen != b.Frozen || a.Exhausted != b.Exhausted) return false;
+        var left = (FairTags)a.Tags;
+        var right = (FairTags)b.Tags;
+        int i = 0, j = 0;
+        while (true)
+        {
+            while (i < left.Count && Ignore(left.RawKeys[i])) i++;
+            while (j < right.Count && Ignore(right.RawKeys[j])) j++;
+            if (i == left.Count || j == right.Count) return i == left.Count && j == right.Count;
+            if (left.RawKeys[i] != right.RawKeys[j] || left.RawValues[i++] != right.RawValues[j++]) return false;
+        }
+        static bool Ignore(int tag) => tag == (int)GameTag.ENTITY_ID || tag == (int)GameTag.ZONE_POSITION;
     }
     private static List<TurnLine> Distinct(List<TurnLine> ranked, int keep)
     {
@@ -724,20 +763,21 @@ internal sealed class TurnBeam : INodeJob
             new Dictionary<(PlayerTaskType, int, int, int, string), (int First, int Last)>();
         internal readonly List<PlayerTask> Family = new List<PlayerTask>();
         internal readonly List<PlayerTask> Result = new List<PlayerTask>();
+        internal readonly List<PlayerTask> Pruned = new List<PlayerTask>();
         internal int[] Next = new int[32];
     }
 
     [ThreadStatic] private static LegalTaskScratch taskScratch;
     private static readonly Func<PlayerTask, LegalAction> describeTask = task => new LegalAction(task);
 
-    internal static PlayerTask[] FilterLegalTasks(FairFacts facts, List<PlayerTask> legal)
+    internal static PlayerTask[] FilterLegalTasks(FairFacts facts, List<PlayerTask> legal, Func<int, PlayerTask[]> rent = null)
     {
-        if (legal.Count <= 1) return legal.ToArray();
-        var pruned = Prune(facts, legal, describeTask);
+        if (legal.Count <= 1) return CopyTasks(legal, rent);
         var scratch = taskScratch ?? new LegalTaskScratch();
         taskScratch = null;
         try
         {
+            var pruned = Prune(facts, legal, describeTask, FairBotState.FastPath ? scratch.Pruned : null);
             if (scratch.Next.Length < pruned.Count) Array.Resize(ref scratch.Next, pruned.Count);
             Array.Clear(scratch.Next, 0, pruned.Count);
             for (int i = 0; i < pruned.Count; i++)
@@ -751,7 +791,7 @@ internal sealed class TurnBeam : INodeJob
                 else scratch.Families.Add(key, (i, i));
             }
             if (scratch.Families.Count == pruned.Count)
-                return pruned as PlayerTask[] ?? legal.ToArray();
+                return pruned is PlayerTask[] array && rent == null ? array : CopyTasks(pruned, rent);
             var board = new PlacementBoard();
             for (int i = 0; i < pruned.Count; i++)
             {
@@ -764,15 +804,25 @@ internal sealed class TurnBeam : INodeJob
                 AppendPlacements(facts, scratch.Family, ref board, scratch.Result, describeTask);
                 scratch.Family.Clear();
             }
-            return scratch.Result.ToArray();
+            return CopyTasks(scratch.Result, rent);
         }
         finally
         {
             scratch.Families.Clear();
             scratch.Family.Clear();
             scratch.Result.Clear();
-            if (pruned.Count <= 256) taskScratch = scratch;
+            scratch.Pruned.Clear();
+            if (legal.Count <= 256) taskScratch = scratch;
         }
+    }
+
+    private static PlayerTask[] CopyTasks(IReadOnlyList<PlayerTask> tasks, Func<int, PlayerTask[]> rent)
+    {
+        if (tasks.Count == 0) return Array.Empty<PlayerTask>();
+        var copy = rent == null ? new PlayerTask[tasks.Count] : rent(tasks.Count);
+        if (tasks is List<PlayerTask> list) list.CopyTo(copy);
+        else for (int i = 0; i < tasks.Count; i++) copy[i] = tasks[i];
+        return copy;
     }
 
     private readonly struct ActionFamilyKey : IEquatable<ActionFamilyKey>

@@ -117,8 +117,42 @@ class FastServerTests(unittest.TestCase):
                                         mixed_policy_batches=1, errors=0))
         self.assertEqual(worker.sampling_stats(), {})
 
+    def test_async_merges_queued_requests_without_fragmenting_a_full_batch(self):
+        worker = self.gated_worker(fast_batch=512, async_batch=True)
+        slot = object(), {}, config(), 0
+        worker.predict = Mock(side_effect=lambda model, size, cfg, op, rows, **kw: rows)
+        batches = [list(range(n)) for n in (128, 128, 512, 290)]
+        responses = [self.enqueue(worker, slot, 2, rows) for rows in batches]
+        worker.gate.set()
+        self.assertEqual([response.result(5) for response in responses], batches)
+        self.assertEqual([len(call.args[4]) for call in worker.predict.call_args_list], [256, 512, 290])
+
+    def test_cross_client_coalescing_uses_first_deadline_and_never_waits_for_full_batches(self):
+        with self.assertRaisesRegex(ValueError, "requires fast_sampling"):
+            self.worker(fast_coalesce_us=100)
+        for delay in (-1, 1000001):
+            with self.assertRaisesRegex(ValueError, "fast_coalesce_us"):
+                self.gated_worker(fast_coalesce_us=delay)
+        worker = self.gated_worker(fast_batch=1024, fast_coalesce_us=1000000, async_batch=True)
+        slot = object(), {}, config(), 0
+        worker.predict = Mock(side_effect=lambda model, size, cfg, op, rows, **kw: rows)
+        worker.queue = Mock(wraps=server.SimpleQueue())
+        requests = [server.SamplingRequest(slot, 2, [i] * n) for i, n in enumerate((64, 448, 1024, 1))]
+        requests[-1].queued -= 2  # Already older than the entire waiting budget.
+        for request in requests:
+            worker.queue.put(request)
+        worker.gate.set()
+        for request in requests:
+            self.assertEqual(request.future.result(5), request.rows)
+        self.assertEqual([len(call.args[4]) for call in worker.predict.call_args_list], [512, 1024, 1])
+        waits = [call.kwargs["timeout"] for call in worker.queue.get.call_args_list if "timeout" in call.kwargs]
+        self.assertEqual(len(waits), 1)
+        self.assertTrue(0 < waits[0] <= 1.)
+
     def test_batch_limit_and_atomic_group(self):
-        worker = self.gated_worker()
+        self.assertEqual(self.gated_worker().fast_batch, 256)
+        self.assertEqual(server.MAX_BATCH, 512)
+        worker = self.gated_worker(fast_batch=512)
         worker.predict = Mock(side_effect=lambda model, size, cfg, op, rows, **kw: rows)
         slot = object(), {}, config(), 0
         values = list(range(server.MAX_BATCH * 2 - 1))
@@ -464,6 +498,23 @@ class FastServerTests(unittest.TestCase):
         for option in ("bench_graph_ties", "bench_audit_ties", "policy_cache"):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, "mutually exclusive"):
                 self.worker(fast_sampling=True, sim_graph=True, **{option: True})
+
+    def test_tie_diagnostics_never_skip_an_unserved_partition(self):
+        rows = [two_action_row(i) for i in range(3)]
+        graph = [(1., [1., 0.]), None, (3., [1., 1.])]
+        eager = [(2., [0., 1.]), (4., [1., 0.])]
+        for option in ("sim_graph", "bench_graph_ties", "bench_audit_ties"):
+            with self.subTest(option=option):
+                audit = option == "bench_audit_ties"
+                worker = self.worker(fast_sampling=True, **{option: True})
+                with patch("autostone_fast_inference.predict_fast_batch", return_value=(graph.copy(), [1, 2])), \
+                        patch.object(server.InferenceWorker, "_predict_eager", return_value=eager if audit else eager[:1]):
+                    result = worker.submit((object(), {}, config(), 0), 3, rows)
+                self.assertEqual(result, [graph[0], eager[0], eager[1] if audit else graph[2]])
+                stats = worker.sampling_stats(detailed=True)[3]
+                self.assertEqual((stats["tie_rows"], stats["skipped_tie_rows"], stats["audit_policy_rows"]),
+                                 (1, int(not audit), int(audit)))
+                self.assertEqual(stats["eager_rows"], 2 if audit else 1)
 
     def test_tie_diagnostics_report_skips_and_audit_recomputed_policy_rows(self):
         rows = []

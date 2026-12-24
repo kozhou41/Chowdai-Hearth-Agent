@@ -14,6 +14,12 @@
 *.coverage*
 
 # Python and native extensions
+!/exp/native_infer/src/bin/
+/exp/native_infer/target/
+/exp/native_infer/**/weights.bin
+/exp/native_infer/**/manifest.json
+/exp/native_infer/**/*.weights.bin
+/exp/native_infer/**/*.manifest.json
 __pycache__/
 *.py[cod]
 *.egg-info/

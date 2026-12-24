@@ -29,23 +29,20 @@ namespace SabberStoneCore.Actions
         public static void RedactSuspiciousOffers(Game game)
         {
             if (!game.HasWatfinRule) return;
-            // Runs on every search clone: walk the id slots instead of copying Values (the list itself is not changed).
+            // Keep dormant deck and graveyard actors shared. Conditional hand
+            // features consult the actor's own controller, so those actors must
+            // stay branch-local as they were after the full redaction scan.
             var entities = game.IdEntityDic;
-            bool hasWatfin = false;
             for (int id = 0, n = entities.Capacity; id < n; id++)
             {
-                string definition = entities.At(id)?.Card.Id;
-                if (definition == "JAIL_EVENT_100" || definition == "JAIL_EVENT_100t")
-                {
-                    hasWatfin = true;
-                    break;
-                }
-            }
-            if (!hasWatfin) return;
-            for (int id = 0, n = entities.Capacity; id < n; id++)
-            {
-                var actor = entities.At(id);
-                if (actor != null) CardSets.Client.Sets.Watfin.RedactForFairView(actor);
+                var actor = entities.RawAt(id);
+                if (actor == null) continue;
+                int creator = actor[GameTag.CREATOR];
+                if (actor.Card.Id == "JAIL_EVENT_100t" ||
+                    (uint)creator < (uint)n && entities.RawAt(creator)?.Card.Id == "JAIL_EVENT_100")
+                    CardSets.Client.Sets.Watfin.RedactForFairView(entities.At(id));
+                else if (actor.Game != game && actor.Zone?.Type == Zone.HAND && PoweredUp.HasCondition(actor.Card))
+                    entities.At(id);
             }
         }
 

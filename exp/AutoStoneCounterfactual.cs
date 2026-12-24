@@ -60,6 +60,7 @@ internal static partial class TurnValueExperiment
             throw new ArgumentException("Expected workers and mull_draws >= 1, nonnegative lethal_ms and finite nonnegative temp.");
 
         var cases = ReadCfCases(casesPath);
+        foreach (var item in cases) ValidateDevSeedRange(item.Seed, 1, options);
         var search = AutoSearch(options);
         if (!string.IsNullOrEmpty(search.ExplainLog))
         {

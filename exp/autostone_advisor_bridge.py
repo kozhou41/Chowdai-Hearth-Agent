@@ -130,10 +130,33 @@ def relay(command, cwd, stop, port):
         return 0 if stop.is_set() else child.returncode
 
 
-def main():
+def add_mixed_options(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--v62", action="store_true", help="Serve a V62 checkpoint or ensemble")
+    mode.add_argument("--v7", action="store_true", help="Serve the frozen S8 V62 + AutoStoneNet ensemble")
+    parser.add_argument("--tokenizer", type=Path)
+    parser.add_argument("--raw-heads", type=int)
+    for option in ("policy-ensemble", "policy-weights", "value-ensemble", "value-weights",
+                   "value-mask-modes", "mulligan-ckpt", "aux-autonet-ckpt", "aux-autonet-policy-ckpt"):
+        parser.add_argument(f"--v62-{option}", dest=f"v62_{option.replace('-', '_')}0")
+    for bucket in ("sot", "turn0"):
+        parser.add_argument(f"--v62-aux-autonet-{bucket}-ckpt", dest=f"v62_aux_autonet_{bucket}_ckpt0")
+        parser.add_argument(f"--v62-aux-autonet-{bucket}-alpha", dest=f"v62_aux_autonet_{bucket}_alpha0", type=float)
+    parser.add_argument("--v62-aux-autonet-alpha", dest="v62_aux_autonet_alpha0", type=float, default=0.5)
+    parser.add_argument("--v62-aux-autonet-policy-alpha", dest="v62_aux_autonet_policy_alpha0", type=float, default=0.0)
+    parser.add_argument("--v62-aux-autonet-turn0", dest="v62_aux_autonet_turn00",
+                        action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--v62-eot-only-value", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--v62-eot-mask-mode", dest="v62_eot_mask_mode0",
+                        choices=("legacy", "keep_curr_turn", "none"), default="legacy")
+    parser.add_argument("--policy-logit-scale", dest="policy_logit_scale0", type=float, default=1.0)
+    parser.set_defaults(max_batch=None)
+
+
+def main(argv=None):
     exp_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ckpt", type=Path, required=True)
+    parser.add_argument("--ckpt", type=Path)
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--decks", type=Path, default=exp_dir / "standard-decks-v3722.json")
     parser.add_argument("--label", default="HearthPilot")
@@ -143,7 +166,7 @@ def main():
     parser.add_argument("--gumbel-m", type=int, default=8)
     parser.add_argument("--lethal-k", type=int, default=64)
     parser.add_argument("--q-agg", default="world2max")
-    parser.add_argument("--eot-eval", default="delta")
+    parser.add_argument("--eot-eval")
     parser.add_argument("--q-norm", default="minmax")
     parser.add_argument("--delta-v-beta", type=float, default=0.0)
     parser.add_argument("--lethal-ms", type=int, default=15)
@@ -159,10 +182,29 @@ def main():
     parser.add_argument("--ev-rerank-rollout", type=int, choices=(0, 1), default=None)
     parser.add_argument("--end-turn-completion", type=int, choices=(0, 1), default=None)
     parser.add_argument("--deck-plans", type=str, default="")
-    args = parser.parse_args()
-    ckpt, dll = args.ckpt.resolve(), args.worker.resolve()
+    add_mixed_options(parser)
+    args = parser.parse_args(argv)
+    if args.v7:
+        if args.ckpt is not None:
+            parser.error("--v7 selects its own frozen checkpoints; omit --ckpt")
+        from v62.v7_manifest import V7_BASELINE, frozen_v7_slot
+
+        try:
+            args.ckpt, options = frozen_v7_slot()
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        vars(args).update(options)
+        args.v62_eot_only_value = V7_BASELINE["eot_only_value"]
+    # The legacy bridge defaults to AutoStone's delta head, which V62 does not have.
+    args.eot_eval = args.eot_eval or ("neural" if args.v62 or args.v7 else "delta")
+    if args.ckpt is None and not (args.v62 and args.v62_policy_ensemble0):
+        parser.error("--ckpt, --v7 or a --v62 policy ensemble is required")
+    ckpt = args.ckpt.resolve() if args.ckpt else None
+    dll = args.worker.resolve()
     deck_plans = (exp_dir / args.deck_plans).resolve() if args.deck_plans else None
-    for path in (ckpt, dll, deck_plans):
+    if args.tokenizer is not None:
+        args.tokenizer = args.tokenizer.resolve()
+    for path in (ckpt, dll, deck_plans, args.tokenizer):
         if path is not None and not path.is_file():
             parser.error(f"file not found: {path}")
     dotnet = resolve_dotnet()
@@ -178,12 +220,32 @@ def main():
     if device == "cpu":
         torch.set_num_threads(1)
     bf16 = device == "cuda" if args.bf16 is None else args.bf16
-    worker = InferenceWorker(device, bf16, compile_model=False)
+    mixed = args.v62 or args.v7
+    if mixed:
+        from v62.gpu_server import MixedAutoServer, MixedWorker
+
+        for key, spec in vars(args).copy().items():
+            if key.startswith("v62_") and key.endswith(("ensemble0", "ckpt0")) and spec:
+                # Resolve before launching the advisor, which uses exp/ as its cwd.
+                paths = [Path(item.strip()).resolve() for item in spec.split(",")]
+                for path in paths:
+                    if not path.is_file():
+                        parser.error(f"file not found: {path}")
+                setattr(args, key, ",".join(map(str, paths)))
+        args.device, args.bf16 = device, bf16
+        worker = MixedWorker(args)
+        server_class, server_options = MixedAutoServer, {"static_weights": True}
+    else:
+        worker = InferenceWorker(device, bf16, compile_model=False)
+        server_class, server_options = AutoServer, {}
     try:
-        worker.reload(0, ckpt)
+        if mixed:
+            worker.add_v62(0, ckpt, args)
+        else:
+            worker.reload(0, ckpt)
         if stop.is_set():
             return 0
-        with AutoServer(("127.0.0.1", 0), worker) as server:
+        with server_class(("127.0.0.1", 0), worker, **server_options) as server:
             port = server.server_address[1]
             listener = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             listener.start()

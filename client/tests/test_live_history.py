@@ -476,3 +476,75 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual(["JAIL_850e2", "JAIL_850e"], fire_fly["enchantments"])
         self.assertEqual(1, fire_fly["dormant"])
         self.assertEqual(1, fire_fly["dormantTurns"])
+
+    def test_slime_em_tracks_captured_minions_and_excludes_deathrattle_or_dormant(self):
+        self.tracker.local_player_id = 1
+        self.begin_turn(5, 1)
+        self.entity(21, "CS2_182", 1, "PLAY", "MINION", ZONE_POSITION=2, ATK=4, HEALTH=5)
+        self.entity(22, "FP1_002", 1, "PLAY", "MINION", ZONE_POSITION=1, ATK=1, HEALTH=2)
+        self.entity(23, "EDR_840t1", 1, "PLAY", "MINION", ZONE_POSITION=3, ATK=3, HEALTH=3, DORMANT=1)
+        self.entity(24, "FIR_907", 1, "PLAY", "LOCATION", ZONE_POSITION=4, HEALTH=3)
+        self.entity(25, "CS2_231", 2, "PLAY", "MINION", ZONE_POSITION=1, ATK=1, HEALTH=1)
+
+        self.begin_turn(6, 2)
+
+        def resolve_slime_em():
+            ref = "[entityName=UNKNOWN ENTITY [cardType=INVALID] id=60 zone=HAND zonePos=1 cardId= player=2]"
+            self.start("POWER", ref)
+            self.entity(90, "CAP_805t", 1, "HAND", "SPELL", COST=3)
+            self.entity(91, "", 2, "HAND", "INVALID")
+            self.power("BLOCK_END")
+            self.start("DEATHS", "GameEntity")
+            self.power("TAG_CHANGE Entity=21 tag=ZONE value=GRAVEYARD",
+                       "TAG_CHANGE Entity=22 tag=ZONE value=GRAVEYARD",
+                       "TAG_CHANGE Entity=25 tag=ZONE value=GRAVEYARD")
+            self.start("TRIGGER", 22)
+            self.entity(92, "FP1_002t", 1, "PLAY", "MINION", ZONE_POSITION=1, ATK=1, HEALTH=1)
+            self.power("BLOCK_END", "BLOCK_END")
+
+        self.hidden_opponent_play(60, "CAP_805", "SPELL", resolve_slime_em)
+        self.begin_turn(7, 1)
+
+        req = self.tracker.build_advise_request()
+        ectoplasm = next(c for c in req["ownHand"] if c["entityId"] == 90)
+        self.assertEqual(["FP1_002", "CS2_182"], ectoplasm["capturedCardIds"])
+        sig_before = self.tracker.state_signature()
+
+        # Second Slime 'Em captures only the Deathrattle token without overwriting the first spell.
+        self.begin_turn(8, 2)
+
+        def resolve_second_slime_em():
+            ref = "[entityName=UNKNOWN ENTITY [cardType=INVALID] id=61 zone=HAND zonePos=1 cardId= player=2]"
+            self.start("POWER", ref)
+            self.power("TAG_CHANGE Entity=92 tag=TO_BE_DESTROYED value=1")
+            self.entity(93, "CAP_805t", 1, "HAND", "SPELL", COST=3)
+            self.power("BLOCK_END")
+
+        self.hidden_opponent_play(61, "CAP_805", "SPELL", resolve_second_slime_em)
+        self.begin_turn(9, 1)
+
+        hand_by_id = {c["entityId"]: c["capturedCardIds"] for c in self.tracker.build_advise_request()["ownHand"]}
+        self.assertEqual(["FP1_002", "CS2_182"], hand_by_id[90])
+        self.assertEqual(["FP1_002t"], hand_by_id[93])
+        self.assertNotEqual(sig_before, self.tracker.state_signature())
+
+        # Playing/transforming clears tracked capture metadata cleanly.
+        self.power("TAG_CHANGE Entity=90 tag=ZONE value=GRAVEYARD",
+                   "CHANGE_ENTITY - Updating Entity=93 CardID=CS2_029",
+                   "tag=CARDTYPE value=SPELL")
+        self.assertNotIn(90, self.tracker.captured_cards)
+        self.assertNotIn(93, self.tracker.captured_cards)
+
+    def test_slime_em_attached_enchantment_fallback_ignores_numeric_count(self):
+        self.tracker.local_player_id = 1
+        self.begin_turn(7, 1)
+        self.entity(4, "CS2_120", 1, "DECK", "MINION")
+        self.entity(30, "CS2_182", 1, "GRAVEYARD", "MINION")
+        self.entity(95, "CAP_805t", 1, "HAND", "SPELL", COST=3)
+        # Numeric count must not accidentally look up entity ID 4.
+        self.entity(96, "CAP_805e", 1, "PLAY", "ENCHANTMENT", ATTACHED=95, TAG_SCRIPT_DATA_NUM_1=4)
+        self.assertEqual([], self.tracker.build_advise_request()["ownHand"][0]["capturedCardIds"])
+
+        # Explicit entity reference on CAP_805e populates capturedCardIds (e.g. mid-game attach).
+        self.entity(97, "CAP_805e", 1, "PLAY", "ENCHANTMENT", ATTACHED=95, TAG_SCRIPT_DATA_ENT_1=30)
+        self.assertEqual(["CS2_182"], self.tracker.build_advise_request()["ownHand"][0]["capturedCardIds"])

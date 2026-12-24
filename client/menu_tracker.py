@@ -11,6 +11,10 @@ RE_SCENE_PRE_UNLOAD = re.compile(r"LoadingScreen\.OnScenePreUnload\(\)\s*-\s*pre
 RE_FIND_GAME_STATE = re.compile(r"GameMgr\.ChangeFindGameState\(\)\s*-\s*state:\s*(\w+)")
 RE_GAMEPLAY_AWAKE = re.compile(r"Gameplay\.Awake\(\)\s*-\s*CurrentMode=(\w+)")
 RE_DECK_HEADER = re.compile(r"(?:^|\s)###\s+(.+?)\s*$")
+RE_DECK_ID = re.compile(r"(?:^|\s)#\s*Deck ID\s*:\s*([0-9]+)\s*$", re.IGNORECASE)
+RE_DELETED_DECK = re.compile(
+    r"(?:^|\s)Deleted Deck\b(?:\s*(?:ID\b\s*)?:?\s*([0-9]+)\s*$)?", re.IGNORECASE,
+)
 RE_DECK_CODE = re.compile(r"(?:^|\s)(AAE[A-Za-z0-9+/=]{16,})\s*$")
 
 DECKSTRING_FORMATS = {
@@ -58,10 +62,12 @@ class MenuLogTracker:
         self.transitioning_to_gameplay = False
         self.find_game_state = "INVALID"
         self.decks: list[list[str]] = []  # [[name, format_tag], ...]
+        self._deck_ids: list[str | None] = []
         self.last_queued_deck = ""
         self.queue_deck_serial = 0
         self._pending_finding_deck = False
         self._pending_deck_dump = False
+        self._pending_deleted_deck = False
         self._active_deck_idx: int | None = None
         self._saw_deck_footer = False
 
@@ -159,33 +165,60 @@ class MenuLogTracker:
         if m_gp:
             self._set_scene(m_gp.group(1), now=now)
 
+    def _remove_inactive_deck_by_id(self, deck_id: str):
+        for idx, known_id in enumerate(self._deck_ids):
+            if known_id == deck_id and idx != self._active_deck_idx:
+                self.decks.pop(idx)
+                self._deck_ids.pop(idx)
+                if self._active_deck_idx is not None and idx < self._active_deck_idx:
+                    self._active_deck_idx -= 1
+                return
+
     def feed_decks_line(self, line: str, now=None):
         self.has_decks_log = True
         low = line.lower()
         if "deck contents received" in low:
             self._pending_deck_dump = True
             self._pending_finding_deck = False
+            self._pending_deleted_deck = False
             self._active_deck_idx = None
             return
         if "finding game with deck" in low:
             self._pending_finding_deck = True
             self._pending_deck_dump = False
+            self._pending_deleted_deck = False
             self._active_deck_idx = None
-            return
 
         m_hdr = RE_DECK_HEADER.search(line)
+        m_id = RE_DECK_ID.search(line)
+        prefix = line[:m_hdr.start()] if m_hdr else line
+        m_deleted = RE_DELETED_DECK.search(prefix)
+        if m_deleted:
+            self._active_deck_idx = None
+            self._pending_finding_deck = False
+            deck_id = m_id.group(1) if m_id else m_deleted.group(1)
+            self._pending_deleted_deck = deck_id is None
+            if deck_id is not None:
+                self._remove_inactive_deck_by_id(deck_id)
+            return
+
         if m_hdr:
             name = m_hdr.group(1).strip()
             if not name:
                 return
+            self._pending_deleted_deck = False
             if self._pending_finding_deck:
                 self.last_queued_deck = name
                 self.queue_deck_serial += 1
                 self._pending_finding_deck = False
                 self._active_deck_idx = None
                 return
-            if self._pending_deck_dump or (self.decks and self._saw_deck_footer and self.decks[0][0] == name):
+            is_edit = "finished editing deck" in prefix.lower()
+            if self._pending_deck_dump or (
+                not is_edit and self.decks and self._saw_deck_footer and self.decks[0][0] == name
+            ):
                 self.decks = [[name, "UNKNOWN"]]
+                self._deck_ids = [None]
                 self._active_deck_idx = 0
                 self._pending_deck_dump = False
                 self._saw_deck_footer = False
@@ -195,24 +228,41 @@ class MenuLogTracker:
                     self._active_deck_idx = idx
                     return
             self.decks.append([name, "UNKNOWN"])
+            self._deck_ids.append(None)
             self._active_deck_idx = len(self.decks) - 1
             return
 
+        if m_id:
+            deck_id = m_id.group(1)
+            if self._pending_deleted_deck:
+                self._pending_deleted_deck = False
+                self._remove_inactive_deck_by_id(deck_id)
+            elif self._active_deck_idx is not None:
+                active_id = self._deck_ids[self._active_deck_idx]
+                if active_id is not None and active_id != deck_id:
+                    name = self.decks[self._active_deck_idx][0]
+                    self.decks.append([name, "UNKNOWN"])
+                    self._deck_ids.append(deck_id)
+                    self._active_deck_idx = len(self.decks) - 1
+                else:
+                    self._deck_ids[self._active_deck_idx] = deck_id
+                self._remove_inactive_deck_by_id(deck_id)
+            return
+
+        if self._active_deck_idx is None or self._active_deck_idx >= len(self.decks):
+            return
         m_code = RE_DECK_CODE.search(line)
         if m_code:
             self._saw_deck_footer = True
-            if self._active_deck_idx is not None and self._active_deck_idx < len(self.decks):
-                fmt = decode_deckstring_format(m_code.group(1))
-                if fmt:
-                    self.decks[self._active_deck_idx][1] = fmt
+            fmt = decode_deckstring_format(m_code.group(1))
+            if fmt:
+                self.decks[self._active_deck_idx][1] = fmt
             return
 
         if "想要使用这副套牌" in line or "to use this deck" in low:
             self._saw_deck_footer = True
             return
 
-        if self._active_deck_idx is None or self._active_deck_idx >= len(self.decks):
-            return
         if "标准模式" in line or "format: standard" in low:
             self.decks[self._active_deck_idx][1] = "STANDARD"
         elif "狂野模式" in line or "format: wild" in low:

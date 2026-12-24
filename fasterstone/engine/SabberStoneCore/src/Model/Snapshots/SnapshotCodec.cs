@@ -48,6 +48,9 @@ namespace SabberStoneCore.Model.Snapshots
         }
 
         internal static string EncodeDefinition(Card card, bool detached = false)
+            => Convert.ToBase64String(EncodeDefinitionBytes(card, detached));
+
+        internal static byte[] EncodeDefinitionBytes(Card card, bool detached)
         {
             byte version = card.HasBoardHistoryDisplays ? (byte)3 : card.HealthCostCondition != null ? (byte)2 :
                 card.Dormant == null && card.Shatter == null && card.HandProgress == null
@@ -55,7 +58,7 @@ namespace SabberStoneCore.Model.Snapshots
             return EncodeDefinition(detached ? card.Clone() : card, version);
         }
 
-        private static string EncodeDefinition(Card card, byte version)
+        private static byte[] EncodeDefinition(Card card, byte version)
         {
             var codec = new SnapshotCodec { _definitionVersion = version };
             using (var stream = new MemoryStream())
@@ -70,12 +73,14 @@ namespace SabberStoneCore.Model.Snapshots
                 if (codec._definitionNeedsTriggerUpgrade) return EncodeDefinition(card, (byte)6);
                 if (codec._definitionNeedsTargetingUpgrade) return EncodeDefinition(card, (byte)5);
                 if (codec._definitionNeedsUpgrade) return EncodeDefinition(card, (byte)4);
-                return Convert.ToBase64String(stream.ToArray());
+                return stream.ToArray();
             }
         }
         internal static Card DecodeDefinition(string data)
+            => DecodeDefinition(Convert.FromBase64String(data));
+
+        internal static Card DecodeDefinition(byte[] bytes)
         {
-            var bytes = Convert.FromBase64String(data);
             if (bytes.Length > MaxBytes) throw new SerializationException("History definition exceeds size limit.");
             var codec = new SnapshotCodec { _definitionVersion = bytes.Length > 0 && bytes[0] == 255 ? (byte)1 : (byte)0 };
             using (var stream = new MemoryStream(bytes, false))

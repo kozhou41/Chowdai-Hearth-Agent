@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Diagnostics;
 using SabberStoneCore.Actions;
+using SabberStoneCore.EffectSystem;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -134,6 +136,7 @@ internal static partial class TurnValueExperiment
         VerifyActiveQuest();
         VerifyVanillaTokenAliases();
         VerifyAssembledDamageReentry();
+        VerifyChoiceComponents();
         VerifyRetail372(meta);
         Console.WriteLine("advisor-live-smoke: PLAY_CARD -> ACTIVATE_OLD_GOD + two CHOOSEs -> reused MINION_ATTACK; PASS");
         return 0;
@@ -694,6 +697,226 @@ internal static partial class TurnValueExperiment
             Require(acolyte.Zone == player.GraveyardZone && player.HandZone.Any(c => c.Card.Id == attendant.Id) &&
                 lethalGame.IsSnapshotBoundary, "the Acolyte must draw on its first lethal hit");
             Console.WriteLine("advisor-live-smoke: assembled damage trigger reentry passed");
+        }
+
+        void VerifyChoiceComponents()
+        {
+            var body = Cards.FromId("CATA_304");
+            var donor = Cards.FromId("CORE_EX1_007");
+            Require(ResolveAssembledCard(body, 1, 1) == body &&
+                ResolveAssembledCard(body, int.MaxValue, 1) == body &&
+                ResolveAssembledCard(body, 1, Cards.FromId("CS2_023").AssetId) == body,
+                "Sentinel, unknown, and unsupported Assemble halves must fall back to the base card");
+            var deck = new ImportedDeck("choice-smoke", "Choice smoke", FormatType.FT_STANDARD,
+                Cards.FromId("HERO_01"), [body, donor], new Dictionary<string, string[]>());
+            var brain = new BrainOptions();
+            request = new AdvisorRequest { Turn = 8, OwnHero = new LiveHeroDto { BaseMana = 10 } };
+
+            var game = Build(out _, out _);
+            var own = game.Player1;
+            var context = new EffectContext(game, own.Id, own.Hero.Id);
+            Require(context.DiscoverWithDarkGift([body, donor, Cards.FromId("CS2_182")]), "Dark Gift did not open");
+            var state = Encode(game, out var pointers);
+            foreach (int offerId in own.Choice.Choices)
+            {
+                var offer = game.IdEntityDic[offerId];
+                var gift = DarkGifts.Registry.Single(g => g.SpellId == game.IdEntityDic[offer[GameTag.DARK_GIFT_ENTITY]].Card.Id);
+                var token = state.Tokens[pointers[offerId] - 1];
+                Require(token.Zone == 8 && Has(token, gift.EnchantmentId, CompEnchantment) &&
+                    !Has(token, gift.SpellId, CompEnchantment), "pre-pick Dark Gift lacked its enchantment component");
+                Require(ExtractComponents(game, offer, null, false, false).CompRoles == null,
+                    "opponent Dark Gift leaked a private component");
+            }
+
+            request.OwnHero.Class = "HUNTER";
+            request.OwnHand = [new LiveHandCardDto { CardId = "BE_553", Cost = 1 }];
+            game = Build(out _, out _);
+            Require(game.Process(game.Player1.Options().First(t => t.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
+                t.Source?.Card?.Id == "BE_553")), "Assemble donor prompt did not open");
+            var frame = game.Resolution.CurrentEffect;
+            Require(frame is { NextStep: 2 } && game.Player1.Choice.Choices.Count > 0, "missing Assemble donor frame");
+            var pendingBody = game.IdEntityDic[frame.Restore(game).Number];
+            Require(pendingBody.Zone?.Type == Zone.SETASIDE, "Assemble body was not set aside");
+            state = Encode(game, out pointers);
+            foreach (int id in game.Player1.Choice.Choices)
+            {
+                var token = state.Tokens[pointers[id] - 1];
+                Require(token.Zone == 8 && Has(token, pendingBody.Card.Id, CompCreator),
+                    "Assemble donor did not expose exactly one body component");
+            }
+
+            request.OwnHand =
+            [
+                new LiveHandCardDto { EntityId = 201, CardId = body.Id, Cost = 3, Attack = 9, Health = 10,
+                    AssembleFirstHalfDbfId = donor.AssetId, AssembleSecondHalfDbfId = 1 },
+                new LiveHandCardDto { EntityId = 202, CardId = body.Id, Cost = 4,
+                    AssembleSecondHalfDbfId = donor.AssetId }
+            ];
+            request.OwnBoard = [BoardCard(203, body.Id, 7, 9)];
+            request.OwnBoard[0].Damage = 2;
+            request.OwnBoard[0].AssembleFirstHalfDbfId = donor.AssetId;
+            request.EnemyBoard = [BoardCard(204, body.Id, 5, 10)];
+            request.EnemyBoard[0].AssembleFirstHalfDbfId = 1;
+            request.EnemyBoard[0].AssembleSecondHalfDbfId = donor.AssetId;
+            game = Build(out var liveIds, out _);
+            state = Encode(game, out pointers);
+            foreach (var (live, top, bottom, zone) in new[]
+                { (201, donor.Id, body.Id, 3), (202, body.Id, donor.Id, 3),
+                  (203, donor.Id, body.Id, 4), (204, body.Id, donor.Id, 5) })
+            {
+                var token = state.Tokens[pointers[liveIds.Single(p => p.Value == live).Key] - 1];
+                Require(token.Zone == zone && Has(token, top, CompAssembleFirstHalf) &&
+                    Has(token, bottom, CompAssembleSecondHalf) && AutoHasParts(token.CompRoles),
+                    $"Assemble snapshot lost ordered halves for entity {live}");
+            }
+            Require(game.Player1.HandZone[0] is Minion { Cost: 3, AttackDamage: 9, Health: 10 },
+                $"Assemble changed hand stats: cost={game.Player1.HandZone[0].Cost}, atk={((Minion)game.Player1.HandZone[0]).AttackDamage}, hp={((Minion)game.Player1.HandZone[0]).Health}");
+            Require(game.Player1.BoardZone[0] is Minion { AttackDamage: 7, Damage: 2, Health: 7 } &&
+                game.Player2.BoardZone[0] is Minion { AttackDamage: 5, Health: 10 }, "Assemble changed board stats");
+
+            request.OwnBoard = [];
+            request.EnemyBoard = [];
+            request.OwnHand = [];
+            request.PendingChoice = true;
+            request.Type = "choose";
+            request.ChoiceLayout = "assemble";
+            request.ChoiceSource = "BE_553";
+            request.AssembleTarget = new LiveHandCardDto { CardId = body.Id, Cost = 1 };
+            request.ChoiceOptions = JsonSerializer.Deserialize<LiveHandCardDto[]>("""
+                [
+                  {"entityId": 301, "cardId": "CORE_EX1_007", "assembleSide": "left", "assembleSlot": "first"},
+                  {"entityId": 302, "cardId": "CORE_EX1_007", "assembleSide": "left", "assembleSlot": "second"},
+                  {"entityId": 303, "cardId": "CORE_EX1_110", "assembleSide": "right", "assembleSlot": "first"},
+                  {"entityId": 304, "cardId": "CORE_EX1_110", "assembleSide": "right", "assembleSlot": "second"}
+                ]
+                """, AdvisorJsonOpts);
+            var existing = new LiveHandCardDto { EntityId = 205, CardId = body.Id, Cost = 5, DarkGiftCardId = "EDR_100t2" };
+            var fullHand = new AdvisorRequest
+            {
+                OwnHero = new LiveHeroDto { BaseMana = 2 },
+                OwnHand = Enumerable.Repeat(new LiveHandCardDto { CardId = donor.Id }, 10).ToArray()
+            };
+            fullHand.OwnHand[4] = existing;
+            var result = BuildAssembleChoiceCard(existing, request.ChoiceOptions[0]);
+            var post = BuildPostChoiceRequest(fullHand, result, false, existing.EntityId);
+            var probe = BuildChoiceProbeRequest(fullHand, result, darkGiftAlreadyApplied: true);
+            Require(fullHand.OwnHand[4] == existing && post.OwnHand.Length == 10 &&
+                post.OwnHand[4].EntityId == result.EntityId && !post.OwnHand[4].ApplyDarkGiftStats &&
+                probe.OwnHero.BaseMana == result.Cost && !probe.OwnHand[0].ApplyDarkGiftStats,
+                "Assemble must replace its slot in a full hand and preserve the existing Dark Gift discount");
+            VerifyAdvice(301, (token, i) => Has(token, request.ChoiceOptions[i].CardId,
+                i % 2 == 0 ? CompAssembleFirstHalf : CompAssembleSecondHalf), body.Id);
+
+            request.ChoiceLayout = "";
+            request.ChoiceSource = "MEND_046";
+            request.AssembleTarget = null;
+            request.ChoiceOptions = new[] { "CORE_CS2_029", "CORE_CS2_032", "CORE_EX1_391", "CS2_023" }
+                .Select((id, i) => new LiveHandCardDto { EntityId = 401 + i, CardId = id }).ToArray();
+            VerifyAdvice(401, (token, i) => Has(token, request.ChoiceOptions[i].CardId, CompStoredSpell), "MEND_046t");
+            VerifyRetailAssemble();
+            Console.WriteLine("advisor-live-smoke: Dark Gift offers, both Assemble half orders, and four-option Assemble/Bashana passed");
+
+            void VerifyRetailAssemble()
+            {
+                const string bodyId = "MEND_045", chariotId = "BE_701", approximation = "已按白板属性近似";
+                const int chariotDbf = 129943, missingHalf = 1;
+                var retailBody = Cards.FromId(bodyId);
+                var donors = new[] { Cards.FromId(chariotId), Cards.FromId("CATA_EVENT_000") };
+                Require(donors[0].AssetId == chariotDbf && donors.Append(retailBody).All(c => c.AssetId > 1 &&
+                    !SabberStoneCore.Loader.AssembleCatalog.Supports(c)), "Expected known non-executable retail Assemble cards");
+
+                var target = new LiveHandCardDto { EntityId = 501, CardId = bodyId,
+                    Cost = retailBody.Cost, Attack = retailBody.ATK, Health = retailBody.Health };
+                var assembled = target.Copy();
+                assembled.CardType = "MINION";
+                assembled.AssembleFirstHalfDbfId = chariotDbf;
+                assembled.AssembleSecondHalfDbfId = retailBody.AssetId;
+                var board = BoardCard(502, bodyId, 7, 9);
+                board.AssembleFirstHalfDbfId = chariotDbf;
+                board.AssembleSecondHalfDbfId = missingHalf;
+                request = new AdvisorRequest { Turn = 8, OwnHero = new LiveHeroDto { Class = "DRUID", BaseMana = 4, UsedMana = 4 },
+                    OwnHand = [assembled], OwnBoard = [board] };
+                var warnings = new List<string>();
+                var restored = BuildLiveSnapshot(request, meta, warnings, out _);
+                var encoded = Encode(restored, out _);
+                Require(warnings.Count == 2 && warnings.All(w => w.Contains(approximation, StringComparison.Ordinal)),
+                    "Retail Assemble snapshot warnings: " + string.Join("; ", warnings));
+                Require(encoded.Tokens.Any(t => Matches(t, 3, chariotId, donorFirst: true)),
+                    "Retail Assemble lost the BE_701/MEND_045 hand components");
+                Require(encoded.Tokens.Any(t => Matches(t, 4, chariotId, donorFirst: true)),
+                    "Retail Assemble lost the BE_701/MEND_045 board components");
+
+                request.Type = "choose";
+                request.PendingChoice = true;
+                request.ChoiceLayout = "assemble";
+                request.ChoiceSource = "BE_044";
+                request.OwnHand = [target];
+                request.OwnBoard = [];
+                request.AssembleTarget = target;
+                request.ChoiceOptions = new[] { "first", "second" }.SelectMany(slot => donors.Select(card => (slot, card)))
+                    .Select((offer, i) => new LiveHandCardDto { EntityId = 510 + i,
+                        CardId = offer.card.Id, Cost = offer.card.Cost, AssembleSlot = offer.slot }).ToArray();
+                var batches = new List<AutoState[]>();
+                var advice = JsonSerializer.SerializeToElement(AutoAdvisorChoose(request, meta, deck, deck, brain,
+                    (states, _) => { batches.Add(states); return new float[states.Length]; }, "smoke", 0, Stopwatch.StartNew()));
+                var choiceWarnings = advice.GetProperty("warnings");
+                const int optionCount = 4;
+                Require(advice.GetProperty("ok").GetBoolean() && advice.GetProperty("options").GetArrayLength() == optionCount &&
+                    choiceWarnings.GetArrayLength() == optionCount && choiceWarnings.EnumerateArray().All(w =>
+                        w.GetString().Contains(approximation, StringComparison.Ordinal)), $"Retail Assemble advice: {advice}");
+                Require(batches.Count == 2 && batches[0].Length == optionCount && batches[1].Length == optionCount,
+                    "Retail Assemble did not evaluate all four options in both stages");
+                for (int i = 0; i < optionCount; i++)
+                {
+                    var option = request.ChoiceOptions[i];
+                    string donorId = option.CardId;
+                    bool donorFirst = option.AssembleSlot == "first";
+                    Require(batches[0][i].Tokens.Any(t => Matches(t, 3, donorId, donorFirst)),
+                        $"Retail Assemble did not sample the {donorId} {option.AssembleSlot}-slot result in hand");
+                    Require(batches[1].Any(s => s.Tokens.Any(t => Matches(t, 4, donorId, donorFirst))),
+                        $"Retail Assemble did not play the {donorId} {option.AssembleSlot}-slot result in its probe");
+                }
+                Console.WriteLine("advisor-live-smoke: retail Assemble passed");
+
+                static bool Matches(AutoToken token, int zone, string donorId, bool donorFirst) =>
+                    token.Zone == zone && token.CardId == bodyId &&
+                    Has(token, donorFirst ? donorId : bodyId, CompAssembleFirstHalf) &&
+                    Has(token, donorFirst ? bodyId : donorId, CompAssembleSecondHalf);
+            }
+
+            AutoState Encode(Game snapshot, out Dictionary<int, int> ids)
+            {
+                var trace = new AutoMatchTrace(2, deck, deck, brain, false, false);
+                trace.BeforeDecision(snapshot);
+                return EncodeAutoState(snapshot, snapshot.Player1, trace.Facts(snapshot, snapshot.Player1), [], [], 0, out ids);
+            }
+
+            void VerifyAdvice(int expected, Func<AutoToken, int, bool> valid, string resultId)
+            {
+                var batches = new List<AutoState[]>();
+                var advice = JsonSerializer.SerializeToElement(AutoAdvisorChoose(request, meta, deck, deck, brain,
+                    (states, _) =>
+                    {
+                        batches.Add(states);
+                        return batches.Count == 1 ? [1f, 0.8f, 0.6f, 0.4f] : new float[states.Length];
+                    }, "smoke", 15, Stopwatch.StartNew()));
+                Require(advice.GetProperty("ok").GetBoolean() && advice.GetProperty("warnings").GetArrayLength() == 0,
+                    $"Unexpected {request.ChoiceSource} advice warnings/errors: {advice}");
+                var options = advice.GetProperty("options");
+                Require(options.GetArrayLength() == 4 && options[0].GetProperty("entityId").GetInt32() == expected,
+                    $"Unexpected {request.ChoiceSource} option ranking: {advice}");
+                Require(batches.Count == 2 && batches[0].Length == 4 && batches[1].Length >= 4,
+                    $"{request.ChoiceSource} did not evaluate all four options and their plays");
+                for (int i = 0; i < 4; i++)
+                    Require(batches[0][i].Tokens.Any(t => t.Zone == 3 && t.CardId == resultId && valid(t, i)),
+                        $"{request.ChoiceSource} did not encode the result of {request.ChoiceOptions[i].CardId}");
+                Require(batches[1].All(s => s.Tokens.Any(t => t.Zone == 4 && t.CardId == resultId)),
+                    $"{request.ChoiceSource} probe did not play the reconstructed card: " +
+                    string.Join("; ", batches[1].Select(s => string.Join(",", s.Tokens.Where(t => t.Zone is 3 or 4).Select(t => $"{t.CardId}:{t.Zone}")))));
+            }
+
+            static bool Has(AutoToken token, string id, int role) => token.CompIds != null &&
+                token.CompIds.Zip(token.CompRoles).Count(p => p.First == id && p.Second == role) == 1;
         }
 
         static LiveBoardEntityDto BoardCard(int id, string cardId = "CS2_182", int attack = 4, int health = 5) =>

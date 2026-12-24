@@ -339,6 +339,17 @@ class NativePackTests(unittest.TestCase):
                               True)
                 self.assertEqual(graph.host_bytes.tobytes(), expected)
 
+    def test_slim_512_pack_matches_python(self):
+        shape = (512, 32, 28, 16)
+        graph = cpu_graph(self.cfg, shape)
+        row, = parse(payload(self.cfg, True, [(24, 0, 12, 18, 9)]), self.cfg, True)
+        rows = [dict(row, _premasked=True, _is_own_eot=False)] * 512
+        self.assertIs(native.try_validate(rows, self.cfg, VOCAB, True), True)
+        expected = python_pack(graph, rows)
+        graph.host_bytes.fill(0xA5)
+        self.assertIs(native.try_pack(rows, self.cfg, shape, graph.host_bytes, graph.views), True)
+        self.assertEqual(graph.host_bytes.tobytes(), expected)
+
     def test_rejects_overwide_cards_before_writing(self):
         shape = fast._stable_shape(self.rows[0], True, self.cfg)
         wide_shape = (shape[0], 65, *shape[2:])

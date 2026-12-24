@@ -212,7 +212,7 @@ namespace SabberStoneCore.Model
             Actions.Generic.ValidateDecisionPlay(this);
             Actions.Generic.ValidateDecisionSpell(this);
             Actions.TurnQueueRules.Validate(this, strictEvidence);
-            if (ClearWeapons != null && ClearWeapons.Any(id => !IdEntityDic.TryGetValue(id, out var hero) || !(hero is Entities.Hero)))
+            if (ClearWeapons != null && ClearWeapons.Any(id => !IdEntityDic.TryGetValue(id, out var entity) || !(entity is Entities.Weapon)))
                 throw new SerializationException("Invalid pending weapon removal.");
             string boundaryError = SnapshotBoundaryError;
             if (boundaryError != null) throw new NotSupportedException(boundaryError);

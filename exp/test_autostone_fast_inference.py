@@ -2,6 +2,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import gc
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,8 +14,9 @@ import pytest
 import torch
 
 import autostone_fast_inference as fast
-from autostone_gpu_server import InferenceWorker
-from train_autostone import AutoConfig, AutoStoneNet, eot_mask_tag_ids, pack_history, pack_states, save_checkpoint
+from autostone_gpu_server import AutoServer, InferenceWorker
+from train_autostone import (AutoConfig, AutoStoneNet, eot_mask_tag_ids, load_checkpoint, pack_history, pack_states,
+                             save_checkpoint)
 
 
 CFG = AutoConfig(
@@ -65,6 +68,43 @@ def make_model(device, config=CFG):
 
 def predict(model, opcode, rows, *, device="cuda", bf16=True):
     return fast.predict_fast(model, VOCAB_SIZE, model.config, opcode, rows, 1, device=device, bf16=bf16)
+
+
+@pytest.mark.parametrize("role_vocab", [8, 9])
+@pytest.mark.parametrize("premasked", [False, True])
+def test_second_half_wire_role_matches_checkpoint(role_vocab, premasked):
+    cfg = replace(CFG, comp_role_vocab=role_vocab)
+    model = make_model("cpu", cfg)
+    row = make_row(3, 2)
+    row["tok_comp_roles"][0, 0] = 8
+    if premasked:
+        row["_premasked"] = True
+    folded = {**row, "tok_comp_roles": row["tok_comp_roles"].copy()}
+    if role_vocab == 8:
+        folded["tok_comp_roles"][0, 0] = 2
+
+    worker = InferenceWorker("cpu", False, False)
+    try:
+        for opcode in (1, 2, 3):
+            expected = worker.predict(model, VOCAB_SIZE, cfg, opcode, [folded])
+            actual = worker.predict(model, VOCAB_SIZE, cfg, opcode, [row])
+            if opcode == 2:
+                np.testing.assert_array_equal(actual, expected)
+            else:
+                assert actual[0][0] == expected[0][0]
+                np.testing.assert_array_equal(actual[0][1], expected[0][1])
+        assert row["tok_comp_roles"][0, 0] == 8
+        row["tok_comp_roles"][0, 0] = 9
+        with pytest.raises(ValueError, match="Invalid token component role"):
+            worker.predict(model, VOCAB_SIZE, cfg, 1, [row])
+    finally:
+        worker.close()
+
+
+def test_nine_role_serving_lookup_uses_correct_card_stride():
+    table = torch.arange(27.0).reshape(-1, 1)
+    lookup = fast._ServingLookup(table, None, role_vocab=9)
+    torch.testing.assert_close(lookup(torch.tensor([1, 2]), torch.tensor([8, 2])), table[[17, 20]])
 
 
 def eager(model, opcode, rows):
@@ -362,6 +402,30 @@ def test_legacy_backend_accepts_loaded_v1_slot(tmp_path):
         worker.close()
 
 
+def test_checkpoint_hash_is_bound_to_loaded_bytes_and_not_protocol(tmp_path):
+    path = tmp_path / "slot.pt"
+    model = make_model("cpu")
+    vocab = {str(i): i for i in range(1, VOCAB_SIZE + 1)}
+    worker = InferenceWorker("cpu", False, False)
+    try:
+        with AutoServer(("127.0.0.1", 0), worker) as rpc:
+            save_checkpoint(path, model, vocab)
+            worker.reload(0, path)
+            first = rpc.control({"op": "vocab"})
+            assert first["checkpoint_sha256"] == sha256(path.read_bytes()).hexdigest()
+            with torch.no_grad():
+                model.pol_head2.bias.add_(1)
+            save_checkpoint(path, model, vocab)
+            assert rpc.control({"op": "vocab"}) == first
+            worker.reload(0, path)
+            second = rpc.control({"op": "vocab"})
+            assert second["checkpoint_sha256"] == sha256(path.read_bytes()).hexdigest()
+            assert first["checkpoint_sha256"] != second["checkpoint_sha256"]
+            assert first["slim_config_id"] == second["slim_config_id"]
+    finally:
+        worker.close()
+
+
 @CUDA_BF16
 def test_v2_cuda_graph_matches_eager_on_supported_opcodes(monkeypatch):
     monkeypatch.setattr(fast, "_near_policy_tie", lambda logits, full_history=False: False)
@@ -424,18 +488,359 @@ def test_unsupported_paths_fall_back():
 
 
 def test_fixed_shape_buckets_and_eager_extremes():
-    assert [fast._shape([make_row(5, 7)] * n, True)[0] for n in (1, 5, 17, 33, 65)] == [4, 16, 32, 64, 128]
-    assert fast._shape([make_row(0, 0)], True) == fast._shape([make_row(32, 32)], True) == (4, 32, 32, 32)
-    assert fast._shape([make_row(33, 33)], True) == (4, 32, 64, 64)
-    assert fast._shape([make_row(16)], False) == (4, 32, 32, 0)
-    assert fast._shape([make_row(16)] * 65, False) is None
-    assert fast._shape([make_row(33, 33)] * 65, True) is None
-    assert fast._shape([make_row(4, 3)] * 129, True) is None
+    assert [fast._shape([make_row(5, 7)] * n, True)[0] for n in (1, 5, 17, 33, 65, 129, 257)] == [
+        4, 16, 32, 64, 128, 256, 512]
+    assert fast._shape([make_row(0, 0)], True) == (4, 32, 20, 8)
+    assert fast._shape([make_row(21, 9)], True) == (4, 32, 28, 16)
+    assert fast._shape([make_row(32, 32)], True) == (4, 32, 36, 32)
+    assert fast._shape([make_row(37, 33)], True) == (4, 32, 48, 64)
+    assert fast._shape([make_row(16)] * 65, False) == (128, 32, 20, 0)
+    assert fast._shape([make_row(64)] * 512, False) == (512, 32, 64, 0)
+    assert fast._shape([make_row(64, 64)] * 512, True) == (512, 32, 64, 64)
+    assert fast._shape([make_row(4, 3)] * 513, True) is None
     assert fast._shape([make_row(65, 1)], True) is None
     assert fast._shape([make_row(4, 65)], True) is None
     row = make_row(4, 3)
     row["played"] = np.ones(33, dtype=np.int32)
     assert fast._shape([row], True) is None
+
+
+def test_partitions_isolate_oversize_capture_failure_and_policy_ties(monkeypatch):
+    calls = []
+
+    def run(model, cfg, shape, rows, policy, device, stats):
+        calls.append((shape, len(rows)))
+        if shape[2] == 48:
+            return NotImplemented
+        return [(np.float32(len(row["tok_ids"])), np.zeros(len(row["act_info"]), np.float32)) for row in rows]
+
+    monkeypatch.setattr(fast, "_graph_device", lambda *a: "cuda")
+    monkeypatch.setattr(fast, "_run_graph", run)
+    normal = make_row(21, 1)
+    long_deck = make_row(12, 1)
+    long_deck["deck"] = np.ones(33, np.int32)
+    rows = [normal, make_row(8, 72), make_row(52, 1), make_row(65, 1), long_deck, make_row(37, 1),
+            make_row(7, 2)] + [normal] * 514
+    stats = Counter()
+    results, retry = fast.predict_fast_batch(None, VOCAB_SIZE, CFG, 3, rows, device="cuda", bf16=True, stats=stats)
+    assert retry == [1, 3, 4, 5, 6]
+    assert [i for i, result in enumerate(results) if result is None] == [1, 3, 4, 5]
+    assert [results[i][0] for i in (0, 2, 6, -1)] == [21, 52, 7, 21]
+    assert calls == [((512, 32, 28, 8), 512), ((4, 32, 28, 8), 3), ((4, 32, 64, 8), 1),
+                     ((4, 32, 48, 8), 1), ((4, 32, 20, 8), 1)]
+    assert stats["graph_batches"] == 4 and stats["fallback_shape"] == 3
+
+
+@pytest.mark.parametrize("policy", [False, True])
+def test_async_partitions_coalesce_only_sparse_groups(policy):
+    def row(tokens, actions):
+        return make_row(tokens, actions if policy else None)
+
+    mixed = [row(7, 3), row(37, 29), row(21, 10), row(20, 1)] * 16
+    assert len(list(fast._partitions(mixed, policy, None))) == 3
+    assert list(fast._partitions(mixed, policy, None, coalesce=True)) == [
+        ((64, 32, 48, 32 if policy else 0), list(range(64)))]
+
+    # Interleave sparse groups and dense ones. No oversized input may enter a graph.
+    rows = [row(42, 28), row(65, 1), row(60, 57)] + [row(5, 1), row(22, 11)] * 128
+    groups = list(fast._partitions(rows, policy, None, coalesce=True))
+    assert groups == [
+        ((128, 32, 20, 8 if policy else 0), list(range(3, len(rows), 2))),
+        ((128, 32, 28, 16 if policy else 0), list(range(4, len(rows), 2))),
+        ((4, 32, 64, 64 if policy else 0), [0, 2]),
+        (None, [1]),
+    ]
+
+
+@CUDA_BF16
+def test_staging_shape_changes_do_not_allocate_pinned_memory_during_capture():
+    slot = fast.StagingSlot()
+    batches = ([make_row(20, 8)] * 64, [make_row(64, 64)] * 512,
+               [make_row(28, 16)] * 48 + [make_row(36, 32)] * 48)
+    with patch.object(torch, "empty", side_effect=AssertionError("listener allocated during capture")):
+        for rows in batches:
+            fast.stage_coarse_batch(slot, CFG, rows, True, True)
+            regions = sorted((buf.data_ptr(), buf.data_ptr() + buf.nbytes)
+                             for tile in slot.values() for buf in (tile.host, tile.host_output))
+            assert slot.storage.data_ptr() == regions[0][0]
+            assert all(left[1] <= right[0] for left, right in zip(regions, regions[1:]))
+            assert regions[-1][1] <= slot.storage.data_ptr() + slot.storage.nbytes
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_coarse_megabatch_bit_exact_across_r12a_shapes():
+    checkpoint = Path(__file__).resolve().parents[1] / "checkpoints/hearthpilot-r12a-eotv3-mild-18k.pt"
+    if not checkpoint.is_file():
+        pytest.skip("Local r12a checkpoint required")
+    model, vocab = load_checkpoint(checkpoint, "cuda")
+    model.eval()
+    shapes = [(19, 4), (21, 6), (35, 8), (38, 7), (28, 13), (31, 13), (47, 12), (51, 14),
+              (20, 21), (26, 18), (29, 23), (40, 28), (32, 36), (42, 44), (47, 39), (57, 36)]
+    rng = np.random.default_rng(2026)
+    rows = [make_row(tokens, actions) for _ in range(32) for tokens, actions in shapes]
+    for row in rows:
+        for key in ("dense", "tok_attrs", "act_flags"):
+            row[key][:] = rng.standard_normal(row[key].shape, dtype=np.float32)
+        pointers = row["act_info"][:, 1:3]
+        pointers[:] = rng.integers(0, len(row["tok_ids"]), pointers.shape)
+    rows = fast.prepare_policy_rows(rows, model.config)
+
+    def run(coarse):
+        stats = Counter()
+        values, retry = fast.predict_fast_batch(model, len(vocab), model.config, 3, rows, device="cuda",
+                                                bf16=True, stats=stats, async_batch=True, coarse_buckets=coarse)
+        assert not retry and not stats["fallback_cuda_error"]
+        assert stats["graph_syncs"] == 1 + bool(stats["tie_graph_rows"])
+        assert stats["graph_replays"] - stats["tie_graph_batches"] == (3 if coarse else 15)
+        return [(value.tobytes(), policy.tobytes()) for value, policy in values]
+
+    regular = run(False)
+    assert run(True) == run(True) == regular
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_repeated_fp32_tiles_and_zero_tie_syncs(monkeypatch):
+    model = make_model("cuda")
+    model.pol_head2.weight.mul_(.001)
+    rows = [make_row(8, 3) for _ in range(145)]
+    for i, row in enumerate(rows):
+        row["dense"] *= i / len(rows)
+    sync = torch.cuda.Stream.synchronize
+    seen = []
+
+    def record(stream):
+        seen.append(stream)
+        sync(stream)
+
+    monkeypatch.setattr(torch.cuda.Stream, "synchronize", record)
+
+    def run(batch, expected):
+        seen.clear()
+        stats = Counter()
+        output, retry = fast.predict_fast_batch(model, VOCAB_SIZE, CFG, 3, batch, device="cuda",
+                                                bf16=True, stats=stats, async_batch=True, coarse_buckets=True)
+        assert len(seen) == stats["graph_syncs"] == expected
+        assert not retry and stats["tie_graph_syncs"] == expected - 1
+        return [(v.tobytes(), p.tobytes()) for v, p in output]
+
+    run([make_row(8, 1), make_row(24, 1), make_row(50, 1)] * 64, 1)
+    expected = [result for start in range(0, len(rows), 64) for result in run(rows[start:start + 64], 2)]
+    assert run(rows, 2) == expected
+    assert len(fast._TIE_CACHE[model].graphs[(64, 32, 36, 16)].extra_tiles) == 1
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_stable_coarse_and_regular_match_with_repeated_shapes():
+    model = make_model("cuda")
+    rows = [make_row(17 if i % 2 else 47, 1) for i in range(129)]
+    for i, row in enumerate(rows):
+        row["dense"] *= i / len(rows)
+
+    def run(coarse):
+        stats = Counter()
+        outputs = fast.predict_stable_batch(model, VOCAB_SIZE, CFG, 3, rows, device="cuda", bf16=True,
+                                             stats=stats, eager_row=None, coarse_buckets=coarse)
+        assert stats["graph_replays"] == (2 if coarse else 9)
+        assert stats["graph_syncs"] == 1
+        return [(value.tobytes(), logits.tobytes()) for value, logits in outputs]
+
+    assert run(False) == run(True)
+
+
+def test_async_fp32_retries_keep_missing_rows_and_input_order(monkeypatch):
+    calls = []
+
+    def run(model, cfg, shape, rows, policy, device, stats, *, fp32=False):
+        calls.append((fp32, shape, len(rows)))
+        if fp32 and shape[0] == 4:
+            return NotImplemented
+        return [(np.float32(row["index"] if fp32 else -1), np.zeros(len(row["act_info"]), np.float32))
+                for row in rows]
+
+    monkeypatch.setattr(fast, "_graph_device", lambda *a: "cuda")
+    monkeypatch.setattr(fast, "_run_graph", run)
+    rows = [make_row(21, 2) for _ in range(65)]
+    rows.insert(1, make_row(65, 1))
+    rows.insert(4, make_row(15, 65))
+    rows.insert(7, dict(make_row(15, 2), played=np.ones(33, np.int32)))
+    rows.insert(8, make_row(8, 1))
+    for index, row in enumerate(rows):
+        row["index"] = index
+    stats = Counter()
+    output, retry = fast.predict_fast_batch(None, VOCAB_SIZE, CFG, 3, rows, device="cuda", bf16=True,
+                                            stats=stats, async_batch=True)
+    assert retry == [1, 4, 7, 68]
+    assert [i for i, result in enumerate(output) if result is None] == [1, 4, 7]
+    assert output[8][0] == output[68][0] == -1
+    assert all(item[0] == i for i, item in enumerate(output) if i not in retry and i != 8)
+    assert calls[-2:] == [(True, (64, 32, 36, 16), 64), (True, (4, 32, 36, 16), 1)]
+    assert stats["tie_graph_rows"] == 64 and stats["fallback_shape"] == 3
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_async_fp32_tie_graph_matches_fp32_eager_on_r12a():
+    checkpoint = Path(__file__).resolve().parents[1] / "checkpoints/hearthpilot-r12a-eotv3-mild-18k.pt"
+    if not checkpoint.is_file():
+        pytest.skip("Local r12a checkpoint required")
+    model, vocab = load_checkpoint(checkpoint, "cuda")
+    model.eval()
+    rows = [make_row(t, a) for t, a in ((5, 4), (27, 7), (45, 3), (64, 64))]
+    for row in rows:
+        # Near-identical, but distinguishable actions survive the true-tie filter.
+        row["act_info"][:] = row["act_info"][0]
+        row["act_flags"][:, 0] += np.linspace(0, .001, len(row["act_info"]))
+    rows = fast.prepare_policy_rows(rows, model.config)
+    eager_worker = SimpleNamespace(device=torch.device("cuda"), bf16=False, fast_sampling=False)
+    expected = InferenceWorker._predict_eager(eager_worker, model, model.config, 3, rows, None)
+    for _ in range(2):
+        stats = Counter()
+        actual, retry = fast.predict_fast_batch(model, len(vocab), model.config, 3, rows, device="cuda",
+                                                bf16=True, stats=stats, async_batch=True)
+        assert not retry and stats["tie_graph_rows"] == len(rows)
+        assert stats["graph_batches"] == 2 and stats["tie_graph_batches"] == 1
+        assert 0 < stats["peak_tie_cache_bytes"] <= 512 * 1024**2
+        for (value, logits), (ref_value, ref_logits) in zip(actual, expected):
+            np.testing.assert_allclose(value, ref_value, rtol=1e-5, atol=3e-5)
+            np.testing.assert_allclose(logits, ref_logits, rtol=1e-5, atol=3e-5)
+    assert stats["cache_hits"] == 2 and not stats["captures"]
+    assert fast._TIE_CACHE[model].serving.project_components.tables[0].dtype == torch.float32
+    assert fast._CACHE[model].serving.project_components.tables[0].dtype == torch.bfloat16
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_async_worker_retries_ties_without_eager_dispatch():
+    model = make_model("cuda")
+    model.pol_head2.weight.mul_(.001)
+    rows = [make_row(5, 1)] + [make_row(8, 3), make_row(23, 5)] * 4
+    slot = (model, dict.fromkeys(range(VOCAB_SIZE)), CFG, 0)
+    worker = InferenceWorker("cuda", True, False, fast_sampling=True, async_batch=True)
+    try:
+        with patch.object(InferenceWorker, "_predict_eager", side_effect=AssertionError("unexpected eager")):
+            output = worker.submit(slot, 3, rows)
+            second = worker.submit(slot, 3, rows)
+        stats = worker.sampling_stats(detailed=True)[3]
+        assert stats["tie_graph_rows"] == stats["tie_rows"] == 16
+        assert stats["tie_graph_batches"] == 2 and stats["graph_batches"] == 4
+        assert stats["graph_rows"] == 18 and stats["eager_rows"] == stats["errors"] == 0
+        assert stats["peak_tie_cache_bytes"] == sum(c.graph_bytes for c in fast._TIE_CACHE.values())
+        assert_outputs(output, eager(model, 3, rows), 3)
+        for first, replay in zip(output, second):
+            np.testing.assert_array_equal(first[1], replay[1])
+    finally:
+        worker.close()
+
+
+@CUDA_BF16
+@torch.inference_mode()
+@pytest.mark.parametrize("failure", ["capture", "budget"])
+def test_async_fp32_failure_preserves_eager_retry(monkeypatch, failure):
+    model = make_model("cuda")
+    model.pol_head2.weight.mul_(.001)
+    rows = [make_row(5, 1), make_row(8, 3)]
+    capture = fast._Graph.capture
+
+    def fail_retry(graph, *args):
+        if graph.fp32:
+            raise RuntimeError("operation not supported during capture")
+        capture(graph, *args)
+
+    if failure == "capture":
+        monkeypatch.setattr(fast._Graph, "capture", fail_retry)
+    else:
+        monkeypatch.setattr(fast, "_MAX_TIE_GRAPH_BYTES", 1)
+    stats = Counter()
+    for _ in range(2):
+        output, retry = fast.predict_fast_batch(model, VOCAB_SIZE, CFG, 3, rows, device="cuda",
+                                                bf16=True, stats=stats, async_batch=True)
+        assert retry == [1] and output[1] is not None
+    assert stats["tie_graph_rows"] == 0 and not fast._TIE_CACHE[model].graphs
+    if failure == "capture":
+        assert stats["fallback_cuda_error"] == stats["fallback_cached_failure"] == 1
+    else:
+        assert stats["fallback_graph_budget"] == 2 and stats["capture_attempts"] == 1
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_serving_tables_bit_exact_on_r12a():
+    checkpoint = Path(__file__).resolve().parents[1] / "checkpoints/hearthpilot-r12a-eotv3-mild-18k.pt"
+    if not checkpoint.is_file():
+        pytest.skip("Local r12a checkpoint required")
+    model, vocab = load_checkpoint(checkpoint, "cuda")
+    model.eval()
+    count = len(vocab) + 1
+    generator = torch.Generator(device="cuda").manual_seed(123)
+    serving, size = fast._serving_model(model, "cuda")
+    comp_table = serving.project_components.tables[0]
+    assert comp_table.shape == (count * 8, model.config.emb_dim) and comp_table.dtype == torch.bfloat16
+    assert size == fast._serving_bytes(serving)
+    # Include GEMMs with both BF16 reduction orders on Ada (3456 and 3840 components).
+    for b, t, a in ((4, 20, 8), (16, 36, 64), (32, 20, 32), (128, 28, 32), (512, 64, 64)):
+        graph = fast._Graph(model.config, (b, 32, t, a), "cuda")
+        graph.pack([make_row(t, a)] * (b - 1))
+        graph.device.copy_(graph.host)
+        batch = graph.batch
+        for key in ("deck", "played", "tok_ids", "tok_comp_ids", "act_ids"):
+            batch[key][:-1].random_(count, generator=generator)
+        batch["tok_comp_ids"][0, 0].zero_()
+        batch["tok_comp_roles"][:-1].random_(8, generator=generator)
+        batch["act_info"][:-1, :, 1:3].random_(-2, t + 1, generator=generator)
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            expected = model(batch, return_rep=True)
+            actual = serving(batch, return_rep=True)
+            for key, values in expected.items():
+                assert torch.equal(actual[key].contiguous().view(torch.uint8), values.contiguous().view(torch.uint8)), key
+            # Warm shapes require no per-token component projection.
+            with patch.object(model.comp_proj, "forward", side_effect=AssertionError("recomputed components")):
+                serving(batch)
+
+
+@CUDA_BF16
+@torch.inference_mode()
+def test_serving_tables_apply_unknown_mapping_and_component_mask():
+    model = make_model("cuda")
+    model.unknown_card_id_start = 5
+    serving, _ = fast._serving_model(model, "cuda")
+    rows = [make_row(20, 8)] * 4
+    rows[0]["tok_comp_ids"][:] = [0, 3, 4, 5, 6, 7]
+    rows[0]["tok_comp_roles"][:] = [7, 2, 3, 4, 5, 6]
+    batch = pack_states(rows, "cuda", config=CFG)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        actual = serving(batch, return_rep=True)
+        expected = model(batch, return_rep=True)
+    for key, values in expected.items():
+        assert torch.equal(actual[key], values), key
+
+
+@CUDA_BF16
+@pytest.mark.parametrize("opcode", [2, 3])
+def test_worker_512_partial_eager_stats_and_order(opcode):
+    model = make_model("cuda")
+    slot = (model, dict.fromkeys(range(VOCAB_SIZE)), CFG, 0)
+    worker = InferenceWorker("cuda", True, False, fast_sampling=True, fast_batch=512)
+    normal = make_row(12, 1 if opcode == 3 else None)
+    large = make_row(52, 1 if opcode == 3 else None)
+    oversize = make_row(12, 72) if opcode == 3 else make_row(65)
+    rows = [normal] * 510
+    rows.insert(7, large)
+    rows.insert(20, oversize)
+    try:
+        actual = worker.submit(slot, opcode, rows)
+        assert len(actual) == 512
+        for i in (0, 7, 20, 511):
+            result = actual[i:i + 1]
+            assert_outputs(np.asarray(result) if opcode == 2 else result, eager(model, opcode, [rows[i]]), opcode)
+        stats = worker.sampling_stats(detailed=True)[opcode]
+        assert stats["batch_sizes"] == {512: 1}
+        assert (stats["graph_batches"], stats["graph_rows"], stats["eager_rows"]) == (2, 511, 1)
+        assert stats["tie_rows"] == 0 and stats["fallback_shape"] == 1
+    finally:
+        worker.close()
 
 
 def with_history(row, length):
@@ -655,6 +1060,23 @@ def test_capture_failure_falls_back_once_and_cache_is_bounded(monkeypatch):
 
 
 @CUDA_BF16
+def test_graph_budget_reuses_compatible_larger_bucket(monkeypatch):
+    model = make_model("cuda")
+    monkeypatch.setattr(fast, "_MAX_GRAPHS", 1)
+    warmup = [make_row(27, 1)] * 5
+    assert_outputs(predict(model, 3, warmup), eager(model, 3, warmup), 3)
+    rows = [make_row(15, 1)]
+    stats = Counter()
+    with torch.inference_mode():
+        actual, retry = fast.predict_fast_batch(model, VOCAB_SIZE, CFG, 3, rows, device="cuda",
+                                                bf16=True, stats=stats)
+    assert not retry and stats["cache_hits"] == 1 and stats["capture_attempts"] == 0
+    assert_outputs(actual, eager(model, 3, rows), 3)
+    assert predict(model, 2, [make_row(15)]) is NotImplemented
+    assert predict(model, 3, [make_row(29, 1)]) is NotImplemented
+
+
+@CUDA_BF16
 def test_shared_pool_stabilizes_with_out_of_order_policy_and_value_replays():
     model = make_model("cuda")
     jobs = [(1, [make_row(2, 1)]), (3, [make_row(34, 1)] * 5),
@@ -676,14 +1098,14 @@ def test_shared_pool_stabilizes_with_out_of_order_policy_and_value_replays():
     for i in range(len(jobs)):
         run(i)
     cache = fast._CACHE[model]
-    assert len(cache.graphs) == 3
+    assert len(cache.graphs) == 4
     assert {graph.graph.pool() for graph in cache.graphs.values()} == {cache.pool}
     reserved = torch.cuda.memory_reserved(device)
     for _ in range(16):
         for i in (2, 1, 3, 0):
             run(i)
-    assert stats["capture_attempts"] == stats["captures"] == 3
-    assert stats["cache_hits"] == 65
+    assert stats["capture_attempts"] == stats["captures"] == 4
+    assert stats["cache_hits"] == 64
     assert stats["cache_evictions"] == 0
     assert torch.cuda.memory_reserved(device) == reserved
 

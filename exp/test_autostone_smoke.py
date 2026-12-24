@@ -12,17 +12,81 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
+import unittest
 
 import numpy as np
 import torch
 
 from autostone_gpu_server import control_rpc, frame, read_frame
 from train_autostone import (
-    AutoConfig, AutoStoneNet, DEFAULT_DOTNET, DEFAULT_EMBEDDINGS, END_TURN, EXP,
+    AutoConfig, AutoStoneNet, DEFAULT_DOTNET, DEFAULT_EMBEDDINGS, DEFAULT_WORKER, END_TURN, EXP,
     completed_q_target, delta_aux_loss, encode_events, gpu_server, grouped_advantages, load_checkpoint, load_semantic,
     model_config, pack_history, policy_log_probs, prepare_online_targets, read_games, run_worker, save_checkpoint,
     split_own_games, trajectory_batch, turn_gae, worker_command,
 )
+
+
+@unittest.skipUnless(DEFAULT_DOTNET.is_file() and (EXP / "bin/Release/net10.0/Experiment.dll").is_file(),
+                     "Requires the Release build of Experiment.dll and .NET")
+def test_balanced_deck_schedule():
+    args = SimpleNamespace(dotnet=DEFAULT_DOTNET, worker=EXP / "bin/Release/net10.0/Experiment.dll")
+    result = run_worker(worker_command(args, "autostone-deck-schedule-verify"))
+    assert result["passed"] is True
+    assert result["ordered_pairs_51"] == 51 * 50
+    assert result["ordered_pairs_52"] == 52 * 51
+    assert result["uniform_validation"] and result["seed_firewall"]
+
+
+@unittest.skipUnless(DEFAULT_DOTNET.is_file() and (EXP / "bin/Release/net10.0/Experiment.dll").is_file(),
+                     "Requires the Release build of Experiment.dll and .NET")
+def test_fair_label_paired_jsonl():
+    args = SimpleNamespace(dotnet=DEFAULT_DOTNET, worker=EXP / "bin/Release/net10.0/Experiment.dll")
+    with TemporaryDirectory() as directory:
+        output = Path(directory) / "labels.jsonl"
+
+        def label(mode, seeds):
+            command = worker_command(args, "autostone-fair-label", label_mode=mode, seed_list=seeds,
+                                     fixture=1, seat=1, out=output)
+            summary = run_worker(command)
+            assert summary["roots"] == 1 and summary["v5_hits"] == 0
+            return json.loads(output.read_text(encoding="utf-8-sig"))
+
+        with unittest.TestCase().assertRaisesRegex(RuntimeError, "allow_locked_test_seeds"):
+            label("siblings", "6880000,7000000")
+        assert not output.exists()
+        a = label("siblings", "6880000")
+        b = label("first_action", "6880000")
+        assert a["root_state"] == b["root_state"] and a["seed"] == b["seed"] == 6880000
+        assert a["world_digests"] == b["world_digests"] and a["world_seeds"] == b["world_seeds"]
+        assert len(set(a["world_digests"] + [a["proposal_digest"]])) == 3
+        assert b["a0_action"] == a["candidates"][0]["first_action"] != b["a1_action"]
+        assert 0 < b["a1_prob"] == b["inclusion_prob"] <= 1
+        assert 2 <= len(a["candidates"]) == len({tuple(c["action_steps"]) for c in a["candidates"]}) <= 4
+        for candidate in a["candidates"]:
+            assert 0 < candidate["inclusion_prob"] <= 1 and candidate["delta_events"]
+            if candidate["first_action"]["action_type"] == END_TURN:
+                assert candidate["endpoint_state"]["own_deck"] == a["root_state"]["own_deck"]
+        for outcomes in [b["outcomes0"], b["outcomes1"], *(c["outcomes"] for c in a["candidates"])]:
+            assert len(outcomes) == 2 and set(outcomes) <= {0.0, 0.5, 1.0}
+
+
+@unittest.skipUnless(DEFAULT_DOTNET.is_file() and (EXP / "bin/Release/net10.0/Experiment.dll").is_file(),
+                     "Requires the Release build of Experiment.dll and .NET")
+def test_fair_label_skips_private_discover_and_continues_same_game(tmp_path):
+    args = SimpleNamespace(dotnet=DEFAULT_DOTNET, worker=EXP / "bin/Release/net10.0/Experiment.dll")
+    output = tmp_path / "fair_warm.jsonl"
+    # With the mock evaluator this continuation hits private residence at step 4.
+    summary = run_worker(worker_command(
+        args, "autostone-fair-label", fixture=1, deck_schedule="balanced", decks="standard-decks-v3722.json",
+        first=6889000, seeds=1, seat=2, rollout_k=16, cont_temp=1.5, n_worlds=2, async_batch=1, out=output))
+    assert summary["skipped_fair_view"] == 1 and summary["roots"] == 1
+    assert summary["errors"] == summary["v5_hits"] == 0
+    row = json.loads(output.read_text(encoding="utf-8-sig"))
+    assert (row["seed"], row["seat"]) == (6889000, 2) and row["step_index"] > 4
+    assert len(row["world_seeds"]) == len(row["world_digests"]) == 2
+    assert len(row["candidates"]) >= 2
+    for candidate in row["candidates"]:
+        assert len(candidate["outcomes"]) == 2 and set(candidate["outcomes"]) <= {0.0, 0.5, 1.0}
 
 
 def unit_test(game, model, vocab, device):
@@ -387,7 +451,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=EXP / "runs/autostone-v8-3-smoke")
     parser.add_argument("--dotnet", type=Path, default=DEFAULT_DOTNET)
-    parser.add_argument("--worker", type=Path, default=EXP / "bin/snap-v8-3/Experiment.dll")
+    parser.add_argument("--worker", type=Path, default=DEFAULT_WORKER)
     parser.add_argument("--milestone-ckpt", type=Path, default=EXP / "runs/v82-bc-m1/best.pt")
     parser.add_argument("--embeddings", type=Path, default=DEFAULT_EMBEDDINGS)
     parser.add_argument("--expert-unistone", default="runs/v63-unistone-g4/unistone-s0.json")

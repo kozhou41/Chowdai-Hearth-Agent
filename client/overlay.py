@@ -758,7 +758,7 @@ class AdvisorOverlayApp:
         # Evaluate settled snapshots at EOF so historical turns do not trigger requests.
         with self.tracker_lock:
             tracker = self.tracker
-            if not self.model_ready or not tracker.in_game or tracker.block_depth:
+            if not self.model_ready or not tracker.in_game:
                 return
             choice = tracker.pending_choice
             request = None
@@ -769,6 +769,8 @@ class AdvisorOverlayApp:
             if request is not None and request["type"] in ("choose", "mulligan"):
                 signature = (request["type"], tracker.match_generation,
                              tracker.advisor_choice_id(request), request)
+            elif tracker.block_depth:
+                return
             elif tracker.is_our_main_turn():
                 state = tracker.state_signature()
                 if state is None:
@@ -821,6 +823,11 @@ class AdvisorOverlayApp:
                 response = dict(daemon.request(request))
             response["_req_seq"] = seq
             response["_meta"] = self._advise_meta(request)
+            if request.get("choiceLayout") == "assemble":
+                response["_assemble_meta"] = {
+                    "body": request.get("assembleBodyCardId", ""),
+                    "options": {opt["entityId"]: opt for opt in request["choiceOptions"]},
+                }
             if request.get("type") == "mulligan":
                 response["_mulligan_meta"] = {
                     "opponentClass": request.get("opponentClass", ""),
@@ -965,11 +972,23 @@ class AdvisorOverlayApp:
         if resp.get("type") == "choose":
             self._update_winrate_display(resp)
             self.banner_lbl.pack_forget()
-            src_name = self._cname(resp.get("source", ""))
-            self.post_var.set(f"发现 / 抉择建议{f'（来源：{src_name}）' if src_name else ''}")
+            assemble = resp.get("_assemble_meta")
+            if assemble:
+                body = self._cname(assemble["body"])
+                self.post_var.set(f"组装建议{f'（本体：{body}）' if body else ''}")
+            else:
+                src_name = self._cname(resp.get("source", ""))
+                self.post_var.set(f"发现 / 抉择建议{f'（来源：{src_name}）' if src_name else ''}")
             spans = [("heading", "推荐选择：\n")]
             for i, opt in enumerate(resp.get("options", []), start=1):
                 nm = self._cname(opt["cardId"])
+                if assemble:
+                    metadata = assemble["options"].get(opt.get("entityId"), {})
+                    side, slot = metadata.get("assembleSide"), metadata.get("assembleSlot")
+                    if slot in ("first", "second"):
+                        column = {"left": "左", "right": "右"}.get(side, "")
+                        half = "上半" if slot == "first" else "下半"
+                        nm = f"[{column}{half}] {nm}"
                 cost = opt.get("cost", 0)
                 tag = "step" if i == 1 else "alt"
                 prefix = "  ★ 推荐选：" if i == 1 else f"  {i}. "
@@ -981,7 +1000,8 @@ class AdvisorOverlayApp:
                 spans.append((tag, f"{prefix}{nm} ({cost}费){suffix}\n"))
             self._apply_spans(spans)
             ms = resp.get("elapsedMs", 0)
-            self.footer_var.set(f"发现推荐完成 · {ms/1000:.2f} 秒")
+            choice_name = "组装" if assemble else "发现"
+            self.footer_var.set(f"{choice_name}推荐完成 · {ms/1000:.2f} 秒")
             return
 
         # Advise response

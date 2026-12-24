@@ -448,11 +448,9 @@ namespace SabberStoneCore.Model
 		}
 
 		/// <summary> A copy constructor. </summary>
-		private Game(Game game, bool logging, bool resetRandomSeed, bool history, long? derivedSeed = null, bool suppressPowerHistory = false, bool lazyDormant = false) : base(null, game)
+		private Game(Game game, bool logging, bool resetRandomSeed, bool history, long? derivedSeed = null, bool suppressPowerHistory = false, bool lazyDormant = false, bool fastPath = false) : base(null, game)
 		{
             game.Resolution.RequireQuiescent();
-			//IdEntityDic = new Dictionary<int, IPlayable>(game.IdEntityDic.Count);
-			IdEntityDic = new EntityList(lazyDormant ? 0 : game.IdEntityDic.Count);
 			Game = this;
 			BindRuleTags();
 			_ruleFlags = game.RuleFlags;
@@ -511,6 +509,7 @@ namespace SabberStoneCore.Model
 			Random = derivedSeed.HasValue ? new Util.DeepCloneableRandom(derivedSeed.Value) :
 				resetRandomSeed ? new Util.DeepCloneableRandom() : game.Random.Clone();
 
+			FastSimulation = fastPath && !history && suppressPowerHistory && lazyDormant;
 			HistoryFacts = game.HistoryFacts.Fork();
 			// Suspended simulation recipes and choices refer to actors by ID.
 			CloningLazyDormant = lazyDormant &&
@@ -518,14 +517,14 @@ namespace SabberStoneCore.Model
 					!game.Resolution.HasSuspendedEffect && game.SpellCompletion == null) && !game.HasPendingDeaths &&
 				game.SummonedMinions.Count == 0 && game._rebornMinions.Count == 0 &&
 				!game.HasStaleSetasideSlots(game.Player1) && !game.HasStaleSetasideSlots(game.Player2);
+			IdEntityDic = new EntityList(CloningLazyDormant ? 0 : lazyDormant ? game.IdEntityDic.Capacity : game.IdEntityDic.Count);
 			if (CloningLazyDormant)
 			{
 				game._hasLazyChildren = true;
-				IdEntityDic.BorrowAll(game.IdEntityDic, this, game._idIndex);
+				IdEntityDic.BorrowAll(game.IdEntityDic, this, game._idIndex, FastSimulation);
 				foreach (var effect in game.OneTurnEffects)
 					(_eagerEntities ??= new HashSet<int>()).Add(effect.entityId);
 			}
-			else if (lazyDormant) IdEntityDic = new EntityList(game.IdEntityDic.Capacity);
 			Player1 = game.Player1.Clone(this);
 			Player2 = game.Player2.Clone(this);
 			if (game._currentPlayer != null)
@@ -637,6 +636,7 @@ namespace SabberStoneCore.Model
 		}
 
 		[NonSerialized] internal bool _hasLazyChildren;
+		[field: NonSerialized] internal bool FastSimulation { get; private set; }
 		[field: NonSerialized] internal bool CloningLazyDormant { get; private set; }
 		[NonSerialized] private HashSet<int> _eagerEntities;
 		[NonSerialized] private List<int> _cloneReferenceIds;
@@ -673,7 +673,9 @@ namespace SabberStoneCore.Model
 				ReferenceEquals(storage.Controller, entity.Controller)) &&
 			entity.ActivatedTrigger == null && entity.OngoingEffect == null &&
 			(entity.AppliedEnchantments?.Count ?? 0) == 0 && entity.ChooseOnePlayables == null &&
-			(entity is not Character character || !character.Events.HasRegistrationHistory) &&
+			(entity is not Character character ||
+				character.Game.FastSimulation && !character.Game.HasCharacterRegistrationHistory() ||
+				!character.Events.HasRegistrationHistory) &&
 			_eagerEntities?.Contains(entity.Id) != true;
 
 		internal bool CanBorrowHeroPower(HeroPower power) =>
@@ -706,6 +708,9 @@ namespace SabberStoneCore.Model
 		internal void MaterializeLazyState()
 		{
 			IdEntityDic.Materialize();
+			if (FastSimulation)
+				foreach (var entity in IdEntityDic.Entries)
+					if (entity is Character character) _ = character.Events;
 			Player1.DeckZone.NormalizeSnapshotSlots();
 			Player2.DeckZone.NormalizeSnapshotSlots();
 		}
@@ -1572,7 +1577,7 @@ namespace SabberStoneCore.Model
 			c.TemporaryMana = 0;
 
 			// overload
-			c.OverloadLocked = c.OverloadOwed;
+			c.OverloadLocked = Math.Min(c.OverloadOwed, Math.Max(0, c.BaseMana));
 			c.OverloadOwed = 0;
             TemporaryRules.ControllerStart(c);
 
@@ -1858,8 +1863,12 @@ namespace SabberStoneCore.Model
             Actions.PayloadRules.CaptureDeaths(this);
 			if (ClearWeapons != null)
 			{
-				foreach (int heroId in ClearWeapons.ToArray())
-                    ((Hero)IdEntityDic[heroId]).RemoveWeapon();
+				foreach (int weaponId in ClearWeapons.ToArray())
+				{
+					if (IdEntityDic.TryGetValue(weaponId, out var entity) && entity is Weapon weapon &&
+					    weapon.Controller?.Hero?.Weapon == weapon)
+						weapon.Controller.Hero.RemoveWeapon();
+				}
 				ClearWeapons = null;
 			}
 
@@ -2375,15 +2384,15 @@ namespace SabberStoneCore.Model
 		/// <param name="history">Retain future history entries. The source's history-dependent tag/entity
 		/// semantics are always preserved; disabling capture may leave an empty history sink.</param>
 		public Game CloneExact(bool history = false) => new Game(this, false, false, history);
-		internal Game CloneExact(bool history, bool suppressPowerHistory, bool lazyDormant = false) =>
-			new Game(this, false, false, history, suppressPowerHistory: suppressPowerHistory, lazyDormant: lazyDormant);
+		internal Game CloneExact(bool history, bool suppressPowerHistory, bool lazyDormant = false, bool fastPath = false) =>
+			new Game(this, false, false, history, suppressPowerHistory: suppressPowerHistory, lazyDormant: lazyDormant, fastPath: fastPath);
 		internal bool EmitPowerHistory => History && PowerHistory?.CapturesPackets == true;
 
 		/// <summary>Clones this game with an independent, explicitly seeded RNG before cloning entities.</summary>
 		public Game CloneForSimulation(long derivedSeed, bool history = false) =>
 			new Game(this, false, false, history, derivedSeed);
-		internal Game CloneForSimulation(long derivedSeed, bool history, bool suppressPowerHistory, bool lazyDormant = false) =>
-			new Game(this, false, false, history, derivedSeed, suppressPowerHistory, lazyDormant);
+		internal Game CloneForSimulation(long derivedSeed, bool history, bool suppressPowerHistory, bool lazyDormant = false, bool fastPath = false) =>
+			new Game(this, false, false, history, derivedSeed, suppressPowerHistory, lazyDormant, fastPath);
 
 		private static long CreateSeed()
 		{

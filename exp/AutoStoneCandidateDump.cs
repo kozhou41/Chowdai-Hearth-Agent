@@ -209,6 +209,7 @@ internal static partial class TurnValueExperiment
                 throw new InvalidDataException($"Null target at line {row.Number}.")).ToArray();
         if (targets.Any(target => target.Seat is not (1 or 2) || target.Turn < 1))
             throw new InvalidDataException("Each target must have a seat in 1..2 and a positive turn.");
+        foreach (var target in targets) ValidateDevSeedRange(target.Seed, 1, options);
 
         var run = new AutoRun(options, seeds: 1);
         var search = AutoSearch(options, duel: true);
@@ -234,7 +235,7 @@ internal static partial class TurnValueExperiment
             var (seed, seat) = group.Key;
             try
             {
-                var (primary, opponent) = V7DeckPair(run.Decks, seed);
+                var (primary, opponent) = run.DeckPair(seed);
                 var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
                 var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: false, privileged: false);
                 var tracker = new CandidateDumpTracker(seed, seat, primary.Label, opponent.Label,
@@ -281,6 +282,8 @@ internal static partial class TurnValueExperiment
 
     public static int AutoStoneCandidateDumpVerify(string[] args)
     {
+        using var guard = V5PathGuard.Forbid();
+        long hitsBefore = V5PathGuard.Hits;
         const int seed = 6975000;
         var checks = new Dictionary<string, bool>();
         var errors = new Dictionary<string, string>();
@@ -289,11 +292,10 @@ internal static partial class TurnValueExperiment
         try
         {
             var options = CandidateDumpOptions(args);
-            options["opp_budget"] = "fast";
+            options["opp_model"] = "self";
             var run = new AutoRun(options, seeds: 1);
             var (primary, opponent) = V7DeckPair(run.Decks, seed);
             var search = AutoSearch(options, duel: true);
-            var settings = AutoOpponentSettings(options, run.Brain, v5: true);
             var model = new SrbMockEvaluator();
 
             Verify("zero_perturbation", () =>
@@ -311,10 +313,11 @@ internal static partial class TurnValueExperiment
                         var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
                         var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, false, false);
                         var policy = new AutoStoneSeatPolicy(model, seed, seat, primary, 0, 0, search, trace, 0, 1);
+                        var other = new AutoStoneSeatPolicy(model, seed, 3 - seat, opponent, 0, 0, search, trace, 0, 1);
                         var tracker = observe ? new CandidateDumpTracker(seed, seat, primary.Label, opponent.Label) : null;
                         if (tracker != null) policy.ObserveGumbel = tracker.ObserveSearch;
-                        var (winner, turns) = AutoPlayMatch(run, seed, seat, primary, opponent, trace, policy, null,
-                            settings, record: false, observeDecision: tracker == null ? null : tracker.ObserveDecision);
+                        var (winner, turns) = AutoPlayMatch(run, seed, seat, primary, opponent, trace, policy, other,
+                            null, record: false, observeDecision: tracker == null ? null : tracker.ObserveDecision);
                         if (tracker != null) records.AddRange(tracker.Records());
                         return (winner, turns, policy.DecisionCount, policy.LethalHits,
                             policy.PlanReuseHits, policy.PlanReuseMisses, policy.LethalBoostHits);
@@ -391,8 +394,9 @@ internal static partial class TurnValueExperiment
         {
             errors["setup"] = error.ToString();
         }
-        bool passed = errors.Count == 0;
-        Console.WriteLine(JsonSerializer.Serialize(new { passed, matches, recorded_searches = records.Count, checks, errors }, AutoJson));
+        long v5_hits = V5PathGuard.Hits - hitsBefore;
+        bool passed = errors.Count == 0 && v5_hits == 0;
+        Console.WriteLine(JsonSerializer.Serialize(new { passed, matches, recorded_searches = records.Count, checks, errors, v5_hits }, AutoJson));
         return passed ? 0 : 1;
 
         void Verify(string name, Action check)

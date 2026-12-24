@@ -27,12 +27,13 @@ def test_worker_fallback_validates_once_and_preserves_order(monkeypatch, full_fa
     graph_results = [(1., np.array(logits, dtype=np.float32))
                      for logits in ([0., 1.], [0.9921875, 1.], [1., 0.])]
 
-    def graph(model, cfg, states, policy, device, stats):
+    def graph(model, cfg, shape, states, policy, device, stats):
+        assert shape == (4, 32, 20, 8)
         assert [id(state) for state in states] == [id(row) for row in rows]
         return NotImplemented if full_fallback else graph_results
 
     monkeypatch.setattr(fast, "_graph_device", lambda *args: torch.device("cpu"))
-    monkeypatch.setattr(fast, "_predict_graph", graph)
+    monkeypatch.setattr(fast, "_run_graph", graph)
     validate = Mock(wraps=server._validate)
     monkeypatch.setattr(server, "_validate", validate)
     model = make_model("cpu")

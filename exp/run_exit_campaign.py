@@ -8,12 +8,12 @@ import subprocess
 import sys
 
 from eval_autostone import (EXP, OPTIONAL_SEARCH_DEFAULTS, add_reply_search_options, add_runtime_options,
-                            nondefault_search_options, read_results)
+                            check_seed_args, nondefault_search_options, read_results)
 
 
 DEFAULT_CORPUS = EXP / "runs/combo-bench/combo-states.jsonl"
 DEFAULT_V6FAST_UNISTONE = "runs/v63-unistone-g4/unistone-s0.json"
-RESERVED_SEED_BLOCKS = (6800000, 6950000, 7000000, 9500000, 9600000)
+RESERVED_SEED_BLOCKS = (6800000, 6950000)
 COMBO_METRICS = ("prior_recall_at_1", "prior_recall_at_4", "search_hit_rate", "beam_hit_rate")
 
 
@@ -195,7 +195,8 @@ def run_campaign(args):
         previous = dict(batch_games=2, lr=3e-5, update_epochs=2, self_weight=0.5, pool_weight=0.5,
                         v6fast_weight=0.0, v6fast_unistone=DEFAULT_V6FAST_UNISTONE, kl_bc_start=0.01,
                         kl_bc_zero_iter=3, kl_self_weight=0.02, eot_vf_weight=2.5,
-                        reply_w=0, reply_top=4, lr_min_frac=0.1, procs=1, **OPTIONAL_SEARCH_DEFAULTS)
+                        reply_w=0, reply_top=4, lr_min_frac=0.1, procs=1, deck_schedule="legacy",
+                        allow_locked_test_seeds=args.allow_locked_test_seeds, **OPTIONAL_SEARCH_DEFAULTS)
         previous.update(read_json(manifest))
 
     if args.procs is None:
@@ -214,6 +215,10 @@ def run_campaign(args):
                "--bf16" if args.bf16 else "--no-bf16"]
     if args.compile:
         runtime.append("--compile")
+    if args.allow_locked_test_seeds:
+        runtime.append("--allow-locked-test-seeds")
+    if args.deck_schedule != "legacy":
+        runtime.extend(("--deck-schedule", args.deck_schedule))
     eval_options = [*runtime, "--timeout", args.timeout, "--workers", args.workers, "--search-mode", "gumbel",
                     "--rollout-k", args.rollout_k, "--gumbel-m", args.gumbel_m,
                     "--lethal-k", args.lethal_k, "--plan-reuse", 1, *reply_search_args(args)]
@@ -269,7 +274,7 @@ def main():
     parser.add_argument("--eval-rounds", type=round_list, default="2,4")
     parser.add_argument("--eval-0search-rounds", type=round_list, default="4")
     parser.add_argument("--baseline-duel", type=Path)
-    parser.add_argument("--first-rollout-seed", type=int, default=7100000)
+    parser.add_argument("--first-rollout-seed", type=int, default=6100000)
     parser.add_argument("--first-eval-seed", type=int, help="Defaults to the first baseline seed or 6800000.")
     parser.add_argument("--resume", action="store_true")
     add_runtime_options(parser)
@@ -290,15 +295,17 @@ def main():
             setattr(args, key, value.resolve())
             if key != "out" and not value.is_file():
                 parser.error(f"File does not exist: {value}")
-    baseline = read_results(args.baseline_duel) if args.baseline_duel else {}
+    baseline = (read_results(args.baseline_duel, allow_locked_test_seeds=args.allow_locked_test_seeds)
+                if args.baseline_duel else {})
     if args.baseline_duel and not baseline:
         parser.error("--baseline-duel has no game records")
     if args.first_eval_seed is None:
         args.first_eval_seed = min(seed for seed, _ in baseline) if baseline else 6800000
-    rollout_end = args.first_rollout_seed + args.rounds * args.rollout_seeds
+    rollout_count = args.rounds * args.rollout_seeds
+    check_seed_args(parser, args, (args.first_rollout_seed, rollout_count), (args.first_eval_seed, args.eval_seeds),
+                    (17, args.rounds))
+    rollout_end = args.first_rollout_seed + rollout_count
     rollout_seeds = range(args.first_rollout_seed, rollout_end)
-    if args.first_rollout_seed < 0 or args.first_eval_seed < 0 or max(rollout_end, args.first_eval_seed + args.eval_seeds) > 2**31:
-        parser.error("Worker seeds must be nonnegative signed 32-bit integers")
     evaluation = (args.first_eval_seed, args.first_eval_seed + args.eval_seeds)
     reserved = [(seed, seed + 10000) for seed in RESERVED_SEED_BLOCKS]
     if any(rollout_seeds.start < end and start < rollout_end for start, end in [*reserved, evaluation]) or any(

@@ -57,6 +57,7 @@ internal static class Experiment
         if (args.FirstOrDefault() == "autostone-duel")
             return TurnValueExperiment.AutoStoneDuel(args[1..]);
         if (args.FirstOrDefault() == "autostone-cf-eval") return TurnValueExperiment.AutoStoneCfEval(args[1..]);
+        if (args.FirstOrDefault() == "autostone-multiworld-train") return TurnValueExperiment.AutoStoneMultiWorldTrain(args[1..]);
         if (args.FirstOrDefault() == "autostone-hp-probe-mine")
             return TurnValueExperiment.AutoStoneHpProbeMine(args[1..]);
         if (args.FirstOrDefault() == "autostone-candidate-dump")
@@ -83,6 +84,12 @@ internal static class Experiment
             return TurnValueExperiment.AutoStonePlanVerify();
         if (args.FirstOrDefault() == "autostone-beam-ev-verify")
             return TurnValueExperiment.AutoStoneBeamEvVerify();
+        if (args.FirstOrDefault() == "autostone-wire-verify")
+            return TurnValueExperiment.AutoStoneWireVerify(args[1], args.ElementAtOrDefault(2) == "tensor");
+        if (args.FirstOrDefault() == "autostone-nn-dedup-verify")
+            return TurnValueExperiment.AutoStoneNnDedupVerify(args[1..]);
+        if (args.FirstOrDefault() == "autostone-async-batch-verify")
+            return TurnValueExperiment.AutoStoneAsyncBatchVerify();
         if (args.FirstOrDefault() == "autostone-two-layer-verify")
             return TurnValueExperiment.AutoStoneTwoLayerVerify(args[1..]);
         if (args.FirstOrDefault() == "autostone-clock-verify")
@@ -97,6 +104,16 @@ internal static class Experiment
             return TurnValueExperiment.AutoStoneCrnVerify(args[1..]);
         if (args.FirstOrDefault() == "autostone-simlabel-verify")
             return TurnValueExperiment.AutoStoneSimLabelVerify(args[1..]);
+        if (args.FirstOrDefault() == "autostone-deck-schedule-verify")
+            return TurnValueExperiment.AutoStoneDeckScheduleVerify(args[1..]);
+        if (args.FirstOrDefault() == "own-deck-ledger-verify")
+            return TurnValueExperiment.OwnDeckLedgerVerify();
+        if (args.FirstOrDefault() == "fasterstone-fastpath-verify")
+            return TurnValueExperiment.FasterStoneFastPathVerify();
+        if (args.FirstOrDefault() == "autostone-fair-label")
+            return TurnValueExperiment.AutoStoneFairLabel(args[1..]);
+        if (args.FirstOrDefault() == "autostone-fair-label-verify")
+            return TurnValueExperiment.AutoStoneFairLabelVerify(args[1..]);
         if (args.FirstOrDefault() == "autostone-srb-sample")
             return TurnValueExperiment.AutoStoneSrbSample(args[1..]);
         if (args.FirstOrDefault() == "autostone-srb-rollout")

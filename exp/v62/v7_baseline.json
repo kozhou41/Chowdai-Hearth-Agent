@@ -1,0 +1,88 @@
+{
+  "source_summary": "checkpoints/v7/goal60/FINAL_S8_VIRGIN_9600000_1224g/summary.json",
+  "engine_dll": {
+    "path": "checkpoints/v7/goal60-search-v2/Experiment.dll",
+    "sha256": "d1e823e47ba56b51e46d6a5d51aac31b47af94531bb09514f6b68877bfba5f04"
+  },
+  "checkpoints": {
+    "base": {
+      "path": "checkpoints/v7/base/best.pt",
+      "sha256": "d9953d8c5c62a9f00eb49acc74bd73829812166b938719b67eed97e7c8c32959"
+    },
+    "policy_vp4": {
+      "path": "checkpoints/v7/policy_vp4/epoch3.pt",
+      "sha256": "e213f648ae0b18ecf28ce2529ecd13b380cd2cb26d5eb8b91b8e8448487dbc61"
+    },
+    "policy_ss4": {
+      "path": "checkpoints/v7/policy_ss4/final.pt",
+      "sha256": "d64dd650011c0e3081777d92d228d1bbefefaed0521b5bfd5bd2b290a2a8c1fa"
+    },
+    "value_f5": {
+      "path": "checkpoints/v7/value_f5/best.pt",
+      "sha256": "2a6a3f2d5060c363498725c6c603dad668eedba1dfae069b3e6b4bfeb6fa4779"
+    },
+    "value_mw": {
+      "path": "checkpoints/v7/value_mw/best_mw.pt",
+      "sha256": "f009b25b24f96c065fafd6a701c4a9ba0a42c87af31db19cc6f272600f849fd3"
+    },
+    "aux_value_bc": {
+      "path": "checkpoints/v7/aux_value_bc/best.pt",
+      "sha256": "52b6cdeb39ed6c624f380dc51076259f50da755b942e49263d70f547125ddf4b"
+    },
+    "aux_value_s2": {
+      "path": "checkpoints/v7/aux_value_s2/last.pt",
+      "sha256": "2aa77216b471bb4736ddfb7fa82af9b3f7705e614e63c012b69e36c41edda58d"
+    },
+    "aux_policy_bc": {
+      "path": "checkpoints/v7/aux_policy_bc/best.pt",
+      "sha256": "7958099034bb1d93624b673c1dad091e840daa309cfc8077dd4f28c0e52dcd6c"
+    }
+  },
+  "ckpt": "base",
+  "policy_ensemble": ["base", "policy_vp4", "policy_ss4"],
+  "policy_weights": [0.44999999999999996, 0.3499999999999999, 0.2],
+  "policy_weights_input": [0.45, 0.35, 0.2],
+  "value_ensemble": ["base", "value_f5", "value_mw"],
+  "value_weights": [0.4, 0.29999999999999993, 0.29999999999999993],
+  "value_weights_input": [0.4, 0.3, 0.3],
+  "value_mask_modes": ["legacy", "legacy", "legacy"],
+  "eot_only_value": true,
+  "eot_mask_mode": "legacy",
+  "aux_autonet": ["aux_value_bc", "aux_value_s2"],
+  "aux_autonet_alpha": 0.7,
+  "aux_autonet_turn0": true,
+  "aux_autonet_policy": ["aux_policy_bc"],
+  "aux_autonet_policy_alpha": 0.15,
+  "policy_logit_scale": 0.0,
+  "opponent_flags": [
+    "opp_search_mode=gumbel",
+    "opp_rollout_k=48",
+    "opp_gumbel_m=20",
+    "opp_q_agg=world2max",
+    "opp_q_norm=minmax",
+    "opp_ev_rerank_top=10",
+    "opp_ev_rerank_rollout=1",
+    "opp_ev_worlds=16",
+    "opp_eot_eval=neural",
+    "opp_exact_lethal=1",
+    "opp_lethal_k=64",
+    "opp_lethal_ms=15",
+    "opp_plan_reuse=1",
+    "opp_root_dedupe_pos=1",
+    "opp_anti_optimism=1",
+    "opp_ev_prior_lambda=0.004",
+    "opp_end_turn_completion=1",
+    "opp_deterministic_search=1",
+    "opp_two_layer=0",
+    "opp_reply_mode=none",
+    "opp_choice_cover_max=4",
+    "opp_ev_max_per_root=2",
+    "opp_ev_keep_policy_top=1",
+    "opp_ev_fresh_worlds=0",
+    "opp_afterstate_ev=0",
+    "opp_adv_spread_gate=0",
+    "opp_prior_temp=1",
+    "opp_search_random_prob=0",
+    "opp_mull_draws=32"
+  ]
+}

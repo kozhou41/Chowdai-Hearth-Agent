@@ -12,16 +12,44 @@ internal static partial class TurnValueExperiment
 {
     private const int AutoDenseDim = 128, AutoTokAttrDim = 44, AutoMaxComp = 6, AutoMaxEffects = 24;
         private const int AutoStartOfGameEventType = 12, AutoCardBurnedEventType = 13;
-    private const byte CompModular = 1, CompAssembleHalf = 2, CompOldGodAbility = 3, CompEnchantment = 4,
-        CompStoredSpell = 5, CompHeldMinion = 6, CompCreator = 7;
+    private const byte CompModular = 1, CompAssembleFirstHalf = 2, CompOldGodAbility = 3, CompEnchantment = 4,
+        CompStoredSpell = 5, CompHeldMinion = 6, CompCreator = 7, CompAssembleSecondHalf = 8;
     private const GameTag AutoScriptData3 = (GameTag)2889;
 
     internal sealed record AutoToken(string CardId, int Zone, int Slot, float[] Attrs,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[] CompIds = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int[] CompRoles = null);
     [ThreadStatic] private static AutoToken[] tokenScratch;
+
+    // Wire encoders use array.Length, so ArrayPool's capacity buckets would
+    // introduce phantom tokens/actions. Only synchronous, unretained GPU inputs
+    // use these exact-size bins. Recorded steps and sibling states own their data.
+    private static class EvalBuffers<T>
+    {
+        [ThreadStatic] private static Stack<T[]>[] bins;
+        private static readonly int Limit = typeof(T) == typeof(float) ? AutoDenseDim : 64;
+        internal static T[] Rent(int length)
+        {
+            if (length == 0) return [];
+            return length <= Limit && bins?[length] is { Count: > 0 } bin ? bin.Pop() : new T[length];
+        }
+        internal static void Return(T[] values)
+        {
+            if (values is not { Length: > 0 } || values.Length > Limit) return;
+            var bin = (bins ??= new Stack<T[]>[Limit + 1])[values.Length] ??= new();
+            if (bin.Count >= (typeof(T) == typeof(PlayerTask) ? 64 : 16)) return;
+            Array.Clear(values);
+            bin.Push(values);
+        }
+    }
     internal sealed record AutoState(int Turn, float[] Dense128, CountAtom[] OwnDeck, CountAtom[] OppPlayed,
         AutoToken[] Tokens);
+
+    private static void ReturnTransientState(AutoState state)
+    {
+        EvalBuffers<AutoToken>.Return(state.Tokens);
+        if (FairBotState.FastPath) EvalBuffers<float>.Return(state.Dense128);
+    }
     internal readonly record struct AutoAction(int ActionType, int SourceTokenIdx, int TargetTokenIdx, string SourceCardId,
         string TargetCardId, int Position, int ChooseOne, bool HasTarget, bool TargetIsOwnHero,
         bool TargetIsEnemyHero, bool IsMinionPlayWithBoard);
@@ -31,30 +59,88 @@ internal static partial class TurnValueExperiment
     private const int AutoPlay = 0, AutoHeroAttack = 2, AutoHeroPower = 3, AutoChoose = 4,
         AutoEnd = 5, AutoTrade = 7, AutoPrepare = 9;
 
-    private static PlayerTask[] AutoFilterActions(List<PlayerTask> legal, FairFacts facts, bool hasPendingChoice)
+    // Simulation and continuation stacks run synchronously on their own worker.
+    // Restore the caller's mode even on refusal, nested verification or retries.
+    private readonly struct FastPathScope : IDisposable
+    {
+        private readonly bool previous;
+        internal FastPathScope(bool enabled)
+        {
+            previous = FairBotState.FastPath;
+            FairBotState.FastPath = enabled;
+        }
+        public void Dispose() => FairBotState.FastPath = previous;
+    }
+
+    private static PlayerTask[] AutoFilterActions(List<PlayerTask> legal, FairFacts facts, bool hasPendingChoice,
+        Func<int, PlayerTask[]> rent = null)
     {
         if (hasPendingChoice) return legal.ToArray();
-        var result = TurnBeam.FilterLegalTasks(facts, legal);
+        var result = TurnBeam.FilterLegalTasks(facts, legal, rent);
         if (ObserveEndpointKey != null && !result.AsSpan().SequenceEqual(V7FilterActions(legal, facts, false)))
             throw new InvalidOperationException("Direct action filtering changed the legal task sequence.");
         return result;
     }
 
-    private static PlayerTask[] AutoSearchTasks(FairBotState state)
+    // A trie node may be revisited in a later halving phase. Lease both the
+    // task objects and their filtered array until the entire search returns.
+    private sealed class SearchTaskPool : IDisposable
+    {
+        [ThreadStatic] private static SearchTaskPool spare;
+        private readonly List<Controller.OptionBuffer> buffers = [];
+        private readonly List<PlayerTask[]> results = [];
+
+        internal static SearchTaskPool Rent()
+        {
+            var pool = spare ?? new SearchTaskPool();
+            spare = null;
+            return pool;
+        }
+
+        internal Controller.OptionBuffer Next()
+        {
+            if (buffers.Count == results.Count) buffers.Add(new());
+            return buffers[results.Count];
+        }
+
+        internal PlayerTask[] Track(PlayerTask[] tasks)
+        {
+            results.Add(tasks);
+            return tasks;
+        }
+
+        public void Dispose()
+        {
+            for (int i = 0; i < results.Count; i++)
+            {
+                buffers[i].Release();
+                EvalBuffers<PlayerTask>.Return(results[i]);
+            }
+            // Options or filtering may have failed before Track.
+            if (results.Count < buffers.Count) buffers[results.Count].Release();
+            results.Clear();
+            if (buffers.Count <= 256) spare = this;
+        }
+    }
+
+    private static PlayerTask[] AutoSearchTasks(FairBotState state, SearchTaskPool pool = null)
     {
         using var timing = SearchPhaseTiming.Measure(SearchPhaseTiming.Phase.AutoSearchTasks);
         if (!state.CanExpand) return [];
         var player = state.FingerprintGame.CurrentPlayer;
-        var legal = player.Options();
-        if (player.Choice != null || legal.Count <= 1) return legal.ToArray();
-        if (legal.Count <= 12 && LegalFamiliesDistinct(legal, player))
+        var legal = pool == null ? player.Options() : player.OptionsInto(pool.Next());
+        if (fastPathAudit != null && pool != null) FastPathAudit.RawOptions(player, legal);
+        bool simple = player.Choice != null || legal.Count <= 1;
+        if (simple || legal.Count <= 12 && LegalFamiliesDistinct(legal, player))
         {
-            var result = legal.ToArray();
-            if (ObserveEndpointKey != null && !result.AsSpan().SequenceEqual(AutoFilterActions(legal, state.Facts, false)))
+            var result = pool == null ? legal.ToArray() : pool.Track(EvalBuffers<PlayerTask>.Rent(legal.Count));
+            if (pool != null) legal.CopyTo(result);
+            if (!simple && ObserveEndpointKey != null && !result.AsSpan().SequenceEqual(AutoFilterActions(legal, state.Facts, false)))
                 throw new InvalidOperationException("The distinct-action shortcut changed the legal task sequence.");
             return result;
         }
-        return AutoFilterActions(legal, state.Facts, false);
+        return pool == null ? AutoFilterActions(legal, state.Facts, false)
+            : pool.Track(AutoFilterActions(legal, state.Facts, false, EvalBuffers<PlayerTask>.Rent));
     }
 
     private static bool LegalFamiliesDistinct(List<PlayerTask> legal, Controller player)
@@ -167,6 +253,7 @@ internal static partial class TurnValueExperiment
     {
         bool known = ent is not (null or Unknown);
         var printed = known ? PrintedFor(ent.Card) : null;
+        int giftId = isOwn && known ? ent[GameTag.DARK_GIFT_ENTITY] : 0;
         string[] ids = null;
         int[] roles = null;
         int count = 0;
@@ -174,8 +261,24 @@ internal static partial class TurnValueExperiment
         {
             AddPart(CompModular, GameTag.MODULAR_ENTITY_PART_1);
             AddPart(CompModular, GameTag.MODULAR_ENTITY_PART_2);
-            AddPart(CompAssembleHalf, AssembleRules.FirstHalf);
-            AddPart(CompAssembleHalf, AssembleRules.SecondHalf);
+            AddPart(CompAssembleFirstHalf, AssembleRules.FirstHalf);
+            AddPart(CompAssembleSecondHalf, AssembleRules.SecondHalf);
+        }
+        if (giftId > 0 &&
+            ReadEntity(game, giftId) is { } giftEntity && giftEntity is not Unknown &&
+            giftEntity.Card?.Id is { } giftCardId)
+        {
+            Add(CompEnchantment, DarkGifts.Registry.FirstOrDefault(g => g.SpellId == giftCardId)?.EnchantmentId
+                ?? giftCardId);
+        }
+        if (isOwn && known && ent.Controller is { Choice: { } choice } owner &&
+            game.Resolution.CurrentEffect is { NextStep: 2 } frame && frame.ControllerId == owner.Id &&
+            frame.RecipeKey.StartsWith("assemble/", StringComparison.Ordinal) && frame.DecisionId == choice.DecisionId &&
+            choice.Choices.Contains(ent.Id) &&
+            ReadEntity(game, frame.Restore(game).Number) is { } body && body is not Unknown &&
+            body.Controller == owner && body.Zone?.Type == Zone.SETASIDE)
+        {
+            Add(CompCreator, body.Card?.Id);
         }
         if (ent is Minion minion && printed.OldGodAbilities.Length != 0 && !minion.IsSilenced)
         {
@@ -249,7 +352,7 @@ internal static partial class TurnValueExperiment
         (def[GameTag.MODULAR_ENTITY_PART_1] != 0 || def[GameTag.MODULAR_ENTITY_PART_2] != 0 ||
          def[AssembleRules.FirstHalf] != 0 || def[AssembleRules.SecondHalf] != 0);
     private static bool AutoHasParts(int[] roles) => roles != null &&
-        Array.Exists(roles, role => role is CompModular or CompAssembleHalf);
+        Array.Exists(roles, role => role is CompModular or CompAssembleFirstHalf or CompAssembleSecondHalf);
 
     private sealed class AutoPrintedCard
     {
@@ -318,7 +421,7 @@ internal static partial class TurnValueExperiment
     }
 
     private static void FillAutoHandAttrs(CardAtom atom, int slot, FairCard card, IPlayable ent, bool hasParts,
-        Card def, Span<float> attrs)
+        Card def, Span<float> attrs, bool sampledHand = false)
     {
         var type = card?.Type ?? def?.Type;
         attrs[0] = (float)atom.Cost;
@@ -357,8 +460,16 @@ internal static partial class TurnValueExperiment
         attrs[32] = AutoScriptLog(card?.ScriptData2 ?? Tag(GameTag.TAG_SCRIPT_DATA_NUM_2));
         attrs[33] = feature?.School ?? 0;
         attrs[34] = feature?.Race ?? 0;
-        attrs[35] = ent?.Game != null && ent.Controller != null && ent.Card != null &&
-            PoweredUp.IsMet(ent) ? 1f : 0f;
+        try
+        {
+            attrs[35] = ent?.Game != null && ent.Controller != null && ent.Card != null &&
+                PoweredUp.IsMet(ent) ? 1f : 0f;
+        }
+        catch (Exception error) when (sampledHand && FairHistory.IsPrivate(error))
+        {
+            // A sampled opponent card has no observable pre-root hand residence.
+            attrs[35] = 0;
+        }
         int Tag(GameTag tag) => card != null ? DeckPlanEvaluator.Tag(card, tag) : def?[tag] ?? 0;
     }
 
@@ -436,7 +547,8 @@ internal static partial class TurnValueExperiment
         string[] played, ReadOnlySpan<double> temporal, int intraTurnStep, out Dictionary<int, int> entityToToken,
         CountAtom[] deckOverride = null, CountAtom[] playedAtoms = null,
         (AutoHistoryProgress Own, AutoHistoryProgress Enemy)? historyProgress = null, bool needPointers = true,
-        TurnEvalCache cache = null, Dictionary<int, int> pointerBuffer = null)
+        TurnEvalCache cache = null, Dictionary<int, int> pointerBuffer = null, bool sampledHand = false,
+        bool transient = false)
     {
         var own = facts.Own;
         var enemy = facts.Opponent;
@@ -510,7 +622,7 @@ internal static partial class TurnValueExperiment
                 var printed = CanonicalPrinted(card);
                 handAttrs.Clear();
                 FillAutoHandAttrs(BuildHandAtom(card, mana, printed), slot, card, ent,
-                    AutoHasParts(components.CompRoles), printed?.Definition, handAttrs);
+                    AutoHasParts(components.CompRoles), printed?.Definition, handAttrs, sampledHand);
                 token = new AutoToken(card.CardId, 3, slot, Features(handAttrs), components.CompIds, components.CompRoles);
                 reusable?.CacheToken(card, ent.Card, token, affordable);
                 AddToken(token, card.EntityId);
@@ -530,7 +642,8 @@ internal static partial class TurnValueExperiment
                     continue;
                 var card = ent.Card;
                 var components = ExtractComponents(game, ent, null, true, false);
-                var attrs = new float[AutoTokAttrDim];
+                var attrs = handAttrs;
+                attrs.Clear();
                 attrs[0] = AutoScaled(ent.Cost);
                 attrs[1] = ent.Cost <= own.Mana ? 1 : 0;
                 attrs[2] = AutoScaled(card.ATK);
@@ -552,7 +665,7 @@ internal static partial class TurnValueExperiment
                 attrs[18] = Keyword(GameTag.BATTLECRY);
                 attrs[19] = SpellSchoolNorm(card);
                 attrs[20] = AutoHasParts(components.CompRoles) || AutoHasParts(card) ? 1 : 0;
-                Add(card.Id, 8, Math.Min(slot++, 7), attrs, id, components);
+                Add(card.Id, 8, Math.Min(slot++, 7), Features(attrs), id, components);
 
                 float Keyword(GameTag tag) => ent[tag] != 0 || card[tag] != 0 ? 1 : 0;
             }
@@ -560,10 +673,14 @@ internal static partial class TurnValueExperiment
 
         entityToToken = pointers;
         var deck = deckOverride ?? EncodeOwnDeck(facts.OwnDeckKnowledge);
-        var encoded = tokens.AsSpan(0, tokenCount).ToArray();
+        var encoded = transient ? EvalBuffers<AutoToken>.Rent(tokenCount) : new AutoToken[tokenCount];
+        tokens.AsSpan(0, tokenCount).CopyTo(encoded);
         Array.Clear(tokens, 0, tokenCount);
         tokenScratch = tokens;
-        return new AutoState(facts.Turn, Features(dense), deck, playedAtoms ?? AutoCounts(played), encoded);
+        bool leaseDense = transient && FairBotState.FastPath;
+        var vector = leaseDense ? EvalBuffers<float>.Rent(AutoDenseDim) : Features(dense);
+        if (leaseDense) dense.CopyTo(vector);
+        return new AutoState(facts.Turn, vector, deck, playedAtoms ?? AutoCounts(played), encoded);
 
         float[] Features(ReadOnlySpan<float> values) => cache == null ? values.ToArray() : cache.Features(values);
 
@@ -573,10 +690,12 @@ internal static partial class TurnValueExperiment
             entity is not (null or Unknown) && (entity.AppliedEnchantments?.Count ?? 0) == 0 &&
             (!inHand || entity.Card is { ConsumesHistory: false } definition && !PoweredUp.HasCondition(definition)) &&
             !card.HasStoredSpell && entity.Card?.Id != "MEND_046t" &&
-            PayloadRules.Entries(entity, 1).FirstOrDefault() == null && card.Held == null &&
+            // ExtractComponents reads payload 1 only for MEND_046t, excluded above.
+            (FairBotState.FastPath || PayloadRules.Entries(entity, 1).Length == 0) && card.Held == null &&
             PrintedFor(entity.Card).OldGodAbilities.Length == 0 &&
             entity[GameTag.MODULAR_ENTITY_PART_1] == 0 && entity[GameTag.MODULAR_ENTITY_PART_2] == 0 &&
-            entity[AssembleRules.FirstHalf] == 0 && entity[AssembleRules.SecondHalf] == 0;
+            entity[AssembleRules.FirstHalf] == 0 && entity[AssembleRules.SecondHalf] == 0 &&
+            entity[GameTag.DARK_GIFT_ENTITY] == 0;
 
         void Add(string cardId, int zone, int slot, float[] attrs, int entityId = 0,
             (string[] CompIds, int[] CompRoles) components = default)
@@ -820,7 +939,8 @@ internal static partial class TurnValueExperiment
                     AddToken(token, isOwn ? entityId : 0);
                     return;
                 }
-                var attrs = new float[AutoTokAttrDim];
+                Span<float> attrs = stackalloc float[AutoTokAttrDim];
+                attrs.Clear();
                 attrs[kind] = 1;
                 attrs[8] = val1;
                 attrs[9] = val2;
@@ -833,7 +953,7 @@ internal static partial class TurnValueExperiment
                     for (int i = 0; i < 4; i++) attrs[15 + i] = (extraBits >> i) & 1;
                 else if (id == "GLOBAL_SPELL_SCHOOLS")
                     for (int i = 0; i < 7; i++) attrs[15 + i] = (extraBits >> (i + 1)) & 1;
-                token = new AutoToken(id, zone, tokenSlot, attrs, components.CompIds, components.CompRoles);
+                token = new AutoToken(id, zone, tokenSlot, Features(attrs), components.CompIds, components.CompRoles);
                 shared?.Add(key, token);
                 AddToken(token, isOwn ? entityId : 0);
             }
@@ -970,6 +1090,16 @@ internal static partial class TurnValueExperiment
             return result;
         }
         public AutoEvent[] Recent() => Since(Math.Max(0, count - 256));
+
+        // Negotiated history-free slots use only the final event's own-EOT bit.
+        // The complete log remains available for records, fallback and delta heads.
+        internal AutoEvent[] ForInference(IAutoStoneEvaluator model)
+        {
+            if (model is not AutoStoneGpuClient { UsesSlimWire: true }) return Recent();
+            if (count == 0) return [];
+            var last = tail?.Value ?? events[count - 1];
+            return last is { EventType: 6, IsOwn: true } ? [last] : [];
+        }
 
         private void OwnEvents(int required)
         {
@@ -1253,7 +1383,7 @@ internal static partial class TurnValueExperiment
         int TurnsSeat1 = 0, int TurnsSeat2 = 0, int MissedFreeDamageSeat1 = 0, int MissedFreeDamageSeat2 = 0);
 
     private sealed class AutoMatchTrace(int seed, ImportedDeck deck1, ImportedDeck deck2, BrainOptions brain,
-        bool captureOpening, bool privileged, UniStoneEnsemble pbrs = null)
+        bool captureOpening, bool privileged, UniStoneEnsemble pbrs = null, bool trackMissedFreeDamage = true)
     {
         private readonly ImportedDeck[] decks = [null, deck1, deck2];
         private readonly AutoEventLog[] logs = [null, new(1), new(2)];
@@ -1268,7 +1398,9 @@ internal static partial class TurnValueExperiment
         private (int ControllerId, string CardId)[] startOfGameTriggers = [];
         private int pendingEotSeat;
         private int pbrsIndex = -1;
-        private (PlayerTask[] Options, double LogProb, double ValueProb, AutoSearchResult Search)? policyStats;
+        private (PlayerTask[] Options, double LogProb, double ValueProb, AutoSearchResult Search,
+            AutoState State, AutoAction[] Actions)? policyStats;
+        private AutoStoneGpuClient.TurnCache nnCache;
         private IReadOnlyList<KeyValuePair<BotAction, double>> candidates;
 
         public List<AutoStep> Steps { get; } = [];
@@ -1286,6 +1418,7 @@ internal static partial class TurnValueExperiment
             if (task.PlayerTaskType != PlayerTaskType.END_TURN) return;
             int seat = game.CurrentPlayer.PlayerId;
             if (seat == 1) TurnsSeat1++; else if (seat == 2) TurnsSeat2++;
+            if (!trackMissedFreeDamage) return;
             if (game.CurrentPlayer.Opponent.SecretZone.Count != 0 ||
                 !tasks.Any(candidate => candidate.PlayerTaskType is PlayerTaskType.HERO_ATTACK or PlayerTaskType.MINION_ATTACK or PlayerTaskType.HERO_POWER)) return;
             bool missed = false;
@@ -1313,6 +1446,32 @@ internal static partial class TurnValueExperiment
         public string DeckLabel(int seat) => decks[seat]?.Label;
         public BrainOptions Brain => brain;
 
+        // Preserve the actor's visible timing information without copying the other seat's
+        // private log, opening hand, observations or deck. Rebuild ledgers in the sampled game.
+        public AutoMatchTrace ForFairRoot(Game game, int ownSeat)
+        {
+            var copy = ForTruncatedRollout(game, seed, ownSeat, logs[ownSeat], null, brain);
+            copy.previous[ownSeat] = previous[ownSeat];
+            copy.turnStart[ownSeat] = turnStart[ownSeat];
+            copy.seenTurn[ownSeat] = seenTurn[ownSeat];
+            foreach (var card in Seat(game, ownSeat).HandZone)
+            {
+                if (handEntered.TryGetValue(card.Id, out int turn)) copy.handEntered[card.Id] = turn;
+                if (mulliganKept.Contains(card.Id)) copy.mulliganKept.Add(card.Id);
+            }
+            return copy;
+        }
+
+        public void StartFairDecks(Game sampled, int actor, IReadOnlyDictionary<string, int> own)
+        {
+            BeforeDecision(sampled);
+            var player = Seat(sampled, actor);
+            var enemy = player.Opponent;
+            var opponent = enemy.DeckZone.GroupBy(c => c.Card.Id).ToDictionary(g => g.Key, g => g.Count());
+            ledgers[actor] = ledgers[actor].AtFairRoot(sampled, player, own);
+            ledgers[3 - actor] = ledgers[3 - actor].AtFairRoot(sampled, enemy, opponent);
+        }
+
         public static AutoMatchTrace ForTruncatedRollout(Game branch, int seed, int ownSeat,
             AutoEventLog ownLog, AutoEventLog oppLog, BrainOptions brain)
         {
@@ -1325,6 +1484,50 @@ internal static partial class TurnValueExperiment
             else trace.logs[3 - ownSeat].SeedHistory(ownLog.FromOtherSeat(), branch.Turn);
             return trace;
         }
+
+        public static AutoMatchTrace ForFairTruncatedRollout(AutoMatchTrace source, Game branch, int seed, int ownSeat,
+            AutoEventLog ownLog, AutoEventLog oppLog, IReadOnlyDictionary<string, int> knownDeck)
+        {
+            var deck = source.decks[ownSeat];
+            var copy = new AutoMatchTrace(seed, ownSeat == 1 ? deck : null, ownSeat == 2 ? deck : null,
+                source.Brain, captureOpening: false, privileged: false, trackMissedFreeDamage: false)
+            {
+                opened = true, capturedStartOfGame = true
+            };
+            copy.logs[ownSeat] = ownLog.Clone();
+            if (oppLog != null) copy.logs[3 - ownSeat] = oppLog.Clone();
+            else copy.logs[3 - ownSeat].SeedHistory(ownLog.FromOtherSeat(), branch.Turn);
+
+            var own = Seat(branch, ownSeat);
+            if (deck != null && own.DeckCards.All(card => string.IsNullOrEmpty(card.Id)))
+            {
+                own.DeckCards.Clear();
+                own.DeckCards.AddRange(deck.Main);
+            }
+            // Re-anchor at the sampled endpoint. The original ledger can reference unprojected history.
+            var ledger = OwnDeckLedger.Observe(branch, own, null).AtFairRoot(branch, own, knownDeck);
+            if (source.ledgers[ownSeat] is { } observed)
+            {
+                // History projection can omit private packets previously observed by the owner.
+                // Merge into the new snapshot only, keeping newer sampled observations authoritative.
+                var definitions = new Dictionary<int, string>(RolloutLedgerDefinitions(ledger));
+                foreach (var (id, name) in RolloutLedgerDefinitions(observed)) definitions.TryAdd(id, name);
+                RolloutLedgerDefinitions(ledger) = definitions;
+            }
+            copy.ledgers[ownSeat] = ledger;
+            source.previous.CopyTo(copy.previous, 0);
+            source.turnStart.CopyTo(copy.turnStart, 0);
+            source.seenTurn.CopyTo(copy.seenTurn, 0);
+            foreach (var card in own.HandZone)
+            {
+                if (source.handEntered.TryGetValue(card.Id, out int turn)) copy.handEntered[card.Id] = turn;
+                if (source.mulliganKept.Contains(card.Id)) copy.mulliganKept.Add(card.Id);
+            }
+            return copy;
+        }
+
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "definitions")]
+        private static extern ref Dictionary<int, string> RolloutLedgerDefinitions(OwnDeckLedger ledger);
 
         public AutoMatchTrace ForkReplay()
         {
@@ -1434,8 +1637,11 @@ internal static partial class TurnValueExperiment
         }
 
         public void Candidates(IReadOnlyList<KeyValuePair<BotAction, double>> value) => candidates = value;
-        public void PolicyStats(PlayerTask[] options, double logProb, double valueProb, AutoSearchResult search) =>
-            policyStats = (options, logProb, valueProb, search);
+        public void PolicyStats(PlayerTask[] options, double logProb, double valueProb, AutoSearchResult search,
+            AutoState state, AutoAction[] actions) => policyStats = (options, logProb, valueProb, search, state, actions);
+
+        public AutoStoneGpuClient.TurnCache.Scope BeginTurnCache(IAutoStoneEvaluator model, int turn, int actor) =>
+            model is AutoStoneGpuClient client ? (nnCache ??= new()).Enter(client, turn, actor) : default;
 
         public void BeforeTask(Game game, List<PlayerTask> legal, PlayerTask task, bool record)
         {
@@ -1445,7 +1651,7 @@ internal static partial class TurnValueExperiment
             {
                 var ctrl = task.Controller;
                 int actor = ctrl.PlayerId;
-                var facts = Facts(game, ctrl);
+                var facts = policyStats?.State == null ? Facts(game, ctrl) : null;
                 var options = policyStats?.Options ?? AutoFilterActions(legal, facts, ctrl.Choice != null);
                 int chosen = Array.IndexOf(options, task);
                 if (chosen < 0)
@@ -1458,10 +1664,17 @@ internal static partial class TurnValueExperiment
                         options = [.. options, task];
                     }
                 }
-                var played = AutoPublicPlays(game, ctrl);
-                var state = EncodeAutoState(game, ctrl, facts, played, Temporal(game, ctrl, facts, played),
-                    logs[actor].TurnStep, out var pointers);
-                var actions = Array.ConvertAll(options, t => DescribeAutoAction(t, pointers));
+                var state = policyStats?.State;
+                var actions = policyStats?.Actions;
+                // A fallback can append a task that wasn't in the evaluated action set.
+                if (state == null || !ReferenceEquals(options, policyStats?.Options))
+                {
+                    facts ??= Facts(game, ctrl);
+                    var played = AutoPublicPlays(game, ctrl);
+                    state = EncodeAutoState(game, ctrl, facts, played, Temporal(game, ctrl, facts, played),
+                        logs[actor].TurnStep, out var pointers);
+                    actions = Array.ConvertAll(options, t => DescribeAutoAction(t, pointers));
+                }
                 var stats = AutoStats.Read(ctrl);
                 var soft = AutoSoftProbs(options, candidates, chosen);
                 Steps.Add(new AutoStep(actor, game.Turn, logs[actor].Count, state, actions, chosen, soft, AutoJsonHp(stats.OwnHp),
@@ -1552,12 +1765,15 @@ internal static partial class TurnValueExperiment
         int BeamW = 8, int BeamBoostW = 12, int BeamBranch = 4, int BeamTopK = 8, int EvWorlds = 12,
         int EvRerankTop = 0, bool EvRerankRollout = false, string EvPick = "argmax", double EvPickTemp = 0.02,
         bool EndTurnCompletion = false, int ChoiceCoverMax = 4, double EvPriorLambda = 0.0, string EvDiagLog = "",
-        bool DeterministicSearch = false)
+        bool DeterministicSearch = false, bool PassiveCapture = false, bool SlimWire = false, bool ProfilePhases = false,
+        bool NnDedup = false, string ShardFormat = "jsonl", string SampleTurn = "first", bool TrackMissedFreeDamage = true,
+        int EvMaxPerRoot = 0, bool EvKeepPolicyTop = false)
     {
         public bool AnalyzeIntent => AntiOptimism || IntentSearch || PlanEval || ThreatEval || DefenseFallback || BlunderGuards ||
             !string.IsNullOrEmpty(ExplainLog);
         public bool UseClock => ClockMode != "off";
         public bool UseBeamEv => SearchMode == "beam_ev";
+        public bool UseBatchedEvReply => ReplyMode is "ev_reply_crn" or "ev_reply_own_sot";
 
         public void RequireClockHead(IAutoStoneEvaluator model)
         {
@@ -1586,9 +1802,9 @@ internal static partial class TurnValueExperiment
             return new AutoV63Context(search, brain);
         }
 
-        private AutoV63Context(AutoSearchOptions search, BrainOptions brain)
+        internal AutoV63Context(AutoSearchOptions search, BrainOptions brain, UniStoneEnsemble ensemble = null)
         {
-            UniEns = UniStoneEnsemble.Load(AutoModelPaths(search.V63UniStone));
+            UniEns = ensemble ?? UniStoneEnsemble.Load(AutoModelPaths(search.V63UniStone));
             Hooks = UniEns.CreateHooks(search.V63HMix, search.V63NnScale, "minimax");
             Budget = ResolveSearchBudget("fast", brain);
             Brain = brain;
@@ -1602,7 +1818,8 @@ internal static partial class TurnValueExperiment
     private sealed partial class AutoStoneSeatPolicy(IAutoStoneEvaluator model, int seed, int actor, ImportedDeck deck,
         double temperature, int lethalMs, AutoSearchOptions search, AutoMatchTrace trace, int group, int mullDraws,
         AutoV63Context v63 = null, IReadOnlyDictionary<string, int> explicitOwnDeck = null,
-        string[] liveOppPlayed = null, double[] liveTemporal = null, AutoTruncOppContext truncOpp = null)
+        string[] liveOppPlayed = null, double[] liveTemporal = null, AutoTruncOppContext truncOpp = null,
+        bool sampledHand = false)
     {
         private readonly Random random = new(Salt(seed, actor, unchecked(707 + group * 1009)));
         private readonly GoldenPilot v63Pilot = v63 != null && deck != null ? BuildCleanGolden(deck, v63.Brain, v63.Budget) : null;
@@ -1621,6 +1838,7 @@ internal static partial class TurnValueExperiment
         {
             LastRerank = null;
             var ctrl = legal[0].Controller;
+            using var turnCache = search.NnDedup ? trace.BeginTurnCache(model, game.Turn, ctrl.PlayerId) : default;
             if (game.Step == Step.BEGIN_MULLIGAN)
             {
                 if (legal.Count == 1) return legal[0];
@@ -1641,8 +1859,9 @@ internal static partial class TurnValueExperiment
             {
                 var facts = trace.Facts(game, ctrl);
                 var tasks = AutoFilterActions(legal, facts, ctrl.Choice != null);
-                if (collect == null && TryReusePlan(game, ctrl, tasks, recordPolicy) is { } cached) return cached;
-                if (tasks.Length == 1 && !recordPolicy) return tasks[0];
+                if ((collect == null || search.PassiveCapture) && TryReusePlan(game, ctrl, tasks, recordPolicy) is { } cached)
+                    return cached;
+                if (tasks.Length == 1 && !ActivePolicyRecording(recordPolicy)) return tasks[0];
                 bool lethalPlausible = tasks.Length > 1 && (lethalMs > 0 || search.UseBeamEv ||
                     search.RolloutK > 1 && search.SearchMode == "gumbel")
                     && LethalBound.Plausible(facts);
@@ -1655,9 +1874,9 @@ internal static partial class TurnValueExperiment
                 if (chosen >= 0)
                 {
                     LethalHits++;
-                    if (!recordPolicy) return tasks[chosen];
+                    if (!ActivePolicyRecording(recordPolicy)) return tasks[chosen];
                 }
-                var (value, logits) = EvaluateRoot(game, ctrl, facts, tasks, out var rootSample);
+                var (value, logits) = EvaluateRoot(game, ctrl, facts, tasks, out var rootSample, out var rootActions);
                 bool searched = false;
                 double? legacyQ = null;
                 AutoSearchResult searchResult = null;
@@ -1686,7 +1905,10 @@ internal static partial class TurnValueExperiment
                 {
                     // PPO probabilities describe the root distribution only for direct sampling.
                     double logProb = searched || temperature <= 0 ? 0 : AutoLogProb(logits, chosen, temperature);
-                    trace.PolicyStats(tasks, logProb, 1 / (1 + Math.Exp(-value)), searchResult);
+                    bool reuse = search.NnDedup && explicitOwnDeck == null && liveOppPlayed == null &&
+                        liveTemporal == null && !sampledHand && ctrl.PlayerId == actor;
+                    trace.PolicyStats(tasks, logProb, 1 / (1 + Math.Exp(-value)), searchResult,
+                        reuse ? rootSample : null, reuse ? rootActions : null);
                 }
                 return tasks[chosen];
             }
@@ -1726,7 +1948,7 @@ internal static partial class TurnValueExperiment
                 var result = job.Result;
                 if (result.Outcome != LethalOutcome.Found || result.Line.Count == 0) return -1;
                 chosen = Array.FindIndex(tasks, task => result.Line[0].Equals(BotAction.From(task)));
-                if (chosen < 0 || !search.PlanReuse || recordPolicy || result.Line.Count <= 1) return chosen;
+                if (chosen < 0 || !search.PlanReuse || ActivePolicyRecording(recordPolicy) || result.Line.Count <= 1) return chosen;
 
                 var moves = result.Line.ToArray();
                 var keys = new string[moves.Length];
@@ -1750,7 +1972,10 @@ internal static partial class TurnValueExperiment
             => EvaluateRoot(game, ctrl, facts, tasks, out _);
 
         public (float ValueLogit, float[] PolicyLogits) EvaluateRoot(Game game, Controller ctrl, FairFacts facts,
-            PlayerTask[] tasks, out AutoState state)
+            PlayerTask[] tasks, out AutoState state) => EvaluateRoot(game, ctrl, facts, tasks, out state, out _);
+
+        public (float ValueLogit, float[] PolicyLogits) EvaluateRoot(Game game, Controller ctrl, FairFacts facts,
+            PlayerTask[] tasks, out AutoState state, out AutoAction[] actions)
         {
             var (history, hidden) = ReadableAutoHistory(game, ctrl);
             var played = WithLivePlays(CollectOpponentPlays(history, ctrl, hidden), ctrl.PlayerId == actor ? liveOppPlayed : null);
@@ -1760,8 +1985,9 @@ internal static partial class TurnValueExperiment
             state = EncodeAutoState(game, ctrl, facts, played, liveTemporal ?? trace.Temporal(game, ctrl, facts, played),
                 log.TurnStep, out var pointers, explicitOwnDeck == null ? null :
                     explicitOwnDeck.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new CountAtom(p.Key, p.Value)).ToArray(),
-                historyProgress: progress);
-            return model.EvaluateStep(state, log.Recent(), Array.ConvertAll(tasks, t => DescribeAutoAction(t, pointers)));
+                historyProgress: progress, sampledHand: sampledHand);
+            actions = Array.ConvertAll(tasks, t => DescribeAutoAction(t, pointers));
+            return model.EvaluateStep(state, log.ForInference(model), actions);
         }
 
         public int ChooseSearch(Game game, PlayerTask[] legal, float[] rootLogits, out bool won, float? rootValue = null,
@@ -1780,7 +2006,12 @@ internal static partial class TurnValueExperiment
             var sortedRoot = Enumerable.Range(0, legal.Length).OrderByDescending(i => rootLogits[i]).ToArray();
             int distinctRoot = Math.Min(legal.Length, Math.Max(2, search.RolloutK / 2 + search.RolloutK % 2));
             int coveredRoots = 0;
-            var unique = new Dictionary<string, AutoEndpoint>(StringComparer.Ordinal);
+            var unique = new Dictionary<AutoEndpointKey, AutoEndpoint>();
+            // One fair world, one fixed policy. Repeated first actions share a
+            // frozen transition, never the mutable log or continuation state.
+            var prefixes = FairBotState.FastPath ? new FairBotState[legal.Length] : null;
+            using var taskPool = FairBotState.FastPath ? SearchTaskPool.Rent() : null;
+            using TurnEvalScope? evalScope = FairBotState.FastPath ? CacheTurnEvaluation(root) : null;
             var rootLog = trace.Log(actor);
             bool runReply = CanRunReply(game, legal, rootValue);
             bool v63Reply = search.ReplyMode == "v63_minimax";
@@ -1803,7 +2034,7 @@ internal static partial class TurnValueExperiment
                     }
                     else
                     {
-                        var tasks = AutoSearchTasks(state);
+                        var tasks = AutoSearchTasks(state, taskPool);
                         if (tasks.Length == 0) break;
                         int index = tasks.Length == 1 ? 0 : PickSimulation(state, log, tasks, temp);
                         task = tasks[index];
@@ -1812,8 +2043,12 @@ internal static partial class TurnValueExperiment
                     var before = state.FingerprintGame;
                     var actionEvent = log.Before(before, task);
                     var replyEvent = replyLog?.Before(before, task);
-                    var next = TryV7Simulation(() => state.Apply(move));
+                    bool consume = prefixes != null && step > 1 && move.Type != PlayerTaskType.END_TURN;
+                    var next = step == 0 ? prefixes?[first] : null;
+                    try { next ??= consume ? state.ApplyConsumable(move, legal: true) : state.Apply(move); }
+                    catch (Exception error) when (error is not OutOfMemoryException) { break; }
                     if (next == null) break;
+                    if (step == 0 && prefixes != null) prefixes[first] = next;
                     if (step == 0 && k < distinctRoot)
                         MaxDistinctSearchRoots = Math.Max(MaxDistinctSearchRoots, ++coveredRoots);
                     log.After(next.FingerprintGame, actionEvent);
@@ -1829,7 +2064,10 @@ internal static partial class TurnValueExperiment
                             replyLog?.After(next.FingerprintGame, replyEvent);
                         var beforeEnd = move.Type == PlayerTaskType.END_TURN ? state : null;
                         var endpoint = new AutoEndpoint(next, log, first, beforeEnd, replyLog);
-                        unique.TryAdd(search.EotEval == "neural" ? V7EotKey(next) : V63EotKey(next, beforeEnd), endpoint);
+                        var key = FairBotState.FastPath && search.EotEval == "neural"
+                            ? FastV7EotKey(next, cards: turnEvalCache?.EndpointCards)
+                            : new AutoEndpointKey(search.EotEval == "neural" ? V7EotKey(next) : V63EotKey(next, beforeEnd));
+                        unique.TryAdd(key, endpoint);
                         break;
                     }
                     replyLog?.After(next.FingerprintGame, replyEvent);
@@ -1893,7 +2131,7 @@ internal static partial class TurnValueExperiment
         }
 
         private AutoState SimulationSample(FairBotState state, AutoEventLog log, out Dictionary<int, int> pointers,
-            bool reply = false, bool needPointers = true, Dictionary<int, int> pointerBuffer = null)
+            bool reply = false, bool needPointers = true, Dictionary<int, int> pointerBuffer = null, bool transient = false)
         {
             using var timing = SearchPhaseTiming.Measure(SearchPhaseTiming.Phase.SimulationSample);
             var game = state.FingerprintGame;
@@ -1917,21 +2155,25 @@ internal static partial class TurnValueExperiment
             if (ctrl.PlayerId == actor && liveTemporal is { Length: >= 12 })
                 trace.Temporal(temporal, game, ctrl, facts, played, liveTemporal, log);
             else trace.Temporal(temporal, game, ctrl, facts, played, history: temporalHistory);
-            return EncodeAutoState(game, ctrl, facts, played, temporal,
-                log.TurnStep, out pointers, deckCounts, playedAtoms, progress, needPointers, turnEvalCache, pointerBuffer);
+            var sample = EncodeAutoState(game, ctrl, facts, played, temporal,
+                log.TurnStep, out pointers, deckCounts, playedAtoms, progress, needPointers, turnEvalCache, pointerBuffer,
+                sampledHand, transient);
+            fastPathAudit?.Sample(sample);
+            return sample;
         }
 
         [ThreadStatic] private static Dictionary<int, int> policyPointerScratch;
 
-        private PolicyInput SampleSimulationPolicy(FairBotState state, AutoEventLog log, PlayerTask[] tasks, bool reply = false)
+        private PolicyInput SampleSimulationPolicy(FairBotState state, AutoEventLog log, PlayerTask[] tasks,
+            bool reply = false, bool transient = false)
         {
             var buffer = policyPointerScratch ?? new Dictionary<int, int>(24);
             policyPointerScratch = null;
             try
             {
-                var sample = SimulationSample(state, log, out var pointers, reply, pointerBuffer: buffer);
-                var events = log.Recent();
-                var actions = new AutoAction[tasks.Length];
+                var sample = SimulationSample(state, log, out var pointers, reply, pointerBuffer: buffer, transient: transient);
+                var events = log.ForInference(model);
+                var actions = transient ? EvalBuffers<AutoAction>.Rent(tasks.Length) : new AutoAction[tasks.Length];
                 for (int i = 0; i < tasks.Length; i++) actions[i] = DescribeAutoAction(tasks[i], pointers);
                 return new PolicyInput(sample, events, actions);
             }
@@ -1944,9 +2186,21 @@ internal static partial class TurnValueExperiment
 
         private int PickSimulation(FairBotState state, AutoEventLog log, PlayerTask[] tasks, double temp, bool reply = false)
         {
-            var input = SampleSimulationPolicy(state, log, tasks, reply);
-            var (_, logits) = model.EvaluateStep(input.State, input.Events, input.Actions);
-            return V7Select(logits, temp, random);
+            bool transient = FairBotState.FastPath && model is AutoStoneGpuClient;
+            var input = SampleSimulationPolicy(state, log, tasks, reply, transient);
+            try
+            {
+                var (_, logits) = model.EvaluateStep(input.State, input.Events, input.Actions);
+                return V7Select(logits, temp, random);
+            }
+            finally
+            {
+                if (transient)
+                {
+                    ReturnTransientState(input.State);
+                    EvalBuffers<AutoAction>.Return(input.Actions);
+                }
+            }
         }
 
         private double ReplyScore(AutoEndpoint endpoint, double value, int turnSeed)
@@ -2186,16 +2440,23 @@ internal static partial class TurnValueExperiment
 
     private sealed class AutoRun
     {
-        public readonly int First, Games, Workers;
+        public readonly int Workers;
+        public readonly GameSeeds Seeds;
+        public int First => Seeds.First;
+        public int Games => Seeds.Games;
         public readonly ExperimentMeta Meta;
         public readonly ImportedDeck[] Decks;
         public readonly BrainOptions Brain;
-        private readonly ImportedDeck[] primarySubset;
+        public readonly DeckScheduleKind DeckSchedule;
+        private readonly int[] primarySubset;
+        public bool HasPrimarySubset => primarySubset != null;
+        private readonly Dictionary<string, string> options;
 
         public AutoRun(Dictionary<string, string> options, int seeds)
         {
-            First = V7Int(options, "first", 6800000);
-            Games = V7GameCount(First, V7Int(options, "seeds", seeds));
+            this.options = options;
+            Seeds = ReadGameSeeds(options, seeds);
+            DeckSchedule = ReadDeckSchedule(options);
             Workers = V7Int(options, "workers", Math.Min(4, Environment.ProcessorCount));
             if (Workers < 1) throw new ArgumentException("Expected workers >= 1.");
             Meta = ExperimentMeta.Load("black-empire");
@@ -2210,27 +2471,47 @@ internal static partial class TurnValueExperiment
             InstallPool(Decks);
         }
 
-        public void Play(int groupK, Action<int, int, int, int, ImportedDeck, ImportedDeck> play) =>
-            Parallel.For(0, checked(Games * groupK), new ParallelOptions { MaxDegreeOfParallelism = Workers }, i =>
+        public void Play(int groupK, Action<int, int, int, int, ImportedDeck, ImportedDeck> play,
+            AutoStoneAsyncBatcher batcher = null, Action<int> publish = null, bool serial = false)
+        {
+            int count = checked(Games * groupK);
+            if (serial)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    PlayGame(i);
+                    publish?.Invoke(i);
+                }
+            }
+            else if (batcher != null) batcher.Run(count, PlayGame, publish);
+            else if (publish != null)
+            {
+                // Keep the binary rank independent of completion order, with bounded retention.
+                for (int start = 0; start < count;)
+                {
+                    int end = start + Math.Min(Workers, count - start);
+                    Parallel.For(start, end, PlayGame);
+                    while (start < end) publish(start++);
+                }
+            }
+            else Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Workers }, PlayGame);
+
+            void PlayGame(int i)
             {
                 int pair = i / groupK, group = i % groupK;
-                int seed = First + pair / 2, seat = pair % 2 + 1;
+                int seed = Seeds.At(pair / 2), seat = pair % 2 + 1;
                 var (primary, opponent) = DeckPair(seed);
                 play(i, seed, seat, group, primary, opponent);
-            });
+            }
+        }
 
         public (ImportedDeck Primary, ImportedDeck Opponent) DeckPair(int seed)
         {
-            var (primary, opponent) = V7DeckPair(Decks, seed);
-            if (primarySubset == null) return (primary, opponent);
-            int pIdx = ((seed % primarySubset.Length) + primarySubset.Length) % primarySubset.Length;
-            primary = primarySubset[pIdx];
-            if (opponent.Label == primary.Label)
-                opponent = Decks[(Array.IndexOf(Decks, opponent) + 1) % Decks.Length];
-            return (primary, opponent);
+            ValidateDevSeedRange(seed, 1, options);
+            return V7DeckPair(Decks, seed, DeckSchedule, primarySubset);
         }
 
-        private static ImportedDeck[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
+        private static int[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
         {
             if (string.IsNullOrWhiteSpace(selection)) return null;
             string content = selection.StartsWith('@') ? File.ReadAllText(V7Path(selection[1..])) : selection;
@@ -2242,7 +2523,7 @@ internal static partial class TurnValueExperiment
                 ?? throw new ArgumentException($"Unknown primary_decks deck '{name}'. Use the exact deck label.")).ToArray();
             if (subset.Distinct().Count() != subset.Length)
                 throw new ArgumentException("primary_decks contains duplicate deck names.");
-            return subset;
+            return subset.Select(deck => Array.IndexOf(decks, deck)).ToArray();
         }
     }
 
@@ -2250,8 +2531,8 @@ internal static partial class TurnValueExperiment
 
     private static MetaPlaySettings AutoExpertSettings(Dictionary<string, string> options, BrainOptions brain)
     {
-        string uni = AutoModelPaths(V7Required(options, "unistone"));
-        options["unistone"] = uni;
+        string uni = V7Required(options, "unistone");
+        options["unistone"] = uni.Equals("none", StringComparison.OrdinalIgnoreCase) ? "" : AutoModelPaths(uni);
         options.TryAdd("hmix", "0.35");
         options.TryAdd("nscale", "55");
         options.TryAdd("sreply", "minimax");
@@ -2300,9 +2581,9 @@ internal static partial class TurnValueExperiment
         return budget;
     }
 
-    private static int ReadTruncLethalK(Dictionary<string, string> options)
+    private static int ReadTruncLethalK(Dictionary<string, string> options, int defaultValue = 0)
     {
-        int lethalK = V7Int(options, "trunc_lethal_k", 0);
+        int lethalK = V7Int(options, "trunc_lethal_k", defaultValue);
         if (lethalK is < 0 or > ushort.MaxValue)
             throw new ArgumentException("Expected trunc_lethal_k in 0..65535.");
         return lethalK;
@@ -2316,6 +2597,40 @@ internal static partial class TurnValueExperiment
                 || ownEffHp <= (long)enemyBoardAtk + enemyMana + 6,
             _ => throw new ArgumentException("Invalid AutoStone reply_gate. Expected always or threat.")
         };
+
+    private static string ReadSampleTurn(Dictionary<string, string> options)
+    {
+        string value = options.GetValueOrDefault("sample_turn", "first");
+        return value is "first" or "random" ? value : throw new ArgumentException("Expected sample_turn=first or random.");
+    }
+
+    private static string ReadShardFormat(Dictionary<string, string> options)
+    {
+        string value = options.GetValueOrDefault("shard_format", "jsonl");
+        return value is "jsonl" or "bin" ? value : throw new ArgumentException("Expected shard_format=jsonl or bin.");
+    }
+
+    private static Dictionary<string, string> SamplingOptions(string[] args)
+    {
+        int output = Array.IndexOf(args, "--out");
+        if (output >= 0)
+        {
+            if (output + 1 >= args.Length) throw new ArgumentException("Expected --out PATH.");
+            args = [.. args[..output], "out=" + args[output + 1], .. args[(output + 2)..]];
+        }
+        var options = V7Options(args);
+        if (SrbFlag(options, "forbid_v5", false) || SrbFlag(options, "fasterstone_fastpath", false) ||
+            ReadShardFormat(options) == "bin" || ReadSampleTurn(options) == "random" ||
+            options.GetValueOrDefault("track_missed_free_damage") == "0")
+        {
+            // Locked evaluation seeds and the ruler are never training data.
+            options["allow_locked_test_seeds"] = "0";
+            if (options.GetValueOrDefault("opp_model")?.Equals("v5", StringComparison.OrdinalIgnoreCase) == true ||
+                options.GetValueOrDefault("trunc_opp")?.Equals("v5fast", StringComparison.OrdinalIgnoreCase) == true)
+                throw new ArgumentException("Sampling requires a v5-free policy.");
+        }
+        return options;
+    }
 
     private static AutoSearchOptions AutoSearch(Dictionary<string, string> options, bool duel = false)
     {
@@ -2332,6 +2647,14 @@ internal static partial class TurnValueExperiment
         int evRerankTop = V7Int(options, "ev_rerank_top", 0);
         if (evRerankTop is < 0 or > 32)
             throw new ArgumentException("Expected ev_rerank_top in 0..32.");
+        int evMaxPerRoot = V7Int(options, "ev_max_per_root", 0);
+        bool evKeepPolicyTop = Flag("ev_keep_policy_top");
+        if (evMaxPerRoot is < 0 or > 32)
+            throw new ArgumentException("Expected ev_max_per_root in 0..32.");
+        if (evRerankTop == 0 && evMaxPerRoot > 0)
+            throw new ArgumentException("ev_max_per_root > 0 requires ev_rerank_top > 0.");
+        if (evRerankTop == 0 && evKeepPolicyTop)
+            throw new ArgumentException("ev_keep_policy_top=1 requires ev_rerank_top > 0.");
         string evPick = options.GetValueOrDefault("ev_pick", "argmax").ToLowerInvariant();
         if (evPick is not ("argmax" or "softmax"))
             throw new ArgumentException("Expected ev_pick=argmax or softmax.");
@@ -2395,10 +2718,14 @@ internal static partial class TurnValueExperiment
             BeamBranch: BeamOption("beam_branch", 4, 32), BeamTopK: BeamOption("beam_top_k", 8),
             EvWorlds: beamEv || evRerankTop > 0 ? BoundedEvOption("ev_worlds", 12, 64) : 12,
             EvRerankTop: evRerankTop, EvRerankRollout: Flag("ev_rerank_rollout"),
+            EvMaxPerRoot: evMaxPerRoot, EvKeepPolicyTop: evKeepPolicyTop,
             EvPick: evPick, EvPickTemp: evPickTemp, EndTurnCompletion: Flag("end_turn_completion"),
             ChoiceCoverMax: Math.Max(0, V7Int(options, "choice_cover_max", 4)),
             EvPriorLambda: ReadEvPriorLambda(options, "ev_prior_lambda", 0.0),
-            EvDiagLog: options.GetValueOrDefault("ev_diag_log", ""), DeterministicSearch: Flag("deterministic_search"));
+            EvDiagLog: options.GetValueOrDefault("ev_diag_log", ""), DeterministicSearch: Flag("deterministic_search"),
+            PassiveCapture: Flag("passive_capture"), SlimWire: Flag("slim_wire"), ProfilePhases: Flag("profile_phases"),
+            NnDedup: Flag("nn_dedup"), ShardFormat: ReadShardFormat(options), SampleTurn: ReadSampleTurn(options),
+            TrackMissedFreeDamage: Flag("track_missed_free_damage", true));
         if (search.EvRerankRollout && search.EvRerankTop <= 0)
             throw new ArgumentException("ev_rerank_rollout=1 requires ev_rerank_top > 0.");
         if (evRerankTop > 0 && (searchMode != "gumbel" || search.SiblingLog != "off" || clockMode != "off" ||
@@ -2409,15 +2736,17 @@ internal static partial class TurnValueExperiment
             search.EotEval is not ("neural" or "delta")))
             throw new ArgumentException("search_mode=beam_ev requires sibling_log=off, eot_eval=neural or delta, and cannot use reply_mode=trunc_crn.");
         if (search.DeckPlans.Length > 0) _ = TwoLayerPlanBook.Load(search.DeckPlans);
-        if (search.ReplyMode == "trunc_crn")
+        if (search.ReplyMode == "trunc_crn" || search.UseBatchedEvReply)
         {
+            bool batchedEvReply = search.UseBatchedEvReply;
             search = search with
             {
-                TruncPlies = V7Int(options, "trunc_plies", 2), TruncWorlds = V7Int(options, "trunc_worlds", 8),
+                TruncPlies = V7Int(options, "trunc_plies", batchedEvReply ? 1 : 2), TruncWorlds = V7Int(options, "trunc_worlds", 8),
                 TruncRolloutK = V7Int(options, "trunc_rollout_k", 1), TruncTemp = V7Double(options, "trunc_temp", 0.0),
-                TruncLethalK = ReadTruncLethalK(options),
+                TruncLethalK = ReadTruncLethalK(options, batchedEvReply ? 64 : 0),
                 TruncOpp = options.GetValueOrDefault("trunc_opp", "self").ToLowerInvariant(),
-                TruncOppBudget = ReadTruncOppBudget(options), TruncMargin = V7Double(options, "trunc_margin", 0.0)
+                TruncOppBudget = ReadTruncOppBudget(options), TruncMargin = V7Double(options, "trunc_margin",
+                    search.ReplyMode == "ev_reply_own_sot" ? 0.12 : batchedEvReply ? 0.10 : 0.0)
             };
             if (search.TruncOpp is not ("self" or "v63fast" or "v5fast"))
                 throw new ArgumentException("Expected trunc_opp=self, v63fast, or v5fast.");
@@ -2433,7 +2762,7 @@ internal static partial class TurnValueExperiment
             || !Nonnegative(search.GumbelScale ?? 0) || !Nonnegative(search.GumbelCVisit) || !Nonnegative(search.GumbelCScale))
             throw new ArgumentException("Invalid AutoStone search options.");
         double maxReplyBlend = search.ReplyMode == "neural_delta" ? 4 : 1;
-        if (search.ReplyMode is not ("none" or "neural" or "beam" or "v63_minimax" or "neural_delta" or "trunc_crn")
+        if ((search.ReplyMode is not ("none" or "neural" or "beam" or "v63_minimax" or "neural_delta" or "trunc_crn") && !search.UseBatchedEvReply)
             || search.ReplyNodes is < 1 or > 1000
             || !UnitInterval(search.ReplyBeta) || !Nonnegative(search.ReplyBlend) || search.ReplyBlend > maxReplyBlend
             || replyUpdateQ is not (0 or 1))
@@ -2572,9 +2901,85 @@ internal static partial class TurnValueExperiment
         return (Winner(live), live.Turn);
     }
 
+    private static AutoSearchOptions ResolveOpponentSearch(Dictionary<string, string> options, AutoSearchOptions search,
+        bool self, bool duel = false)
+    {
+        if (self) return search;
+        string[] isolated = ["ev_max_per_root", "ev_keep_policy_top", "end_turn_completion"];
+        string[] replyKeys = ["reply_top", "reply_w", "reply_nodes", "reply_beta", "reply_blend", "reply_update_q",
+            "reply_gate", "trunc_plies", "trunc_worlds", "trunc_rollout_k", "trunc_temp", "trunc_lethal_k",
+            "trunc_opp", "trunc_opp_budget", "trunc_margin"];
+        string[] twoLayerKeys = ["deck_plans", "plan_scale", "threat_eval", "defense_fallback", "blunder_guards",
+            "trailing_hp", "intent_search", "plan_eval"];
+        string[] beamKeys = ["beam_w", "beam_boost_w", "beam_branch", "beam_top_k"];
+        string[] overrides = ["search_mode", "rollout_k", "gumbel_m", "ev_rerank_top", "ev_rerank_rollout", "ev_worlds",
+            "ev_prior_lambda", "exact_lethal", "lethal_k", "plan_reuse", "root_dedupe_pos", "anti_optimism",
+            "q_agg", "q_norm", "eot_eval", "delta_v_beta", "reply_mode", "two_layer", "choice_cover_max",
+            "deterministic_search"];
+        var other = new Dictionary<string, string>(options, options.Comparer);
+        foreach (string key in isolated) other.Remove(key);
+        other.Remove("ev_diag_log");
+        other.Remove("explain_log");
+
+        static bool LearnerOnly(AutoSearchOptions config) => config.ReplyMode == "ev_reply_own_sot" ||
+            config is { ReplyMode: "ev_reply_crn", TruncPlies: 2 };
+        bool explicitReply = options.ContainsKey("opp_reply_mode");
+        if (LearnerOnly(search) || explicitReply &&
+            !string.Equals(search.ReplyMode, options["opp_reply_mode"], StringComparison.OrdinalIgnoreCase))
+        {
+            other["reply_mode"] = "none";
+            foreach (string key in replyKeys) other.Remove(key);
+        }
+        if (options.GetValueOrDefault("opp_two_layer") == "0")
+            foreach (string key in twoLayerKeys) other.Remove(key);
+        if (options.TryGetValue("opp_search_mode", out var mode) && mode != "beam_ev")
+            foreach (string key in beamKeys) other.Remove(key);
+        foreach (string key in overrides.Concat(isolated).Concat(replyKeys).Concat(twoLayerKeys).Concat(beamKeys))
+            if (options.TryGetValue("opp_" + key, out var value) && !(key == "eot_eval" && value == "same"))
+                other[key] = value;
+        var resolved = AutoSearch(other, duel);
+        if (LearnerOnly(resolved))
+            throw new ArgumentException($"Opponent search does not support {resolved.ReplyMode} with trunc_plies={resolved.TruncPlies}.");
+        return resolved;
+    }
+
+    private static int ResolveOpponentMullDraws(Dictionary<string, string> options, bool self, int own, int fallback)
+    {
+        int draws = self ? own : V7Int(options, "opp_mull_draws", fallback);
+        if (draws < 1) throw new ArgumentException("Expected opp_mull_draws >= 1.");
+        return draws;
+    }
+
+    private static System.Text.Json.Nodes.JsonObject AutoRolloutOpponentConfig(AutoSearchOptions search, int lethalMs, bool full)
+    {
+        var config = JsonSerializer.SerializeToNode(new
+        {
+            search.RolloutK, search.GumbelM, search.EvRerankTop, search.EvWorlds, search.SearchMode, search.ExactLethal,
+            search.LethalK, LethalMs = lethalMs, search.PlanReuse, search.EvPriorLambda, search.EvMaxPerRoot,
+            search.EvKeepPolicyTop, afterstate_ev = false, EvFreshWorlds = false,
+            AdvSpreadGate = 0, PriorTemp = 1, SearchRandomProb = 0, MullTemp = 0
+        }).AsObject();
+        if (!full) return config;
+        config["QAgg"] = search.QAgg;
+        config["QNorm"] = search.QNorm;
+        config["EvRerankRollout"] = search.EvRerankRollout;
+        config["EotEval"] = search.EotEval;
+        config["RootDedupePos"] = search.RootDedupePos;
+        config["AntiOptimism"] = search.AntiOptimism;
+        config["EndTurnCompletion"] = search.EndTurnCompletion;
+        config["DeterministicSearch"] = search.DeterministicSearch;
+        config["TwoLayer"] = search.TwoLayer;
+        config["ReplyMode"] = search.ReplyMode;
+        config["ChoiceCoverMax"] = search.ChoiceCoverMax;
+        return config;
+    }
+
     public static int AutoStoneRollout(string[] args)
     {
-        var options = V7Options(args);
+        var options = SamplingOptions(args);
+        bool recordPolicy = SrbFlag(options, "record", true);
+        bool swapDecks = SrbFlag(options, "swap_decks", false);
+        bool reportFull = SrbFlag(options, "report_full_opp_cfg", false);
         int groups = V7Int(options, "group_k", 1), lethalMs = V7Int(options, "lethal_ms", 0);
         int mullDraws = V7Int(options, "mull_draws", 4);
         double temp = V7Double(options, "temp", 1);
@@ -2582,47 +2987,74 @@ internal static partial class TurnValueExperiment
             throw new ArgumentException("Expected group_k in 1..8 and nonnegative lethal_ms and temp.");
         if (mullDraws < 1) throw new ArgumentException("Expected mull_draws >= 1.");
         var search = AutoSearch(options);
-        double oppEvPriorLambda = ReadEvPriorLambda(options, "opp_ev_prior_lambda", search.EvPriorLambda);
+        _ = ReadEvPriorLambda(options, "opp_ev_prior_lambda", search.EvPriorLambda);
+        var run = new AutoRun(options, seeds: 1);
+        using var batcher = AutoBatch(options, run.Workers, out var ipc);
         string outPath = V7Required(options, "out");
         if (!string.IsNullOrEmpty(search.EvDiagLog)) AutopsyCheckOutputPaths(outPath, search.EvDiagLog);
         string spec = options.GetValueOrDefault("opp_model", "self");
         bool self = spec.Equals("self", StringComparison.OrdinalIgnoreCase);
-        var otherSearch = self ? search : search with { EvPriorLambda = oppEvPriorLambda, EvDiagLog = "" };
-        var run = new AutoRun(options, seeds: 1);
+        var otherSearch = ResolveOpponentSearch(options, search, self);
+        bool isolateMulligan = reportFull || search.ReplyMode == "ev_reply_own_sot" ||
+            search is { ReplyMode: "ev_reply_crn", TruncPlies: 2 };
+        int oppMullDraws = ResolveOpponentMullDraws(options, self, mullDraws, isolateMulligan ? 4 : mullDraws);
+        int oppLethalMs = self ? lethalMs : V7Int(options, "opp_lethal_ms", lethalMs);
+        if (oppLethalMs < 0) throw new ArgumentException("Expected opp_lethal_ms >= 0.");
+        bool v5 = spec.Equals("v5", StringComparison.OrdinalIgnoreCase);
+        long v5Before = V5PathGuard.Hits;
+        bool binary = search.ShardFormat == "bin";
+        bool fastPath = SrbFlag(options, "fasterstone_fastpath", false);
+        bool guarded = SrbFlag(options, "forbid_v5", false) || fastPath || binary ||
+            !search.TrackMissedFreeDamage || search.SampleTurn == "random" ||
+            batcher != null && !v5 && search.TruncOpp != "v5fast";
+        using var guard = guarded ? V5PathGuard.Forbid() : null;
         var v63 = AutoV63Context.Create(search, run.Brain);
         var truncOpp = AutoTruncOppContext.Create(search, options, run);
-        using var model = new AutoStoneGpuClient(V7Required(options, "model"));
-        bool v5 = spec.Equals("v5", StringComparison.OrdinalIgnoreCase);
+        var otherV63 = self ? v63 : AutoV63Context.Create(otherSearch, run.Brain);
+        var otherTrunc = self ? truncOpp : AutoTruncOppContext.Create(otherSearch, options, run);
+        using var model = new AutoStoneGpuClient(V7Required(options, "model"), search.SlimWire, batcher, ipc);
         bool v6 = spec.Equals("v6fast", StringComparison.OrdinalIgnoreCase);
         var settings = v5 || v6 ? AutoOpponentSettings(options, run.Brain, v5) : null;
         if (search.DeterministicSearch && settings?.MctsCfg is { } mcts) mcts.MaxMs = 0;
-        using var otherModel = self || settings != null ? null : new AutoStoneGpuClient(spec);
+        using var otherModel = self || settings != null ? null : new AutoStoneGpuClient(spec, otherSearch.SlimWire, batcher, ipc);
         search.RequireClockHead(model);
-        if (otherModel != null) search.RequireClockHead(otherModel);
+        if (otherModel != null) otherSearch.RequireClockHead(otherModel);
         var pbrs = options.TryGetValue("pbrs_unistone", out var pbrsSpec)
             ? UniStoneEnsemble.Load(AutoModelPaths(pbrsSpec)) : null;
         bool privileged = options.GetValueOrDefault("include_privileged", "1") == "1";
-        using var output = V7Output(outPath);
+        using var shard = binary ? new AutoShard(outPath, 1, options, search, model, otherModel) : null;
+        using var output = binary ? null : V7Output(outPath);
         int games = 0;
         long steps = 0;
         long turnsSeat1 = 0, turnsSeat2 = 0, missedFreeDamageSeat1 = 0, missedFreeDamageSeat2 = 0;
         var rootCoverage = new int[checked(run.Games * groups)];
+        var records = batcher == null || binary ? null : new string[rootCoverage.Length];
+        var binaryRecords = binary ? new AutoRolloutGame[rootCoverage.Length] : null;
+        var profile = search.ProfilePhases ? new RolloutProfile() : null;
         run.Play(groups, (index, seed, seat, group, primary, opponent) =>
         {
+            using var mode = new FastPathScope(fastPath);
+            using var timing = profile?.StartGame();
             try
             {
+                if (swapDecks) (primary, opponent) = (opponent, primary);
                 var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
-                var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: true, privileged, pbrs);
+                var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: recordPolicy, privileged, pbrs,
+                    search.TrackMissedFreeDamage);
                 var learner = new AutoStoneSeatPolicy(model, seed, seat, primary, temp, lethalMs, search, trace, group, mullDraws,
                     v63, truncOpp: truncOpp);
                 var other = settings != null ? null : new AutoStoneSeatPolicy(otherModel ?? model, seed, 3 - seat, opponent,
-                    temp, lethalMs, otherSearch, trace, group, mullDraws, v63, truncOpp: truncOpp);
+                    temp, oppLethalMs, otherSearch, trace, group, oppMullDraws, otherV63, truncOpp: otherTrunc);
                 var (winner, turns) = AutoPlayMatch(run, seed, seat, primary, opponent, trace, learner, other, settings,
-                    record: true, recordOther: self);
-                AutoWrite(output, new AutoRolloutGame(seed, seat, group, primary.Label, opponent.Label, winner, turns,
-                    trace.Openings, trace.EotSamples.ToArray(), trace.Steps.ToArray(), trace.Log(1).All(), trace.Log(2).All(),
+                    record: recordPolicy, recordOther: self);
+                var record = new AutoRolloutGame(seed, seat, group, primary.Label, opponent.Label, winner, turns,
+                    trace.Openings, trace.EotSamples.ToArray(), trace.Steps.ToArray(),
+                    recordPolicy ? trace.Log(1).All() : [], recordPolicy ? trace.Log(2).All() : [],
                     trace.SiblingGroups.Count > 0 ? trace.SiblingGroups.ToArray() : null,
-                    trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2));
+                    trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2);
+                if (binary) binaryRecords[index] = record;
+                else if (records == null) AutoWrite(output, record);
+                else records[index] = JsonSerializer.Serialize(record, AutoJson);
                 Interlocked.Increment(ref games);
                 Interlocked.Add(ref steps, trace.Steps.Count);
                 Interlocked.Add(ref turnsSeat1, trace.TurnsSeat1);
@@ -2635,13 +3067,30 @@ internal static partial class TurnValueExperiment
             {
                 Console.Error.WriteLine($"seed {seed} seat {seat} group {group}: {error.GetType().Name}: {error.Message}");
             }
+        }, batcher, binary ? index =>
+        {
+            if (binaryRecords[index] is { } game) shard.Add(game);
+            binaryRecords[index] = null;
+        } : records == null ? null : index =>
+        {
+            if (records[index] is not { } line) return;
+            output.WriteLine(line);
+            output.Flush();
+            records[index] = null;
         });
         int errors = run.Games * groups - games;
-        Console.WriteLine(JsonSerializer.Serialize(new { games, errors, steps, mull_draws = mullDraws,
+        if (errors == 0 && games > 0) shard?.Finish();
+        profile?.Report();
+        var summary = JsonSerializer.SerializeToNode(new { games, errors, steps, mull_draws = mullDraws,
+            swap_decks = swapDecks, record = recordPolicy,
             TurnsSeat1 = turnsSeat1, TurnsSeat2 = turnsSeat2,
             MissedFreeDamageSeat1 = missedFreeDamageSeat1, MissedFreeDamageSeat2 = missedFreeDamageSeat2,
-            max_distinct_search_roots = rootCoverage.DefaultIfEmpty().Max() }));
-        return games > 0 ? 0 : 1;
+            max_distinct_search_roots = rootCoverage.DefaultIfEmpty().Max(),
+            v5_hits = batcher == null && !binary && !fastPath ? (long?)null : V5PathGuard.Hits - v5Before }, AutoJson).AsObject();
+        if (reportFull || options.ContainsKey("opp_mull_draws")) summary["opp_mull_draws"] = oppMullDraws;
+        summary["opp_cfg"] = settings == null ? AutoRolloutOpponentConfig(otherSearch, oppLethalMs, reportFull) : null;
+        Console.WriteLine(summary.ToJsonString());
+        return games > 0 && (!binary || errors == 0) ? 0 : 1;
     }
 
     private sealed record AutoDuelGame(int Seed, int Seat, string Primary, string Opponent, int Winner, int Turns,
@@ -2649,13 +3098,21 @@ internal static partial class TurnValueExperiment
         [property: JsonIgnore] long DecisionTicks, double? MaxDecisionMs = null, double? MaxTurnMs = null,
         double? AvgTurnMs = null, int? TimedTurns = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string Error = null,
-        int TurnsSeat1 = 0, int TurnsSeat2 = 0, int MissedFreeDamageSeat1 = 0, int MissedFreeDamageSeat2 = 0);
+        int TurnsSeat1 = 0, int TurnsSeat2 = 0, int MissedFreeDamageSeat1 = 0, int MissedFreeDamageSeat2 = 0,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? DeckSwap = null);
 
     public static int AutoStoneDuel(string[] args) => AutoStoneDuelCore(args, mineHpProbe: false);
 
     private static int AutoStoneDuelCore(string[] args, bool mineHpProbe)
     {
         var options = V7Options(args);
+        bool swapDecks = SrbFlag(options, "swap_decks", false);
+        bool fastPath = SrbFlag(options, "fasterstone_fastpath", false);
+        if (fastPath) options["allow_locked_test_seeds"] = "0";
+        string opponentSpec = options.GetValueOrDefault("opp_model", "v5");
+        bool heuristicOpponent = opponentSpec.Equals("v5", StringComparison.OrdinalIgnoreCase);
+        long v5Before = V5PathGuard.Hits;
+        using var guard = fastPath || !heuristicOpponent ? V5PathGuard.Forbid() : null;
         string outPath = mineHpProbe ? V7Required(options, "out") : options.GetValueOrDefault("out", "games.jsonl");
         string turnLogPath = options.GetValueOrDefault("turn_log");
         bool logTurns = !string.IsNullOrWhiteSpace(turnLogPath);
@@ -2668,6 +3125,18 @@ internal static partial class TurnValueExperiment
                 throw new ArgumentException("Expected nonnegative autopsy_lethal_cap and autopsy_defense_cap.");
         }
         var search = AutoSearch(options, duel: true);
+        string oppEot = options.GetValueOrDefault("opp_eot_eval", "same");
+        if (oppEot is not ("same" or "neural" or "delta"))
+            throw new ArgumentException("Expected opp_eot_eval=same, neural, or delta.");
+        var opponentSearch = search;
+        if (oppEot != "same" || options.ContainsKey("opp_delta_v_beta"))
+        {
+            // Reuse all search checks, including delta's q_norm default and clock compatibility.
+            var otherOptions = new Dictionary<string, string>(options);
+            if (oppEot != "same") otherOptions["eot_eval"] = oppEot;
+            if (options.TryGetValue("opp_delta_v_beta", out var beta)) otherOptions["delta_v_beta"] = beta;
+            opponentSearch = AutoSearch(otherOptions, duel: true);
+        }
         if (search.ExplainLog.Length > 0)
         {
             AutopsyCheckOutputPaths(outPath, search.ExplainLog);
@@ -2680,35 +3149,54 @@ internal static partial class TurnValueExperiment
             if (search.ExplainLog.Length > 0) AutopsyCheckOutputPaths(search.ExplainLog, search.EvDiagLog);
         }
         var run = new AutoRun(options, seeds: 50);
+        if (swapDecks && (mineHpProbe || run.HasPrimarySubset))
+            throw new ArgumentException("swap_decks=1 cannot be combined with primary_deck, primary_decks or autostone-hp-probe-mine.");
+        int totalGames = checked(run.Games * (swapDecks ? 2 : 1));
+        using var batcher = AutoBatch(options, run.Workers, out var ipc);
         var v63 = AutoV63Context.Create(search, run.Brain);
         var truncOpp = AutoTruncOppContext.Create(search, options, run);
         int lethalMs = V7Int(options, "lethal_ms", 15);
         int mullDraws = V7Int(options, "mull_draws", 16);
         if (lethalMs < 0) throw new ArgumentException("Expected lethal_ms >= 0.");
         if (mullDraws < 1) throw new ArgumentException("Expected mull_draws >= 1.");
-        using var model = new AutoStoneGpuClient(V7Required(options, "model"));
+        using var model = new AutoStoneGpuClient(V7Required(options, "model"), search.SlimWire, batcher, ipc);
         search.RequireClockHead(model);
-        string opponentSpec = options.GetValueOrDefault("opp_model", "v5");
-        bool heuristicOpponent = opponentSpec.Equals("v5", StringComparison.OrdinalIgnoreCase);
-        using var opponentModel = heuristicOpponent ? null : new AutoStoneGpuClient(opponentSpec);
+        using var opponentModel = heuristicOpponent ? null : new AutoStoneGpuClient(opponentSpec, search.SlimWire, batcher, ipc);
         var settings = heuristicOpponent ? AutoOpponentSettings(options, run.Brain, v5: true) : null;
-        var opponentSearch = search with
+        opponentSearch = opponentSearch with
         {
             EvPriorLambda = ReadEvPriorLambda(options, "opp_ev_prior_lambda", search.EvPriorLambda),
             ExplainLog = "",
             EvDiagLog = "",
         };
         if (opponentModel != null) opponentSearch.RequireClockHead(opponentModel);
+        // Variable GPU batch shapes can change close decisions even with identical weights and RNG.
+        // Keep each request independent when checking a deterministic checkpoint against itself.
+        bool isolateMirror = false;
+        if (swapDecks && search.DeterministicSearch && opponentModel != null && search == opponentSearch)
+        {
+            _ = model.ShardVocabulary;
+            _ = opponentModel.ShardVocabulary;
+            isolateMirror = options["model"] == opponentSpec
+                || SrbFlag(options, "mirror_isolate", false)
+                || model.CheckpointSha256 != null && model.CheckpointSha256 == opponentModel.CheckpointSha256;
+        }
         var writers = logTurns ? AutopsyOpenOutputs(outPath, turnLogPath) : (V7Output(outPath), null);
         using var output = writers.Item1;
         using var turnOutput = writers.Item2;
-        var results = new AutoDuelGame[run.Games];
+        var results = new AutoDuelGame[totalGames];
         int probeCount = 0;
         var timer = Stopwatch.StartNew();
-        run.Play(1, (index, seed, seat, _, primary, opponent) =>
+        var profile = search.ProfilePhases ? new RolloutProfile() : null;
+        run.Play(swapDecks ? 2 : 1, (index, seed, seat, deckSwap, rawPrimary, rawOpponent) =>
         {
+            using var mode = new FastPathScope(fastPath);
+            using var timing = profile?.StartGame();
+            // Only swap deck ownership. Both policies keep group 0 so each physical seat replays the same RNG.
+            var (primary, opponent) = deckSwap == 1 ? (rawOpponent, rawPrimary) : (rawPrimary, rawOpponent);
             var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
-            var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: false, privileged: false);
+            var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: false, privileged: false,
+                trackMissedFreeDamage: search.TrackMissedFreeDamage);
             var learner = new AutoStoneSeatPolicy(model, seed, seat, primary, 0, lethalMs, search, trace, group: 0, mullDraws,
                 v63, truncOpp: truncOpp);
             var autopsy = turnOutput == null ? null : new AutoAutopsyTracker(seed, seat, primary.Label, opponent.Label,
@@ -2734,7 +3222,8 @@ internal static partial class TurnValueExperiment
                 AutoLatency(learner.MaxDecisionTicks, learner.DecisionCount > 0 ? 1 : 0),
                 AutoLatency(learner.MaxTurnTicks, learner.TimedTurns > 0 ? 1 : 0),
                 AutoLatency(learner.DecisionTicks, learner.TimedTurns), learner.TimedTurns, errorMessage,
-                trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2);
+                trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2,
+                DeckSwap: swapDecks ? deckSwap : null);
             results[index] = result;
             if (!mineHpProbe) AutoWrite(output, result);
             if (winner >= 0 && autopsy != null)
@@ -2751,21 +3240,26 @@ internal static partial class TurnValueExperiment
                 }
                 return false;
             }
-        });
+        }, batcher, serial: isolateMirror);
+        profile?.Report();
         var valid = results.Where(g => g.Winner >= 0).ToArray();
         if (mineHpProbe)
         {
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                games = run.Games, valid = valid.Length, errors = run.Games - valid.Length,
+                games = results.Length, valid = valid.Length, errors = results.Length - valid.Length,
                 probes = probeCount, seconds = timer.Elapsed.TotalSeconds
             }));
-            return valid.Length == run.Games ? 0 : 1;
+            return valid.Length == results.Length ? 0 : 1;
         }
         var stats = Count(valid);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            games = run.Games, valid = stats.games, errors = run.Games - stats.games, stats.wins, stats.draws, stats.winrate,
+            games = results.Length, valid = stats.games, errors = results.Length - stats.games, stats.wins, stats.draws, stats.winrate,
+            swap_decks = swapDecks ? 1 : 0,
+            v5_hits = V5PathGuard.Hits - v5Before,
+            eot_eval = search.EotEval, opp_eot_eval = opponentSearch.EotEval,
+            delta_v_beta = search.DeltaVBeta, opp_delta_v_beta = opponentSearch.DeltaVBeta,
             S1 = SeatStats(1), S2 = SeatStats(2),
             avgDecisionMs = AutoLatency(valid.Sum(g => g.DecisionTicks), valid.Sum(g => (long)g.Steps)),
             avgSteps = valid.Length == 0 ? (double?)null : valid.Average(g => g.Steps),
@@ -2777,7 +3271,7 @@ internal static partial class TurnValueExperiment
             MissedFreeDamageSeat2 = valid.Sum(g => g.MissedFreeDamageSeat2),
             seconds = timer.Elapsed.TotalSeconds
         }));
-        return valid.Length == run.Games ? 0 : 1;
+        return valid.Length == results.Length ? 0 : 1;
 
         static (int games, int wins, int draws, double? winrate) Count(AutoDuelGame[] games)
         {
@@ -2842,6 +3336,7 @@ internal static partial class TurnValueExperiment
         var unknownEffects = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var game in games)
         {
+            ValidateDevSeedRange(game.Seed, 1, options);
             eventCount += game.EventsSeat1.Length + game.EventsSeat2.Length;
             foreach (var state in game.Steps.Select(s => s.State).Concat(game.EotSamples.Select(s => s.State))
                 .Concat(game.Turn0Samples.Select(s => s.State)))

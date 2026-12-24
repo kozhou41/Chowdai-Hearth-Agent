@@ -2,12 +2,14 @@
 
 import argparse
 from collections import defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, asdict, field, replace
 from itertools import zip_longest
 import json
 import math
+import multiprocessing
 from pathlib import Path
 import random
 from queue import Empty, Queue
@@ -26,13 +28,15 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from eval_autostone import add_reply_search_options, nondefault_search_options, run_sharded_workers
+from autostone_objectives import action_q_loss, crn_loss, fair_metrics
+
+from autostone_shard_loader import Shard
+from v62.protected_seeds import FORBID, seed_ranges
+from eval_autostone import (DEFAULT_DOTNET, DEFAULT_WORKER, EXP, add_reply_search_options, add_worker_options,
+                            check_seed_args, nondefault_search_options, run_sharded_workers, validate_dev_seed_range)
 
 
-EXP = Path(__file__).resolve().parent
 DEFAULT_EMBEDDINGS = EXP / "runs/v82-assets/card_text_emb_256.json"
-DEFAULT_WORKER = EXP / "bin/snap-v8-3/Experiment.dll"
-DEFAULT_DOTNET = Path.home() / ".dotnet/dotnet.exe"
 END_TURN = 5
 ACTION_FLAGS = ("HasTarget", "TargetIsOwnHero", "TargetIsEnemyHero", "IsMinionPlayWithBoard")
 HISTORY_MODES = ("full", "prev_turns", "none")
@@ -69,8 +73,11 @@ class AutoConfig:
     use_clock_head: bool = False
     history_mode: str = "full"
     eot_mask_version: int = 1
+    comp_role_vocab: int = 8
 
     def __post_init__(self):
+        if self.comp_role_vocab not in (8, 9):
+            raise ValueError("comp_role_vocab must be 8 or 9")
         if self.eot_mask_version not in (1, 2, 3):
             raise ValueError(f"Unsupported eot_mask_version: {self.eot_mask_version}")
         if self.eot_mask_version in (2, 3) and not self.mask_eot_dead_features:
@@ -247,7 +254,7 @@ class AutoStoneNet(nn.Module):
             self.sem_norm = nn.LayerNorm(e)
             self.card_delta = nn.Embedding(vocab_size, e, padding_idx=0)
             nn.init.zeros_(self.card_delta.weight)
-            self.comp_role_emb = nn.Embedding(8, e, padding_idx=0)
+            self.comp_role_emb = nn.Embedding(config.comp_role_vocab, e, padding_idx=0)
             self.comp_proj = nn.Linear(e, e)
             if semantic is not None:
                 if semantic.shape[1] != c.sem_dim:
@@ -349,6 +356,12 @@ class AutoStoneNet(nn.Module):
         weights = counts * ids.ne(0)
         return (self.embed_card(ids) * weights.unsqueeze(-1)).sum(1) / weights.sum(1, keepdim=True).clamp_min(1)
 
+    def project_components(self, ids, roles):
+        return self.comp_proj(self.embed_card(ids) + self.comp_role_emb(roles))
+
+    def project_fallback(self, ids):
+        return self.tok_proj(self.embed_card(ids))
+
     def encode_history(self, history):
         src, tgt, metadata, delta = (history[key] for key in ("ev_src", "ev_tgt", "ev_meta", "ev_delta"))
         src, tgt = self._map_unknown_card_ids(src), self._map_unknown_card_ids(tgt)
@@ -394,7 +407,7 @@ class AutoStoneNet(nn.Module):
             ids, roles = batch["tok_comp_ids"], batch["tok_comp_roles"]
             ids = self._map_unknown_card_ids(ids)
             mask = ids.ne(0)
-            components = self.comp_proj(self.embed_card(ids) + self.comp_role_emb(roles))
+            components = self.project_components(ids, roles)
             components = components.masked_fill(~mask.unsqueeze(-1), 0)
             denom = mask.sum(-1, keepdim=True).clamp_min(1).to(components.dtype).sqrt()
             base = base + components.sum(-2) / denom
@@ -425,7 +438,7 @@ class AutoStoneNet(nn.Module):
                 fallback = self._map_unknown_card_ids(fallback)
                 row = torch.arange(len(state), device=state.device)[:, None]
                 entity = state[row, index.clamp(0, tok.shape[1])]
-                card = self.tok_proj(self.embed_card(fallback))
+                card = self.project_fallback(fallback)
                 return torch.where(index.unsqueeze(-1) > 0, entity,
                                    card * fallback.ne(0).unsqueeze(-1))
 
@@ -700,6 +713,7 @@ def pad_fields(rows, fields, device):
 
 
 def pack_states(rows, device, privileged=False, config=AutoConfig()):
+    rows = normalize_comp_roles_rows(rows, config)
     batch = pad_fields(rows, state_fields(config, privileged), device)
     batch["dense"] = torch.from_numpy(np.stack([row["dense"] for row in rows])).to(device)
     for field, key in (("tok_ids", "tok_mask"), ("act_info", "act_mask")):
@@ -893,6 +907,22 @@ def mask_eot_dead_features_row(row, tag406_id=0, *, version=1, strip_ids=None, g
     return masked
 
 
+def normalize_comp_roles_row(row, comp_role_vocab=8):
+    """Fold only the new second-half role for legacy models, without mutating the wire row."""
+    # Native slim rows have already been validated against the old 8-role ABI.
+    if comp_role_vocab == 8 and isinstance(row, dict) and (raw := row.get("tok_comp_roles")) is not None:
+        roles = np.asarray(raw)
+        if np.any(roles == 8):
+            return {**row, "tok_comp_roles": np.where(roles == 8, 2, roles)}
+    return row
+
+
+def normalize_comp_roles_rows(rows, config):
+    if not config.max_comp or config.comp_role_vocab != 8:
+        return rows
+    return [normalize_comp_roles_row(row, 8) for row in rows]
+
+
 def encode_state(sample, vocab, actions=True, privileged=False, config=AutoConfig()):
     state = sample["State"]
     deck, deck_counts = encode_counts(state["OwnDeck"], vocab)
@@ -916,7 +946,7 @@ def encode_state(sample, vocab, actions=True, privileged=False, config=AutoConfi
     if privileged and "OppHandIds" in sample and "OppDeckCounts" in sample:
         row["priv_hand"] = [vocab.get(card, 0) for card in sample["OppHandIds"]]
         row["priv_deck"], row["priv_counts"] = encode_counts(sample["OppDeckCounts"], vocab)
-    return row
+    return normalize_comp_roles_row(row, config.comp_role_vocab)
 
 
 def encode_events(events, vocab):
@@ -927,39 +957,159 @@ def encode_events(events, vocab):
                 ev_delta=[e["Delta6"] for e in events])
 
 
+def _data_files(directory, *patterns):
+    # The worker can emit both representations. Never double-count a converted shard.
+    by_stem = {}
+    for suffix in (".jsonl", ".bin"):
+        for pattern in patterns:
+            for path in directory.glob(pattern + suffix):
+                if path.is_file():
+                    by_stem[path.stem] = path
+    return sorted(by_stem.values())
+
+
 def game_directory_files(path):
-    combined = path / "games.jsonl"
-    return ([combined] if combined.is_file()
-            else sorted(path.glob("shard-*.jsonl")) or sorted(path.glob("*.jsonl")))
+    v7_folder = path / "shards" if (path / "shards").is_dir() else path
+    return (_data_files(path, "games") or _data_files(path, "shard-*")
+            or _data_files(v7_folder, "v7_sp_*_s[01]")
+            or [f for f in _data_files(path, "*") if not f.stem.endswith(".partial")])
 
 
-def read_games(paths):
+def _data_paths(paths, *, all_files=False):
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    result = {}
     for path in map(Path, paths):
-        is_dir = path.is_dir()
-        files = game_directory_files(path) if is_dir else [path]
-        found = False
+        if path.is_dir():
+            files = _data_files(path, "*") if all_files else game_directory_files(path)
+            if not files:
+                raise ValueError(f"No game records found in {path} (expected .bin or .jsonl shards)")
+        elif path.is_file():
+            files = [path]
+        else:
+            raise ValueError(f"Expected a shard directory, .bin or .jsonl file: {path}")
         for file in files:
-            with file.open(encoding="utf-8-sig") as stream:
-                for line in stream:
-                    if line.strip():
-                        game = json.loads(line)
-                        if game["Winner"] in (0, 1, 2):
-                            found = True
-                            yield game
-        if not found and is_dir:
-            raise ValueError(f"No game records found in {path} (expected games.jsonl or JSONL shards)")
+            result[file.resolve()] = None
+    return result
 
 
-class OfflineGame(NamedTuple):
+@dataclass(frozen=True)
+class OfflineGame:
     path: Path
-    offset: int
+    offset: int  # JSONL byte offset or HPSH row number
     seed: int
     prior_key: Path | None
+    # Keep each verified mmap alive for its index lifetime, never redo CRCs per batch.
+    shard: Shard | None = field(default=None, repr=False, compare=False)
+
+
+def _shard_rows(path, prior_key, *, fair=False, require_eot=False, allow_locked_test_seeds=False, forbid=()):
+    """Yield local rank, index entry, and an already parsed JSON row when available."""
+    with path.open("rb") as stream:
+        if stream.read(4) == b"HPSH":
+            shard = Shard(path, privileged=not fair)
+            if shard.record_kind != (2 if fair else 1):
+                raise ValueError(f"Unexpected HPSH record kind in {path}: {shard.root}")
+            table = shard.tables[shard.root]
+            for i, rank in enumerate(table["NestedRank"]):
+                seed = int(table["Seed"][i])
+                usable = fair or (table["Winner"][i] in (0, 1, 2) and
+                                  (not require_eot or table["EotSamples"][i, 1] > 0))
+                entry = (OfflineGame(path, i, seed, prior_key, shard)
+                         if usable and not any(lo <= seed <= hi for lo, hi in forbid) else None)
+                yield int(rank), entry, None
+            return
+        if path.suffix.lower() == ".bin":
+            raise ValueError(f"Invalid HPSH magic in {path}")
+
+        stream.seek(0)
+        number = 0
+        while raw := stream.readline():
+            if not raw.strip():
+                continue
+            offset = stream.tell() - len(raw)
+            row = json.loads(raw)
+            if require_eot and (not isinstance(row, dict) or "Winner" not in row):
+                continue  # Legacy value-ft directories may also contain metrics logs.
+            seed = row.get("seed") if fair and "seed" in row else row.get("Seed")
+            rank = row.get("NestedRank", row.get("nested_rank", number))
+            if type(rank) is not int or rank < 0:
+                raise ValueError(f"Invalid NestedRank {rank!r} in {path}")
+            if type(seed) is int and any(lo <= seed <= hi for lo, hi in forbid):
+                yield rank, None, None
+                number += 1
+                continue
+            validate_dev_seed_range(seed, 1, allow_locked_test_seeds=allow_locked_test_seeds)
+            usable = fair or (row["Winner"] in (0, 1, 2) and (not require_eot or row.get("EotSamples")))
+            yield rank, OfflineGame(path, offset, seed, prior_key) if usable else None, row
+            number += 1
+
+
+def _index_records(shards, *, fair=False, require_eot=False, nested_limit=None, transform=None,
+                   unsplit=False, forbid=()):
+    # HPSH v1 resets NestedRank to zero at every file. Use canonical path order
+    # for nested runs and check explicit JSONL ranks before applying any filters.
+    parts = []
+    for path in sorted(shards) if nested_limit is not None else shards:
+        rows = {}
+        for rank, entry, row in _shard_rows(path, shards[path], fair=fair, require_eot=require_eot, forbid=forbid):
+            if rank in rows:
+                raise ValueError(f"Duplicate NestedRank {rank} in {path}")
+            if entry is not None and transform is not None:
+                entry = transform(entry, row if row is not None else entry.shard.training_record(entry.offset))
+            rows[rank] = entry
+        parts.append(rows)
+    if any(rows and max(rows) >= len(rows) for rows in parts):
+        # JSONL exports may instead carry one explicit rank space across files.
+        merged = {rank: entry for rows in parts for rank, entry in rows.items()}
+        if len(merged) != sum(map(len, parts)) or max(merged) >= len(merged):
+            raise ValueError("NestedRank must cover 0..N-1 without duplicates or gaps")
+        parts = [merged]
+    entries = [rows[i] for rows in parts for i in range(len(rows))]
+    if unsplit and nested_limit is not None:
+        prefix = _nested_prefix(entries, nested_limit)
+        if any(entry is None for entry in prefix):
+            raise ValueError("Unusable record inside the requested NestedRank prefix")
+        return prefix
+    return [entry for entry in entries if entry is not None]
+
+
+def _nested_prefix(entries, limit):
+    if limit is None:
+        return entries
+    if type(limit) is not int or not 0 < limit <= len(entries):
+        raise ValueError(f"--nested-limit must be a positive integer <= available records ({len(entries)})")
+    return entries[:limit]
+
+
+def index_shard_records(paths, *, fair=False, nested_limit=None):
+    """Index unsplit action-Q games or fair roots. Validation sources are supplied separately."""
+    entries = _index_records(_data_paths(paths), fair=fair, nested_limit=nested_limit, unsplit=True)
+    if not entries:
+        raise ValueError("No usable shard records found")
+    return entries
+
+
+def read_games(paths, *, allow_locked_test_seeds=False, nested_limit=None, val_mod=None, forbid=()):
+    files = _data_paths(paths)
+
+    if nested_limit is None:
+        for path in files:
+            for _, entry, row in _shard_rows(path, None, allow_locked_test_seeds=allow_locked_test_seeds, forbid=forbid):
+                if entry is not None:
+                    yield row if row is not None else entry.shard.training_record(entry.offset)
+        return
+    entries = _index_records(files, nested_limit=nested_limit, forbid=forbid)
+    train = [e for e in entries if val_mod is None or e.seed % val_mod]
+    yield from load_indexed_games(_nested_prefix(train, nested_limit))
+    if val_mod is not None:
+        yield from load_indexed_games(e for e in entries if e.seed % val_mod == 0)
 
 
 def offline_rollout_shards(directory):
-    return sorted(path for pattern in ("rollout-*.jsonl", "sibling-*.jsonl")
-                  for path in directory.glob(pattern) if path.is_file())
+    if directory.is_file():
+        return [directory]
+    return _data_files(directory, "rollout-*", "sibling-*") or game_directory_files(directory)
 
 
 def parse_offline_pair(value):
@@ -967,95 +1117,78 @@ def parse_offline_pair(value):
     if not sep or not directory or not checkpoint_path:
         raise argparse.ArgumentTypeError("expected DIR=PRIOR_CKPT")
     directory, checkpoint_path = Path(directory), Path(checkpoint_path)
-    if not directory.is_dir() or not offline_rollout_shards(directory):
-        raise argparse.ArgumentTypeError(f"no rollout-*.jsonl or sibling-*.jsonl files in {directory}")
+    if not offline_rollout_shards(directory):
+        raise argparse.ArgumentTypeError(f"no rollout or sibling .bin/.jsonl shards in {directory}")
     if not checkpoint_path.is_file():
         raise argparse.ArgumentTypeError(f"checkpoint file does not exist: {checkpoint_path}")
     return directory, checkpoint_path
 
 
-def index_offline_games(pairs):
+def index_offline_games(pairs, *, nested_limit=None, allow_locked_test_seeds=False):
     shards = {}
     for directory, prior_path in pairs:
         prior_key = prior_path.resolve() if prior_path is not None else None
-        for path in offline_rollout_shards(directory):
+        for path in offline_rollout_shards(Path(directory)):
             path = path.resolve()
             if shards.setdefault(path, prior_key) != prior_key:
                 raise ValueError(f"Conflicting collector checkpoints for {path}")
     if not shards:
-        raise ValueError("No rollout-*.jsonl or sibling-*.jsonl files found in offline directories")
+        raise ValueError("No rollout or sibling .bin/.jsonl shards found")
+    entries = _index_records(shards, nested_limit=nested_limit)
+    return _nested_prefix([e for e in entries if e.seed % 10], nested_limit), [e for e in entries if not e.seed % 10]
 
-    train, val = [], []
-    for path, prior_key in shards.items():
-        with path.open("rb") as stream:
-            while True:
-                offset = stream.tell()
-                raw = stream.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8-sig" if offset == 0 else "utf-8")
-                if not line.strip():
-                    continue
-                game = json.loads(line)
-                if game["Winner"] in (0, 1, 2):
-                    seed = game["Seed"]
-                    (train if seed % 10 else val).append(OfflineGame(path, offset, seed, prior_key))
-                del game
-    return train, val
+
+def _fair_pascal(value):
+    if isinstance(value, dict):
+        return {"".join(p[:1].upper() + p[1:] for p in key.split("_")): _fair_pascal(item)
+                for key, item in value.items()}
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        return [_fair_pascal(item) for item in value]
+    return value
 
 
 def load_indexed_games(entries):
     games = []
-    for path, offset, _, _ in entries:
-        with path.open("rb") as stream:
-            stream.seek(offset)
-            line = stream.readline().decode("utf-8-sig" if offset == 0 else "utf-8")
-            games.append(json.loads(line))
+    for entry in entries:
+        if entry.shard is not None:
+            row = entry.shard.training_record(entry.offset)
+        else:
+            with entry.path.open("rb") as stream:
+                stream.seek(entry.offset)
+                row = json.loads(stream.readline())
+            if "root_state" in row or "RootState" in row:
+                row = _fair_pascal(row)
+        validate_dev_seed_range(row.get("Seed"), 1)
+        if row["Seed"] != entry.seed:
+            raise ValueError(f"Indexed seed changed in {entry.path} at {entry.offset}")
+        if "RootState" in row:
+            if row.get("LabelMode") == "first_action" or not row.get("Candidates"):
+                raise ValueError("Expected fair sibling labels with candidate endpoint states")
+            for candidate in row["Candidates"]:
+                if "EndpointState" not in candidate and "EotState" in candidate:
+                    candidate["EndpointState"] = candidate.pop("EotState")
+        games.append(row)
     return games
 
 
 def value_game_shards(paths):
-    shards = {}
-    for path in paths:
-        if path.is_dir():
-            files = (file for file in sorted(path.glob("*.jsonl")) if file.is_file())
-        elif path.is_file() and path.suffix.lower() == ".jsonl":
-            files = (path,)
-        else:
-            raise ValueError(f"Expected a directory or JSONL file: {path}")
-        for file in files:
-            shards[file.resolve()] = None
-    return shards
+    return _data_paths(paths, all_files=True)
 
 
-def index_value_games(paths, val_mod, *, val_paths=None):
+def index_value_games(paths, val_mod, *, val_paths=None, nested_limit=None, allow_locked_test_seeds=False):
     train_shards = value_game_shards(paths)
     val_shards = train_shards if val_paths is None else value_game_shards(val_paths)
-    train, val = [], []
-    for path in dict.fromkeys((*train_shards, *val_shards)):
-        with path.open("rb") as stream:
-            while True:
-                offset = stream.tell()
-                raw = stream.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8-sig" if offset == 0 else "utf-8")
-                if not line.strip():
-                    continue
-                game = json.loads(line)
-                if isinstance(game, dict) and game.get("Winner") in (0, 1, 2) and game.get("EotSamples"):
-                    seed = game["Seed"]
-                    if seed % val_mod:
-                        if path in train_shards:
-                            train.append(OfflineGame(path, offset, seed, None))
-                    elif path in val_shards:
-                        val.append(OfflineGame(path, offset, seed, None))
-                del game
+    entries = _index_records(train_shards, require_eot=True, nested_limit=nested_limit)
+    train = [e for e in entries if e.seed % val_mod]
+    val = [e for e in entries if not e.seed % val_mod and e.path in val_shards]
+    val_only = {path: None for path in val_shards if path not in train_shards}
+    if val_only:
+        val.extend(e for e in _index_records(val_only, require_eot=True) if not e.seed % val_mod)
     if not train:
         raise ValueError(f"No usable value-ft training games with Seed % {val_mod} != 0")
     if not val:
         raise ValueError(f"No usable value-ft validation games with Seed % {val_mod} == 0")
-    return train, val
+    return _nested_prefix(train, nested_limit), val
 
 
 def sample_offline_games(entries, limit, seed):
@@ -1384,6 +1517,7 @@ def pack_trajectories(games, device, privileged=False, config=AutoConfig()):
     search_visits = np.zeros(soft.shape, dtype=np.int64)
     root_v_logit = np.zeros(len(policy_rows), dtype=np.float32)
     has_search_q = np.zeros(len(policy_rows), dtype=bool)
+    has_root_v = np.zeros(len(policy_rows), dtype=bool)
     for i, probs in enumerate(soft_targets):
         if probs is not None:
             soft[i, :len(probs)] = probs
@@ -1395,6 +1529,7 @@ def pack_trajectories(games, device, privileged=False, config=AutoConfig()):
             has_search_q[i] = q is not None and sum(visits) > 0
         if root is not None:
             root_v_logit[i] = root
+            has_root_v[i] = True
     return (batch, pack_history(histories, device), tensor(history_rows, torch.long),
             tensor(cursors, torch.long)), {
         "outcome": tensor(targets), "hp": tensor(hp), "turns": tensor(turns),
@@ -1405,7 +1540,8 @@ def pack_trajectories(games, device, privileged=False, config=AutoConfig()):
         "chosen": tensor(chosen, torch.long),
         "soft": tensor(soft), "private_rows": tensor(private_rows, torch.long),
         "search_q": tensor(search_q), "search_visits": tensor(search_visits, torch.long),
-        "root_v_logit": tensor(root_v_logit), "has_search_q": tensor(has_search_q, torch.bool),
+        "root_v_logit": tensor(root_v_logit), "has_root_v": tensor(has_root_v, torch.bool),
+        "has_search_q": tensor(has_search_q, torch.bool),
         "delta_rows": tensor(delta_rows, torch.long), "delta_chosen": tensor(delta_chosen, torch.long),
         "delta6": tensor(np.asarray(delta_targets, dtype=np.float32).reshape(-1, 6)),
     }
@@ -1418,6 +1554,37 @@ def weighted_mean(values, weights):
 def policy_log_probs(logits, mask, temperature=1.0):
     log_probs = (logits / temperature).log_softmax(-1)
     return log_probs.masked_fill(~mask, 0)
+
+
+def search_q_visited_kl(logits, act_mask, search_q, search_visits, tau):
+    visited = act_mask & (search_visits > 0)
+    rows = (visited.sum(dim=1) >= 2) & (~visited | torch.isfinite(search_q)).all(dim=1)
+    logits = logits[rows]
+    if not len(logits):
+        return logits.sum()
+    visited = visited[rows]
+    q = search_q[rows].detach()
+    if q.dtype in (torch.float16, torch.bfloat16):
+        q = q.float()
+    q_prob = q.sigmoid().masked_fill(~visited, -torch.inf)
+    centered = q_prob - q_prob.amax(dim=1, keepdim=True)
+    # Keep maxima at zero even when tau is too small for the tensor dtype.
+    teacher = (centered / tau).masked_fill(centered == 0, 0).masked_fill(~visited, -torch.inf).softmax(dim=1)
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    logp = logits.masked_fill(~visited, -torch.inf).log_softmax(dim=1).masked_fill(~visited, 0)
+    return (torch.xlogy(teacher, teacher) - teacher * logp).sum(dim=1).mean()
+
+
+def root_value_distill_loss(value_logit, policy_rows, root_v_logit, has_root_v):
+    valid = has_root_v & torch.isfinite(root_v_logit)
+    logits = value_logit[policy_rows[valid]]
+    if not len(logits):
+        return logits.sum()
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    teacher = root_v_logit[valid].detach().to(logits.dtype).sigmoid()
+    return F.binary_cross_entropy_with_logits(logits, teacher)
 
 
 @torch.no_grad()
@@ -1488,6 +1655,7 @@ def validate_bc(model, games, args):
     model.eval()
     sums, counts = defaultdict(float), defaultdict(int)
     labels, scores = [], []
+    sot_labels, sot_scores = [], []
     for group in batches(games, args.batch_games):
         inputs, targets = pack_trajectories(group, args.device, config=model.config)
         with autocast(args):
@@ -1511,10 +1679,16 @@ def validate_bc(model, games, args):
             if kind == 1:
                 labels.extend(targets["outcome"][select].tolist())
                 scores.extend(logits[select].tolist())
+        sot = sot_step_mask(inputs[0]["dense"], targets["kind"])
+        sums["sot_vf"] += vf[sot].sum().item()
+        counts["sot_vf"] += sot.sum().item()
+        sot_labels.extend(targets["outcome"][sot].tolist())
+        sot_scores.extend(logits[sot].tolist())
     if not all(counts[key] for key in ("ce", "eot_vf", "turn0_vf")):
         raise ValueError("Validation requires non-forced decisions, EotSamples, and Turn0Samples")
-    metrics = {f"val_{key}": total / counts[key] for key, total in sums.items()}
+    metrics = {f"val_{key}": total / counts[key] if counts[key] else None for key, total in sums.items()}
     metrics["val_eot_auc"] = binary_auc(labels, scores)
+    metrics["val_sot_auc"] = binary_auc(sot_labels, sot_scores)
     metrics["joint_score"] = metrics["val_ce"] + 1.5 * metrics["val_eot_vf"]
     return metrics
 
@@ -1525,13 +1699,91 @@ def batches(items, size):
 
 
 def autocast(args):
-    return torch.autocast(torch.device(args.device).type, dtype=torch.bfloat16, enabled=args.bf16)
+    fp16 = getattr(args, "fp16", False)
+    return torch.autocast(torch.device(args.device).type, dtype=torch.float16 if fp16 else torch.bfloat16,
+                          enabled=args.bf16 or fp16)
 
 
-def train_bc(args):
-    vocab, semantic = load_semantic(args.embeddings)
-    settings = json.loads(args.config.read_text()) if args.config else {}
-    settings.setdefault("sem_dim", semantic.shape[1])
+def set_train_dropout(model, probability):
+    if probability is None:
+        return
+    model.config = replace(model.config, dropout=probability, value_dropout=probability)
+    for module in model.modules():
+        if isinstance(module, nn.Dropout):
+            module.p = probability
+        elif isinstance(module, Attention):
+            module.dropout = probability
+
+
+def require_training_seeds(args):
+    # Keep the compatibility option for standalone readers and command builders only.
+    if getattr(args, "allow_locked_test_seeds", False):
+        raise ValueError("--allow-locked-test-seeds is forbidden in training")
+    validate_dev_seed_range(args.seed, 1)
+
+
+class TrainingSteps:
+    """Optional step budget and fair ruler for the original training modes."""
+    def __init__(self, model, vocab, optimizer, args):
+        self.limit = getattr(args, "max_steps", None)
+        self.step = 0
+        self.args = args
+        self.model = model
+        self.vocab = vocab
+        set_train_dropout(model, getattr(args, "train_dropout", None))
+        self.scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.limit)
+                          if self.limit else None)
+        self.val = None
+        if getattr(args, "val_fair", None):
+            self.val = index_shard_records(args.val_fair, fair=True)
+            self.path = args.out / "fair-log.jsonl"
+            self.path.write_text("", encoding="utf-8")
+        if self.limit or self.val:
+            optimizer.register_step_post_hook(self.after_step)
+
+    @property
+    def done(self):
+        return self.step == self.limit
+
+    def epochs(self, count):
+        for epoch in range(1, (self.limit or count) + 1):
+            if self.done:
+                break
+            yield epoch
+        self.finish()
+
+    def finish(self):
+        if self.val and not self.done and self.step % self.args.eval_every:
+            self.log_fair()
+
+    def set_lr(self, optimizer, default):
+        if self.limit:
+            return optimizer.param_groups[0]["lr"]
+        for group in optimizer.param_groups:
+            group["lr"] = default
+        return default
+
+    def after_step(self, optimizer, args, kwargs):
+        self.step += 1
+        if self.scheduler:
+            self.scheduler.step()
+        if self.val and (self.step % self.args.eval_every == 0 or self.done):
+            self.log_fair()
+
+    def log_fair(self):
+        beta = self.args.fair_delta_v_beta
+        metrics = eval_fair_roots(self.model, self.vocab, self.val, eval_mode=self.args.eval_mode,
+                                  delta_v_beta=beta)
+        line = json.dumps(dict(step=self.step, eval_mode=self.args.eval_mode, delta_v_beta=beta, **metrics),
+                          allow_nan=False)
+        with self.path.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+        print(line, flush=True)
+
+
+def bc_config(args, semantic_width):
+    settings = json.loads(args.config.read_text(encoding="utf-8-sig")) if args.config else {}
+    settings.setdefault("sem_dim", semantic_width)
     if args.omniscient_critic is not None:
         settings["use_omniscient_critic"] = args.omniscient_critic
     eot_mask_version = getattr(args, "eot_mask_version", None)
@@ -1540,27 +1792,105 @@ def train_bc(args):
     if getattr(args, "mask_eot_dead_features", None) or eot_mask_version in (2, 3):
         settings["mask_eot_dead_features"] = True
     config = model_config(settings)
-    model = AutoStoneNet(len(vocab) + 1, config, semantic).to(args.device)
+    if config.sem_dim != semantic_width:
+        raise ValueError("Semantic embedding width must match AutoConfig.sem_dim")
+    return config
+
+
+def card_delta_group(model, *, lr, wd, lr_mult=1., card_wd=None):
+    if lr_mult == 1. and card_wd is None:
+        return None
+    if not math.isfinite(lr_mult) or lr_mult < 0 or (card_wd is not None and
+                                                     (not math.isfinite(card_wd) or card_wd < 0)):
+        raise ValueError("Card delta LR multiplier and weight decay must be finite and nonnegative")
+    param = model.card_delta.weight
+    if not param.requires_grad:
+        return None
+    group = dict(params=[param], weight_decay=wd if card_wd is None else card_wd)
+    if lr is not None:
+        group["lr"] = lr * lr_mult
+    elif lr_mult != 1.:
+        raise ValueError("A base learning rate is required for a card delta LR multiplier")
+    return group
+
+
+def bc_optimizer(model, args):
+    standard, head = [], []
+    delta = card_delta_group(model, lr=args.lr, wd=args.wd,
+                             lr_mult=getattr(args, "card_delta_lr_mult", 1.0),
+                             card_wd=getattr(args, "card_delta_wd", None))
+    for name, param in model.named_parameters():
+        if not param.requires_grad or (delta is not None and name == "card_delta.weight"):
+            continue
+        (head if name.startswith(("value_head.", "card_delta.")) else standard).append(param)
+    groups = [dict(params=standard), dict(params=head, weight_decay=0.05)]
+    if delta is not None:
+        groups.append(delta)
+    optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
+    return optimizer
+
+
+def bc_epoch_scheduler(optimizer, epochs):
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda epoch: 0.1 + 0.45 * (1 + math.cos(math.pi * epoch / epochs)))
+
+
+def sot_step_mask(dense, kind):
+    # EOT and opening rows can also have a zero turn step; only Steps belong here.
+    return (kind == 0) & (torch.round(dense[:, 107] * 10) == 0)
+
+
+def sot_value_loss(vf, dense, kind):
+    selected = sot_step_mask(dense, kind)
+    return vf[selected].sum() / selected.sum().clamp_min(1)
+
+
+def check_bc_init_path(path):
+    if path is None:
+        return
+
+    def forbidden(candidate):
+        normalized = str(candidate).casefold()
+        return any(part in normalized for part in ("r5-3722", "r5_3722", "r2-train"))
+
+    if forbidden(path) or forbidden(Path(path).resolve()):
+        raise ValueError(f"Refusing --init-ckpt with protected path: {path}")
+
+
+def train_bc(args):
+    init_ckpt = getattr(args, "init_ckpt", None)
+    check_bc_init_path(init_ckpt)
+    require_training_seeds(args)
+    if init_ckpt is None:
+        vocab, semantic = load_semantic(args.embeddings)
+        config = bc_config(args, semantic.shape[1])
+        model = AutoStoneNet(len(vocab) + 1, config, semantic).to(args.device)
+    else:
+        model, vocab = load_checkpoint(init_ckpt, device=args.device)
+        config = model.config
+    search_q_kl_weight = getattr(args, "search_q_kl_weight", 0.0)
+    root_v_distill_weight = getattr(args, "root_v_distill_weight", 0.0)
+    search_q_tau = getattr(args, "search_q_tau", 0.033)
     train, val = [], []
-    for game in read_games(args.expert_dirs):
+    for game in read_games(args.expert_dirs, forbid=seed_ranges(FORBID) + seed_ranges(getattr(args, "forbid_seeds", "")),
+                           nested_limit=args.nested_limit, val_mod=20):
         (val if game["Seed"] % 20 == 0 else train).append(game)
     if not train or not val or not any(game.get("EotSamples") for game in train):
         raise ValueError("BC requires training and Seed % 20 == 0 holdout games with EotSamples")
-    set_dense_stats(model, train)
+    if init_ckpt is None:
+        set_dense_stats(model, train)
     offsets = compute_hierarchical_matchup_offsets(train) if args.use_matchup_offset else None
     privileged = model.priv_critic is not None
     train = [encode_trajectory(game, vocab, args, offsets, privileged, config) for game in train]
     val = [encode_trajectory(game, vocab, args, offsets, config=config) for game in val]
-    decay = ("value_head.", "card_delta.")
-    optimizer = torch.optim.AdamW([
-        {"params": [p for name, p in model.named_parameters() if not name.startswith(decay)]},
-        {"params": [p for name, p in model.named_parameters() if name.startswith(decay)], "weight_decay": 0.05},
-    ], lr=args.lr, weight_decay=args.wd)
-    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=0.1 * args.lr)
+    optimizer = bc_optimizer(model, args)
+    steps = TrainingSteps(model, vocab, optimizer, args)
+    if not steps.limit:
+        lr_scheduler = bc_epoch_scheduler(optimizer, args.epochs)
     history = []
     best = math.inf
     rng = random.Random(args.seed)
-    for epoch in range(1, args.epochs + 1):
+    for epoch in steps.epochs(args.epochs):
         rng.shuffle(train)
         model.train()
         losses, delta_losses = [], []
@@ -1570,8 +1900,18 @@ def train_bc(args):
             with autocast(args):
                 output = model.forward_game_trajectory(*inputs, privileged=privileged, return_aux=use_delta)
             loss = output["value_logit"].sum() * 0
-            if len(targets["policy_rows"]):
-                loss = loss + bc_policy(output, inputs[0], targets, args)[2].mean()
+            policy_rows = targets["policy_rows"]
+            if len(policy_rows):
+                logits, _, policy_loss = bc_policy(output, inputs[0], targets, args)
+                loss = loss + policy_loss.mean()
+                if search_q_kl_weight > 0:
+                    searched = targets["has_search_q"]
+                    loss = loss + search_q_kl_weight * search_q_visited_kl(
+                        logits[searched], inputs[0]["act_mask"][policy_rows[searched]],
+                        targets["search_q"][searched], targets["search_visits"][searched], search_q_tau)
+                if root_v_distill_weight > 0:
+                    loss = loss + root_v_distill_weight * root_value_distill_loss(
+                        output["value_logit"], policy_rows, targets["root_v_logit"], targets["has_root_v"])
             if use_delta:
                 delta_loss = delta_aux_loss(output, targets)
                 delta_losses.append(delta_loss.detach().item())
@@ -1579,13 +1919,22 @@ def train_bc(args):
             vf = F.binary_cross_entropy_with_logits(output["value_logit"] + targets["offsets"],
                                                     targets["outcome"], reduction="none")
             loss = loss + weighted_mean(vf + args.aux_weight * auxiliary_loss(output, targets), targets["weights"])
+            if getattr(args, "sot_vf_weight", 0.0) > 0:
+                loss = loss + args.sot_vf_weight * sot_value_loss(vf, inputs[0]["dense"], targets["kind"])
             private = targets["private_rows"]
             if len(private):
                 loss = loss + args.priv_vf_weight * F.binary_cross_entropy_with_logits(
                     output["priv_value_logit"][private], targets["outcome"][private])
             losses.append(optimize(model, optimizer, loss))
-        lr_scheduler.step()
+            if steps.done:
+                break
+        if not steps.limit:
+            lr_scheduler.step()
         metrics = dict(epoch=epoch, train_loss=float(np.mean(losses)), **validate_bc(model, val, args))
+        if steps.limit:
+            metrics.update(step=steps.step)
+            if steps.done:
+                save_checkpoint(args.out / "final.pt", model, vocab, epoch=epoch, step=steps.step)
         if delta_losses:
             metrics["train_delta_loss"] = float(np.mean(delta_losses))
         history.append(metrics)
@@ -1614,6 +1963,10 @@ def optimize(model, optimizer, loss):
 
 
 def worker_command(args, mode, **options):
+    if getattr(args, "allow_locked_test_seeds", False):
+        options["allow_locked_test_seeds"] = 1
+    if getattr(args, "deck_schedule", "legacy") != "legacy":
+        options["deck_schedule"] = args.deck_schedule
     return [str(args.dotnet), str(args.worker.resolve()), mode, *(f"{key}={value}" for key, value in options.items())]
 
 
@@ -1632,6 +1985,7 @@ def run_worker(command, timeout=3600):
 
 @contextmanager
 def gpu_server(args, ckpt0, ckpt1=None):
+    import os
     from autostone_gpu_server import control_rpc
 
     command = [sys.executable, "-u", str(EXP / "autostone_gpu_server.py"), "--port", str(args.port),
@@ -1642,12 +1996,55 @@ def gpu_server(args, ckpt0, ckpt1=None):
         command.append("--bf16")
     if args.compile:
         command.append("--compile")
+    if getattr(args, "ipc", "tcp") == "shm":
+        command.append("--enable-shm")
+        if getattr(args, "shm_slots", 2) != 2:
+            command.extend(("--shm-slots", str(args.shm_slots)))
+    fast_batch = getattr(args, "fast_batch", None)
+    fast_coalesce_us = getattr(args, "fast_coalesce_us", 0)
+    padded = getattr(args, "padded_coarse", False)
+    fp16 = getattr(args, "fast_dtype", "bf16") == "fp16"
+    if (getattr(args, "async_batch", 0) or getattr(args, "wire_layout", "slim") == "tensor"
+            or padded or fp16 or fast_batch or fast_coalesce_us):
+        command.append("--fast-sampling")
+        if getattr(args, "async_batch", 0):
+            command.append("--async-batch")
+        command.extend(("--fast-batch", str(fast_batch or 512)))
+        if fast_coalesce_us:
+            command.extend(("--fast-coalesce-us", str(fast_coalesce_us)))
+        if padded:
+            command.append("--padded-coarse")
+        if fp16:
+            command.extend(("--fast-dtype", "fp16"))
     if getattr(args, "mask_eot_dead_features", None):
         command.append("--mask-eot-dead-features")
     if getattr(args, "eot_mask_version", None) is not None:
         command.extend(("--eot-mask-version", str(args.eot_mask_version)))
+    launch = {}
+    raw_native = os.environ.get("AUTOSTONE_NATIVE_SERVER", "").strip()
+    default_native = (EXP / "native_infer/target/release/autostone_server.exe").resolve()
+    if raw_native.lower() in ("0", "false", "off", "no", "python"):
+        native = None
+    elif raw_native and raw_native.lower() not in ("1", "true", "on", "yes", "auto"):
+        native = raw_native
+    elif str(args.device).startswith("cuda") and default_native.is_file():
+        native = str(default_native)
+    else:
+        native = None
+    if native:
+        command[:3] = [native]
+        env = os.environ.copy()
+        env.setdefault("PYTHON", sys.executable)
+        torch_lib = Path(env.get("TORCH_ROOT", Path(torch.__file__).parent)) / "lib"
+        cuda_bin = env.get("CUDA_BIN")
+        if not cuda_bin:
+            cu128_bin = Path(sys.prefix).parent / "hearthpilot_cu128_dev/Library/bin"
+            if cu128_bin.is_dir():
+                cuda_bin = str(cu128_bin)
+        env["PATH"] = os.pathsep.join(filter(None, (str(torch_lib), cuda_bin, env.get("PATH"))))
+        launch["env"] = env
     with subprocess.Popen(command, cwd=EXP, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace") as process:
+                          text=True, encoding="utf-8", errors="replace", **launch) as process:
         messages = Queue()
 
         def read_output():
@@ -2080,6 +2477,8 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
     expert_inputs, expert_targets = (trajectory_batch([expert_game], vocab, args.device, args, config=model.config)
                                      if expert_game is not None else (None, None))
     metrics = []
+    if getattr(args, "train_dropout", None) is not None:
+        model.train()
     for _ in range(args.update_epochs):
         with autocast(args):
             output = model.forward_game_trajectory(*inputs, privileged=privileged)
@@ -2284,7 +2683,7 @@ def collect_online(args, iteration, port, pool, rng):
 
         def command(first, seeds, workers, out):
             return worker_command(
-                args, "autostone-rollout", first=first, seeds=seeds, workers=workers,
+                args, "autostone-rollout", first=first, seeds=seeds, workers=workers, forbid_v5=1,
                 group_k=args.group_k if args.mode == "grpo" else 1, temp=args.temperature, rollout_k=args.rollout_k,
                 model=f"gpu:127.0.0.1:{port}/0", opp_model=spec, out=out.resolve(),
                 include_privileged=int(args.omniscient_critic is not False), **search, **extra,
@@ -2414,7 +2813,9 @@ def validate_value_ft(model, init_policy, val_index, vocab, args):
 
 
 def train_value_ft(args):
-    train_index, val_index = index_value_games(args.data_dirs, args.val_mod, val_paths=args.val_dirs)
+    require_training_seeds(args)
+    train_index, val_index = index_value_games(args.data_dirs, args.val_mod, val_paths=args.val_dirs,
+                                              nested_limit=args.nested_limit)
     eot_mask_version = getattr(args, "eot_mask_version", None)
     mask_override = True if eot_mask_version in (2, 3) or getattr(args, "mask_eot_dead_features", False) else None
     model, vocab = load_checkpoint(args.init, args.device,
@@ -2436,16 +2837,15 @@ def train_value_ft(args):
     use_policy_kl = not args.freeze_trunk and args.policy_kl_weight > 0
     use_value_reference = args.td_weight > 0 or args.value_anchor_weight > 0
     optimizer = online_optimizer(model, args.lr, args.wd)
+    steps = TrainingSteps(model, vocab, optimizer, args)
     rng = random.Random(args.seed)
     pre = validate_value_ft(model, init_policy, val_index, vocab, args)
     best = math.inf
     with (args.out / "value-ft-log.jsonl").open("w", encoding="utf-8") as log:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in steps.epochs(args.epochs):
             rng.shuffle(train_index)
             fraction = (epoch - 1) / max(1, args.epochs - 1)
-            lr = schedule(args.lr, args.lr * args.lr_min_frac, fraction)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
+            lr = steps.set_lr(optimizer, schedule(args.lr, args.lr * args.lr_min_frac, fraction))
             if args.freeze_trunk:
                 model.eval()
                 model.value_head.train()
@@ -2498,10 +2898,14 @@ def train_value_ft(args):
                                   ("train_policy_bc", pol_bc), ("train_value_anchor_mse", anchor_mse)):
                     sums[key] += term.item()
                 updates += 1
+                if steps.done:
+                    break
 
             post = validate_value_ft(model, init_policy, val_index, vocab, args)
             metrics = {key: total / updates for key, total in sums.items()}
             metrics.update(epoch=epoch, lr=lr, train_games=len(train_index), val_games=len(val_index))
+            if steps.limit:
+                metrics.update(step=steps.step)
             metrics.update({f"{phase}_{key}": value for phase, data in (("pre", pre), ("post", post))
                             for key, value in data.items()})
             line = json.dumps(metrics, allow_nan=False)
@@ -2512,7 +2916,7 @@ def train_value_ft(args):
             if post["val_eot_vf"] < best:
                 best = post["val_eot_vf"]
                 save_checkpoint(args.out / "best.pt", model, vocab, epoch=epoch)
-    save_checkpoint(args.out / "final.pt", model, vocab, epoch=args.epochs)
+    save_checkpoint(args.out / "final.pt", model, vocab, epoch=epoch, **({"step": steps.step} if steps.limit else {}))
 
 
 DELTA_SCALE_BLENDS = {"blend_q_v63": ("v63_static", "search_q"),
@@ -2555,11 +2959,9 @@ class DeltaGroup(NamedTuple):
     weight: float = 1.0
 
 
-class DeltaGame(NamedTuple):
-    path: Path
-    offset: int
-    seed: int
-    n_groups: int
+@dataclass(frozen=True)
+class DeltaGame(OfflineGame):
+    n_groups: int = 0
 
 
 def delta_groups(game, args, *, teacher=None):
@@ -2618,39 +3020,22 @@ def delta_groups(game, args, *, teacher=None):
 
 
 def index_delta_games(paths, args):
-    train, val = [], []
     aux_teacher = delta_aux_teacher(args)
-    for path in map(Path, paths):
-        is_dir = path.is_dir()
-        files = game_directory_files(path) if is_dir else [path]
-        found = False
-        for file in files:
-            with file.open("rb") as stream:
-                while True:
-                    offset = stream.tell()
-                    raw = stream.readline()
-                    if not raw:
-                        break
-                    line = raw.decode("utf-8-sig" if offset == 0 else "utf-8")
-                    if not line.strip():
-                        continue
-                    game = json.loads(line)
-                    if game["Winner"] in (0, 1, 2):
-                        found = True
-                        n_groups = sum(1 for _ in delta_groups(game, args))
-                        if n_groups or (aux_teacher and any(delta_groups(game, args, teacher=aux_teacher))):
-                            seed = game["Seed"]
-                            (train if seed % 10 else val).append(DeltaGame(file, offset, seed, n_groups))
-                    del game
-        if not found and is_dir:
-            raise ValueError(f"No game records found in {path} (expected games.jsonl or JSONL shards)")
-    return train, val
+    limit = getattr(args, "nested_limit", None)
+
+    def inspect_groups(entry, game):
+        n_groups = sum(1 for _ in delta_groups(game, args))
+        if n_groups or (aux_teacher and any(delta_groups(game, args, teacher=aux_teacher))):
+            return DeltaGame(entry.path, entry.offset, entry.seed, None, entry.shard, n_groups)
+
+    entries = _index_records(_data_paths(paths), nested_limit=limit, transform=inspect_groups)
+    return _nested_prefix([e for e in entries if e.seed % 10], limit), [e for e in entries if not e.seed % 10]
 
 
-def pack_delta_groups(groups, vocab, device, config):
+def pack_delta_groups(groups, vocab, device, config, *, neural=False):
     roots, candidates, root_histories, eot_histories = [], [], [], []
     teacher, offsets, indices = [], [0], []
-    width = min(256, config.max_events)
+    width = 256 if config.history_mode == "prev_turns" else min(256, config.max_events)
     global_strip_ids, eot_strip_ids = eot_mask_tag_ids(vocab, config)
     for root_index, (root, events, cursor, siblings, _) in enumerate(groups):
         prefix = events[max(0, cursor - width):cursor]
@@ -2659,10 +3044,15 @@ def pack_delta_groups(groups, vocab, device, config):
         root_histories.append(encode_events(prefix, vocab))
         for state, delta, score in siblings:
             row = encode_state({"State": state}, vocab, actions=False, config=config)
-            if config.mask_eot_dead_features:
+            # Opcode 4 always masks endpoints. Opcode 2 checks for our END_TURN event.
+            history = (prefix + delta)[-width:]
+            own_eot = history and history[-1]["EventType"] == 6 and history[-1]["IsOwn"]
+            if config.mask_eot_dead_features and (not neural or own_eot):
                 row = mask_eot_dead_features_row(row, version=config.eot_mask_version, strip_ids=eot_strip_ids)
+            elif global_strip_ids or config.eot_mask_version == 3:
+                row = strip_global_dead_tags_row(row, global_strip_ids, version=config.eot_mask_version)
             candidates.append(row)
-            eot_histories.append(encode_events((prefix + delta)[-width:], vocab))
+            eot_histories.append(encode_events(history, vocab))
             teacher.append(score)
             indices.append(root_index)
         offsets.append(len(teacher))
@@ -2693,17 +3083,19 @@ def delta_listwise(advantages, teacher, offsets, teacher_tau, student_tau, metri
     return loss, top1, pair_hits, pairs
 
 
+def delta_advantages(model, out, n_roots, root_indices):
+    rep = out["state_rep"]
+    tokens = ()
+    if model.delta_xattn is not None:
+        tok, mask = out["tok_rep"], out["tok_mask"]
+        tokens = (tok[root_indices], mask[root_indices], tok[n_roots:], mask[n_roots:])
+    return model.predict_delta_adv(rep[root_indices], rep[n_roots:], *tokens)
+
+
 def delta_sibling_loss(model, groups, vocab, args, metrics=False, *, teacher_tau=None):
     batch, offsets, root_indices, teacher = pack_delta_groups(groups, vocab, args.device, model.config)
-    n_roots = len(groups)
     with autocast(args):
-        out = model(batch, return_rep=True)
-        rep = out["state_rep"]
-        tokens = ()
-        if model.delta_xattn is not None:
-            tok, mask = out["tok_rep"], out["tok_mask"]
-            tokens = (tok[:n_roots][root_indices], mask[:n_roots][root_indices], tok[n_roots:], mask[n_roots:])
-        advantages = model.predict_delta_adv(rep[:n_roots][root_indices], rep[n_roots:], *tokens)
+        advantages = delta_advantages(model, model(batch, return_rep=True), len(groups), root_indices)
     tau = args.delta_teacher_tau if teacher_tau is None else teacher_tau
     group_weights = None
     if getattr(args, "delta_turn_normalize", False) or any(g.weight != 1.0 for g in groups):
@@ -2828,7 +3220,380 @@ def validate_delta_ft(model, init_policy, val_index, vocab, args, total_val_grou
     return metrics
 
 
+def fair_batch(records, vocab, device, config, *, neural=False):
+    """Use the same root and endpoint masking, event prefixes and tokens as opcode 4."""
+    groups, matrices = [], []
+    for root in records:
+        candidates = root.get("Candidates") or []
+        if len(candidates) < 2 or root.get("LabelMode", "siblings") != "siblings":
+            raise ValueError("Fair evaluation and CRN training require label_mode=siblings")
+        mat = np.asarray([c["Outcomes"] for c in candidates], dtype=np.float64).T
+        if (mat.ndim != 2 or not len(mat) or not np.isin(mat, (0., .5, 1.)).all()
+                or len(root.get("WorldSeeds", mat)) != len(mat)):
+            raise ValueError(f"Invalid paired outcomes in seed {root['Seed']}")
+        matrices.append(mat)
+        events = root.get("RootEvents") or []
+        siblings = [(c["EndpointState"], c.get("DeltaEvents") or [], 0.) for c in candidates]
+        groups.append(DeltaGroup(root["RootState"], events, len(events), siblings))
+    batch, offsets, indices, _ = pack_delta_groups(groups, vocab, device, config, neural=neural)
+    return batch, offsets, indices, matrices
+
+
+def fair_scores(model, batch, indices, n_roots, mode, beta, grad_checkpoint=False):
+    """Return the search score and the underlying endpoint logit for value anchoring."""
+    if mode not in ("delta", "neural"):
+        raise ValueError("Expected neural or delta scoring")
+    if grad_checkpoint:
+        output = checkpoint(model, batch, return_rep=mode == "delta", use_reentrant=False)
+    else:
+        output = model(batch, return_rep=mode == "delta")
+    v = output["value_logit"][n_roots:]
+    if mode == "neural":
+        return v, v
+    return delta_advantages(model, output, n_roots, indices) + beta * v, v
+
+
+@torch.inference_mode()
+def eval_fair_roots(model, vocab, entries, *, eval_mode="delta", delta_v_beta=1., batch_roots=16):
+    """Evaluate a fixed index in native FP32, preserving partially frozen train/eval modes."""
+    flags = [(module, module.training) for module in model.modules()]
+    model.eval()
+    predictions, matrices = [], []
+    device = next(model.parameters()).device
+    try:
+        for group in batches(entries, batch_roots):
+            batch, offsets, indices, mats = fair_batch(load_indexed_games(group), vocab, device, model.config,
+                                                       neural=eval_mode == "neural")
+            scores, _ = fair_scores(model, batch, indices, len(group), eval_mode, delta_v_beta)
+            predictions.extend(np.split(scores.double().cpu().numpy(), offsets[1:-1]))
+            matrices.extend(mats)
+    finally:
+        for module, flag in flags:
+            module.training = flag
+    return fair_metrics(predictions, matrices)
+
+
+def pack_action_q(games, vocab, device, config, *, return_turns=False):
+    """Pack only supervised decisions and EOT states, with observable history up to each cursor."""
+    rows, histories, decisions, targets = [], [], [], []
+    decision_rows, eot_rows = [], []
+    if return_turns:
+        decision_turns, eot_turns = [], []
+    use_history = config.history_mode != "none"
+    global_ids, eot_ids = eot_mask_tag_ids(vocab, config)
+    for game in games:
+        seat_events = (None, game.get("EventsSeat1"), game.get("EventsSeat2"))
+        for is_eot, key in ((False, "Steps"), (True, "EotSamples")):
+            for sample in game.get(key) or ():
+                seat = sample["Seat"]
+                if seat not in (1, 2):
+                    raise ValueError("Invalid seat in rollout")
+                if is_eot:
+                    target = sample.get("Outcome", outcome(game, seat))
+                    if target not in (0., .5, 1.):
+                        raise ValueError("Expected EOT outcome in {0, 0.5, 1}")
+                    eot_rows.append(len(rows))
+                    targets.append(target)
+                    if return_turns:
+                        eot_turns.append(sample.get("Turn", 0))
+                else:
+                    n = len(sample["Actions"])
+                    q, visits = sample.get("SearchQ"), sample.get("SearchVisits")
+                    if n < 2 or q is None:
+                        continue
+                    if len(q) != n or (visits is not None and
+                            (len(visits) != n or any(type(x) is not int or x < 0 for x in visits))):
+                        raise ValueError(f"Invalid SearchQ or SearchVisits in seed {game['Seed']}")
+                    q = np.asarray(q, dtype=np.float64)
+                    valid = np.isfinite(q)
+                    if visits is not None:
+                        valid &= np.asarray(visits) > 0
+                    if np.count_nonzero(valid) < 2:
+                        continue
+                    decision_rows.append(len(rows))
+                    decisions.append((q, valid))
+                    if return_turns:
+                        decision_turns.append(sample.get("Turn", 0))
+                row = encode_state(sample, vocab, actions=not is_eot, config=config)
+                if is_eot and config.mask_eot_dead_features:
+                    row = mask_eot_dead_features_row(row, version=config.eot_mask_version, strip_ids=eot_ids)
+                elif global_ids or config.eot_mask_version == 3:
+                    row = strip_global_dead_tags_row(row, global_ids, version=config.eot_mask_version)
+                rows.append(row)
+                events = (seat_events[seat] if type(seat) is int else game.get(f"EventsSeat{seat}")) or ()
+                end = sample.get("EventCursor", 0)
+                if type(end) is not int or not 0 <= end <= len(events):
+                    raise ValueError(f"Invalid EventCursor in seed {game['Seed']}")
+                if use_history:
+                    histories.append(encode_events(events[max(0, end - 256):end], vocab))
+    if not rows:
+        return None
+    batch = pack_states(rows, device, config=config)
+    if histories:
+        batch.update(pack_history(histories, device))
+    q = np.zeros((len(decisions), batch["act_mask"].shape[1]), dtype=np.float64)
+    valid = np.zeros_like(q, dtype=bool)
+    for i, (values, searched) in enumerate(decisions):
+        q[i, :len(values)], valid[i, :len(values)] = values, searched
+    packed = (batch, decision_rows, torch.as_tensor(q, device=device), torch.as_tensor(valid, device=device),
+              eot_rows, torch.tensor(targets, dtype=torch.float32, device=device))
+    return (*packed, decision_turns, eot_turns) if return_turns else packed
+
+
+def _midgame_weights(turns, threshold, weight, device):
+    weights = [weight if turn >= threshold else 1. for turn in turns]
+    limits = torch.finfo(torch.float32)
+    if weights and (weight < limits.tiny or weight >= limits.max / len(weights)):
+        # Keep the mean finite and positive even for extreme finite CLI weights.
+        scale = max(weights)
+        return torch.tensor([w / scale for w in weights], device=device, dtype=torch.float64)
+    return torch.tensor(weights, device=device, dtype=torch.float32)
+
+
+def action_q_objective(model, anchor, games, vocab, args, *, inputs=None):
+    policy_weight = getattr(args, "midgame_policy_weight", 1.)
+    vf_weight = getattr(args, "midgame_vf_weight", 1.)
+    weighted = policy_weight != 1. or vf_weight != 1.
+    if games is not None:
+        inputs = pack_action_q(games, vocab, args.device, model.config, return_turns=weighted)
+    if inputs is None:
+        return None
+    batch, rows, q, mask, eot, targets = inputs[:6]
+    if weighted:
+        decision_turns, eot_turns = inputs[6:]
+    if not rows and not args.vf_weight:
+        return None
+    with autocast(args):
+        output = (checkpoint(model, batch, use_reentrant=False) if args.grad_checkpoint else model(batch))
+        if rows and anchor is not None:
+            with torch.no_grad():
+                reference = anchor(batch)["policy_logits"][rows]
+    values = output["value_logit"]
+    policy = rank = kl = vf = values.new_zeros(())
+    pairs, accuracy = 0, None
+    if rows:
+        logits = output["policy_logits"][rows]
+        weights = (_midgame_weights(decision_turns, args.midgame_turn, policy_weight, logits.device)
+                   if policy_weight != 1. else None)
+        policy, rank, pairs, accuracy = action_q_loss(logits, q, mask, args.q_temp, row_weights=weights)
+        if anchor is not None:
+            kl_rows = reference_policy_kl(reference, logits, batch["act_mask"][rows])
+            kl = kl_rows.mean() if weights is None else (kl_rows * (weights / weights.mean())).mean()
+    if eot:
+        if vf_weight == 1.:
+            vf = F.binary_cross_entropy_with_logits(values[eot], targets)
+        else:
+            weights = _midgame_weights(eot_turns, args.midgame_turn, vf_weight, values.device)
+            losses = F.binary_cross_entropy_with_logits(values[eot], targets, reduction="none")
+            vf = (losses * (weights / weights.mean())).mean()
+    loss = policy + args.rank_weight * rank + args.kl_weight * kl + args.vf_weight * vf
+    return loss, dict(policy_loss=policy.item(), rank_loss=rank.item(), kl=kl.item(), vf_loss=vf.item(),
+                      pairs=pairs, pair_acc=accuracy, decisions=len(rows), eot=len(eot))
+
+
+def delta_crn_objective(model, anchor, games, vocab, args, *, inputs=None):
+    if games is not None:
+        inputs = fair_batch(games, vocab, args.device, model.config)
+    batch, _, indices, mats = inputs
+    with autocast(args):
+        scores, values = fair_scores(model, batch, indices, len(mats), "delta", args.delta_v_beta,
+                                     args.grad_checkpoint and not args.freeze_trunk)
+        if anchor is not None:
+            with torch.no_grad():
+                reference = anchor(batch)["value_logit"][len(mats):]
+    loss, metrics = crn_loss(scores, mats, args.lambda_diff)
+    if anchor is not None:
+        mse = F.mse_loss(values, reference)
+        loss = loss + args.value_anchor_weight * mse
+        metrics["value_anchor_mse"] = mse.item()
+    return loss, metrics
+
+
+def _goal2_groups(entries, batch_size, seed, epoch, index):
+    while True:
+        order = list(entries)
+        random.Random(seed + epoch).shuffle(order)
+        for start in range(index * batch_size, len(order), batch_size):
+            yield epoch, order[start:start + batch_size]
+        epoch += 1
+        index = 0
+
+
+def _init_goal2_worker(vocab, config, is_crn, return_turns, binary_paths):
+    global _goal2_worker
+    torch.set_num_threads(1)
+    _goal2_worker = SimpleNamespace(vocab=vocab, config=config, is_crn=is_crn, return_turns=return_turns,
+                                    binary_paths=binary_paths, shards={})
+
+
+def _pack_goal2_worker(spec):
+    worker = _goal2_worker
+    entries = []
+    for path, offset, seed in spec:
+        # Paths are resolved by the parent index. Open each verified mmap once per process.
+        if path in worker.binary_paths and path not in worker.shards:
+            shard = Shard(Path(path), privileged=not worker.is_crn)
+            if shard.record_kind != (2 if worker.is_crn else 1):
+                raise ValueError(f"Unexpected HPSH record kind in {path}: {shard.root}")
+            worker.shards[path] = shard
+        entries.append(OfflineGame(Path(path), offset, seed, None, worker.shards.get(path)))
+    games = load_indexed_games(entries)
+    if worker.is_crn:
+        return fair_batch(games, worker.vocab, "cpu", worker.config)
+    return pack_action_q(games, worker.vocab, "cpu", worker.config, return_turns=worker.return_turns)
+
+
+def _goal2_to_device(inputs, device, cuda):
+    if inputs is None or torch.device(device).type == "cpu":
+        return inputs
+    batch, *rest = inputs
+    batch = {key: value.to(device, non_blocking=cuda) for key, value in batch.items()}
+    return (batch, *(v.to(device, non_blocking=cuda) if torch.is_tensor(v) else v for v in rest))
+
+
+def train_goal2(args):
+    require_training_seeds(args)
+    is_crn = args.mode == "delta-crn-ft"
+    batch_size = args.batch_roots if is_crn else args.batch_games
+    val = (index_shard_records(args.val_fair, fair=True, nested_limit=args.nested_limit if args.eval_fair_only else None)
+           if args.val_fair else None)
+
+    def assess():
+        return eval_fair_roots(model, vocab, val, eval_mode=args.eval_mode, delta_v_beta=args.delta_v_beta,
+                               batch_roots=args.batch_roots)
+
+    if args.eval_fair_only:
+        model, vocab = load_checkpoint(args.init, args.device)
+        result = dict(eval_mode=args.eval_mode, delta_v_beta=args.delta_v_beta, **assess())
+        line = json.dumps(result, allow_nan=False)
+        print(line, flush=True)
+        if args.out:
+            (args.out / "fair-eval.json").write_text(line + "\n", encoding="utf-8")
+        return result
+
+    entries = index_shard_records(args.data, fair=is_crn, nested_limit=args.nested_limit)
+    model, vocab = load_checkpoint(args.init, args.device, delta_arch=2 if is_crn else None)
+    objective = delta_crn_objective if is_crn else action_q_objective
+    use_anchor = args.value_anchor_weight if is_crn else args.kl_weight
+    anchor = deepcopy(model).eval().requires_grad_(False) if use_anchor else None
+    if is_crn:
+        if args.freeze_trunk:
+            model.eval().requires_grad_(False)
+        model.delta_adv_head.train().requires_grad_(True)
+        model.delta_xattn.train().requires_grad_(True)
+        model.value_head.train(args.train_value).requires_grad_(args.train_value)
+    set_train_dropout(model, args.train_dropout)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr,
+                                  weight_decay=args.wd)
+    batches_per_epoch = math.ceil(len(entries) / batch_size)
+    max_steps = args.max_steps or batches_per_epoch
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max_steps)
+    scaler = torch.amp.GradScaler("cuda", enabled=args.fp16)
+    cuda = torch.device(args.device).type == "cuda"
+    step, seen, best = 0, 0, math.inf
+    settings = {k: str(v) for k, v in vars(args).items()
+                if k not in ("out", "resume", "eval_every", "device", "grad_checkpoint", "prefetch_workers")}
+    if args.resume:
+        state = torch.load(args.resume, map_location="cpu", weights_only=True)
+        saved_settings = state.get("settings", {})
+        if not is_crn and isinstance(saved_settings, dict):
+            # Checkpoints predating turn weighting used uniform weights.
+            legacy = dict(midgame_turn="3", midgame_vf_weight="1.0", midgame_policy_weight="1.0")
+            if legacy.keys().isdisjoint(saved_settings):
+                saved_settings = legacy | saved_settings
+        if (saved_settings != settings or state["max_steps"] != max_steps
+                or state["vocab"] != vocab or state["records"] != len(entries)):
+            raise ValueError("Resume requires the same training configuration, data and vocabulary")
+        model.load_state_dict(state["state_dict"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        step, seen, best = state["step"], state["seen"], state["best"]
+        torch.set_rng_state(state["rng"])
+        if cuda and state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"], args.device)
+        del state
+    log_path = args.out / ("delta-crn-log.jsonl" if is_crn else "action-q-log.jsonl")
+    if args.resume and log_path.exists():
+        # A preemption may leave log lines after the last atomic checkpoint.
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        log_path.write_text("".join(line + "\n" for line in lines[:step]), encoding="utf-8")
+    groups = _goal2_groups(entries, batch_size, args.seed, *divmod(seen, batches_per_epoch))
+    skipped = 0
+    with log_path.open("a" if args.resume else "w", encoding="utf-8") as log, ExitStack() as stack:
+        if args.prefetch_workers:
+            binary_paths = {str(e.path) for e in entries if e.shard is not None}
+            return_turns = not is_crn and (args.midgame_policy_weight != 1. or args.midgame_vf_weight != 1.)
+            pool = ProcessPoolExecutor(max_workers=args.prefetch_workers,
+                                       mp_context=multiprocessing.get_context("spawn"),
+                                       initializer=_init_goal2_worker,
+                                       initargs=(vocab, model.config, is_crn, return_turns, binary_paths))
+            stack.callback(pool.shutdown, cancel_futures=True)
+            pending = deque()
+            max_in_flight = max(2, 2 * args.prefetch_workers)
+        while step < max_steps:
+            games = inputs = None
+            if args.prefetch_workers:
+                # Only consumed groups count toward resume, including empty batches and skipped FP16 updates.
+                while len(pending) < min(max_in_flight, max_steps - step):
+                    epoch, group = next(groups)
+                    spec = [(str(e.path), e.offset, e.seed) for e in group]
+                    pending.append((epoch, pool.submit(_pack_goal2_worker, spec)))
+                epoch, future = pending.popleft()
+                inputs = _goal2_to_device(future.result(), args.device, cuda)
+            else:
+                epoch, group = next(groups)
+                games = load_indexed_games(group)
+            seen += 1
+            optimizer.zero_grad(set_to_none=True)
+            result = objective(model, anchor, games, vocab, args, inputs=inputs)
+            if result is None:
+                skipped += 1
+                if skipped >= 2 * batches_per_epoch - 1:
+                    raise ValueError("No supervised decisions or EOT targets in the selected data")
+                continue
+            skipped = 0
+            loss, terms = result
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Nonfinite training loss")
+            lr = optimizer.param_groups[0]["lr"]
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=not args.fp16)
+            previous_scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            if scaler.get_scale() < previous_scale:
+                if scaler.get_scale() < 1e-6:
+                    raise FloatingPointError("Persistent FP16 gradient overflow")
+                continue  # GradScaler skipped this update.
+            scheduler.step()
+            step += 1
+            metrics = dict(step=step, epoch=epoch + 1, lr=lr, loss=loss.item(), grad_norm=norm.item(),
+                           records=len(entries), **terms)
+            save_now = step % args.eval_every == 0 or step == max_steps
+            if save_now:
+                if val:
+                    metrics["train_pairs"] = metrics.pop("pairs")
+                    metrics.update(eval_mode=args.eval_mode, delta_v_beta=args.delta_v_beta, **assess())
+                criterion = metrics.get("val_bce", metrics["loss"])
+                if criterion < best:
+                    best = criterion
+                    save_checkpoint(args.out / "best.pt", model, vocab, step=step, metrics=metrics)
+                print(json.dumps(metrics, allow_nan=False), flush=True)
+            log.write(json.dumps(metrics, allow_nan=False) + "\n")
+            if save_now:
+                log.flush()
+                save_checkpoint(args.out / "last.pt", model, vocab, step=step, max_steps=max_steps, mode=args.mode,
+                                settings=settings, records=len(entries), best=best, seen=seen,
+                                optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
+                                scaler=scaler.state_dict(), rng=torch.get_rng_state(),
+                                cuda_rng=torch.cuda.get_rng_state(args.device) if cuda else None)
+    save_checkpoint(args.out / "final.pt", model, vocab, step=step)
+
+
 def train_delta_ft(args):
+    require_training_seeds(args)
     eot_mask_version = getattr(args, "eot_mask_version", None)
     mask_override = True if eot_mask_version in (2, 3) or getattr(args, "mask_eot_dead_features", False) else None
     model, vocab = load_checkpoint(args.init, args.device, attach_delta_head=True, delta_arch=args.delta_arch,
@@ -2847,6 +3612,7 @@ def train_delta_ft(args):
         if train_value:
             model.value_head.requires_grad_(True)
     optimizer = online_optimizer(model, args.lr)
+    steps = TrainingSteps(model, vocab, optimizer, args)
     train_index, val_index = index_delta_games(args.data, args)
     total_train_groups = sum(entry.n_groups for entry in train_index)
     total_val_groups = sum(entry.n_groups for entry in val_index)
@@ -2856,11 +3622,10 @@ def train_delta_ft(args):
     rng = random.Random(args.seed)
     best = (-math.inf, -math.inf)
     with (args.out / "delta-ft-log.jsonl").open("w", encoding="utf-8") as log:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in steps.epochs(args.epochs):
             rng.shuffle(train_index)
-            lr = schedule(args.lr, args.lr * args.lr_min_frac, (epoch - 1) / max(1, args.epochs - 1))
-            for group in optimizer.param_groups:
-                group["lr"] = lr
+            fraction = (epoch - 1) / max(1, args.epochs - 1)
+            lr = steps.set_lr(optimizer, schedule(args.lr, args.lr * args.lr_min_frac, fraction))
             model.train(not args.freeze_trunk)
             model.delta_adv_head.train()
             if model.delta_xattn is not None:
@@ -2906,8 +3671,14 @@ def train_delta_ft(args):
                             loss = loss + args.value_anchor_weight * val_anchor_loss
                     optimize(model, optimizer, loss)
                     del loss
+                    if steps.done:
+                        break
                 del games, groups, aux_groups, traj_games
+                if steps.done:
+                    break
             metrics = validate_delta_ft(model, init_policy, val_index, vocab, args, total_val_groups)
+            if steps.limit:
+                metrics.update(step=steps.step)
             metrics.update(epoch=epoch, lr=lr, train_list_loss=list_sum / list_weight_sum if list_weight_sum else None,
                            train_groups=total_train_groups, val_groups=total_val_groups)
             if aux_teacher:
@@ -2926,12 +3697,13 @@ def train_delta_ft(args):
             if rank > best:
                 best = rank
                 save_checkpoint(args.out / "best.pt", model, vocab, epoch=epoch)
-    save_checkpoint(args.out / "final.pt", model, vocab, epoch=args.epochs)
+    save_checkpoint(args.out / "final.pt", model, vocab, epoch=epoch, **({"step": steps.step} if steps.limit else {}))
 
 
 def train_exit_offline(args):
+    require_training_seeds(args)
     pairs = args.offline_pairs or [(directory, None) for directory in args.offline_dirs]
-    train_index, val_index = index_offline_games(pairs)
+    train_index, val_index = index_offline_games(pairs, nested_limit=getattr(args, "nested_limit", None))
     if not train_index and not val_index:
         raise ValueError("No usable games in offline rollout shards")
     history_override = getattr(args, "history_mode", None)
@@ -2988,6 +3760,7 @@ def train_exit_offline(args):
             expand_model_vocab(anchor, base_vocab, extra_embs, zero_new=True)
     expert = load_online_expert(args)
     optimizer = online_optimizer(model, args.lr)
+    steps = TrainingSteps(model, vocab, optimizer, args)
     rng = random.Random(args.seed)
     ids = list(range(len(train_index)))
     epoch_args = SimpleNamespace(**vars(args))
@@ -2995,22 +3768,25 @@ def train_exit_offline(args):
     pre = validate_own_games(model, init_policy, val_index, vocab, args, prior_models=prior_models)
     best = math.inf
     with (args.out / "exit-log.jsonl").open("w", encoding="utf-8") as log:
-        for epoch in range(1, args.update_epochs + 1):
+        for epoch in steps.epochs(args.update_epochs):
             rng.shuffle(ids)
-            fraction = (epoch - 1) / max(1, args.update_epochs - 1)
-            lr = schedule(args.lr, args.lr * args.lr_min_frac, fraction)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            kl_weight = bc_anchor_weight(args, epoch, fraction)
-            bc_weight = schedule(args.bc_aux_weight, 0, fraction)
+            fraction = (steps.step / max(1, steps.limit - 1) if steps.limit else
+                        (epoch - 1) / max(1, args.update_epochs - 1))
+            lr = steps.set_lr(optimizer, schedule(args.lr, args.lr * args.lr_min_frac, fraction))
             updates = []
             for indices in batches(ids, args.batch_games):
+                if steps.limit:
+                    fraction = steps.step / max(1, steps.limit - 1)
+                kl_weight = bc_anchor_weight(args, steps.step + 1 if steps.limit else epoch, fraction)
+                bc_weight = schedule(args.bc_aux_weight, 0, fraction)
                 entries = [train_index[i] for i in indices]
                 updates.extend(online_update(model, anchor, init_policy, optimizer,
                                              load_indexed_games(entries), vocab, epoch_args, None,
                                              kl_weight, bc_weight, rng.choice(expert) if bc_weight else None,
                                              prior_keys=[entry.prior_key for entry in entries],
                                              prior_models=prior_models))
+                if steps.done:
+                    break
             if not sum(u["policy_steps"] for u in updates):
                 raise RuntimeError("No eligible offline policy steps in this epoch")
             post = validate_own_games(model, init_policy, val_index, vocab, args, prior_models=prior_models)
@@ -3030,6 +3806,8 @@ def train_exit_offline(args):
                          if search_steps else None)
             metrics.update(epoch=epoch, lr=lr, target_kl=target_kl, search_policy_steps=search_steps,
                            train_games=len(train_index), val_games=len(val_index))
+            if steps.limit:
+                metrics.update(step=steps.step)
             metrics.update({f"{phase}_{key}": value for phase, data in (("pre", pre), ("post", post))
                             for key, value in data.items()})
             if "val_aux_list_loss" in post:
@@ -3045,7 +3823,7 @@ def train_exit_offline(args):
             if epoch == 1 or (score is not None and score < best):
                 best = score if score is not None else math.inf
                 save_checkpoint(args.out / "best.pt", model, vocab, epoch=epoch)
-    save_checkpoint(args.out / "final.pt", model, vocab, epoch=args.update_epochs)
+    save_checkpoint(args.out / "final.pt", model, vocab, epoch=epoch, **({"step": steps.step} if steps.limit else {}))
 
 
 def require_exit_delta_head(model, args):
@@ -3065,6 +3843,7 @@ def offline_exit_score(metrics, best_metric):
 
 
 def train_online(args):
+    require_training_seeds(args)
     from autostone_gpu_server import control_rpc
 
     eot_mask_version = getattr(args, "eot_mask_version", None)
@@ -3100,6 +3879,7 @@ def train_online(args):
         model, vocab = expand_vocab_from_embeddings(model, base_vocab, extra_embs, init_policy, anchor)
     expert = load_online_expert(args)
     optimizer = online_optimizer(model, args.lr)
+    steps = TrainingSteps(model, vocab, optimizer, args)
     rng = random.Random(args.seed)
     pool_paths = list(dict.fromkeys(path.resolve() for path in (args.pool_ckpts or [args.init])))
     pool = [[path, 0.0, 0] for path in pool_paths[-args.pool_size:]]
@@ -3109,7 +3889,8 @@ def train_online(args):
             files = sorted(directory.glob("rollout-*.jsonl"))
             if not files:
                 raise ValueError(f"No rollout shards available for replay in {directory}")
-            previous_train, _ = split_own_games(list(read_games(files)))
+            games = read_games(files)
+            previous_train, _ = split_own_games(list(games))
             replay.append(previous_train)
     log_path = args.out / f"{args.mode}-log.jsonl"
     with ExitStack() as stack:
@@ -3201,6 +3982,7 @@ def train_online(args):
             if iteration % args.pool_every == 0:
                 pool.append([path, 0.0, 0])
                 del pool[:-args.pool_size]
+    steps.finish()
 
 
 def add_delta_teacher_options(parser, default_tau):
@@ -3221,8 +4003,7 @@ def main():
     common.add_argument("--out", type=Path, required=True)
     common.add_argument("--device", default="cuda")
     common.add_argument("--bf16", action="store_true")
-    common.add_argument("--batch-games", type=int)
-    common.add_argument("--seed", type=int, default=17)
+    common.add_argument("--allow-locked-test-seeds", action="store_true")
     common.add_argument("--in-turn-vf-weight", type=float, default=0.25)
     common.add_argument("--turn0-weight", type=float, default=1.5)
     common.add_argument("--aux-weight", type=float, default=0.1)
@@ -3234,25 +4015,95 @@ def main():
     eot_options.add_argument("--eot-mask-version", type=int, choices=(1, 2, 3), default=None,
                              help="End-of-turn feature mask version. Versions 2 and 3 enable masking.")
     modes = parser.add_subparsers(dest="mode", required=True)
-    bc = modes.add_parser("bc", parents=[common, eot_options], help="trajectory behavior cloning")
+
+    def training_mode(name, *, seed=17, batch_games=2, **options):
+        mode = modes.add_parser(name, parents=[common, eot_options], **options)
+        mode.add_argument("--seed", type=int, default=seed)
+        mode.add_argument("--batch-games", type=int, default=batch_games)
+        mode.add_argument("--val-fair", type=Path)
+        mode.add_argument("--eval-every", type=int, default=100)
+        mode.add_argument("--eval-mode", choices=("neural", "delta"),
+                          default="delta" if name == "delta-ft" else "neural")
+        mode.add_argument("--fair-delta-v-beta", type=float, default=1.)
+        if name not in ("grpo", "ppo"):
+            mode.add_argument("--nested-limit", type=int)
+            mode.add_argument("--max-steps", type=int)
+            mode.add_argument("--train-dropout", type=float)
+        return mode
+
+    for name in ("action-q-ft", "delta-crn-ft"):
+        crn = name == "delta-crn-ft"
+        goal = modes.add_parser(name, help="Paired CRN sibling training" if crn else "Search-Q policy and EOT training")
+        goal.add_argument("--init", type=Path, required=True)
+        goal.add_argument("--data", type=Path, nargs="+", required=not crn)
+        goal.add_argument("--out", type=Path, required=not crn)
+        goal.add_argument("--device", default="cuda")
+        goal.add_argument("--seed", type=int, default=17)
+        goal.add_argument("--nested-limit", type=int)
+        goal.add_argument("--max-steps", type=int, help="Exact optimizer budget. Defaults to one pass.")
+        goal.add_argument("--prefetch-workers", type=int,
+                          help="CPU prefetch processes. Defaults to 0 (synchronous). Specifying this option, "
+                               "including 0, enables deterministic CUDA training for exact comparisons.")
+        goal.add_argument("--train-dropout", type=float)
+        goal.add_argument("--lr", type=float, default=1e-4 if crn else 3e-5)
+        goal.add_argument("--wd", type=float, default=0.01)
+        goal.add_argument("--val-fair", "--val", type=Path)
+        goal.add_argument("--eval-every", type=int, default=100)
+        goal.add_argument("--batch-roots", type=int, default=16)
+        goal.add_argument("--eval-mode", choices=("neural", "delta"), default="delta" if crn else "neural")
+        goal.add_argument("--delta-v-beta", type=float, default=1.)
+        goal.add_argument("--resume", type=Path, help="Resume this run from last.pt")
+        precision = goal.add_mutually_exclusive_group()
+        precision.add_argument("--fp16", action="store_true")
+        precision.add_argument("--bf16", action="store_true")
+        goal.add_argument("--grad-checkpoint", action="store_true")
+        goal.set_defaults(allow_locked_test_seeds=False, eval_fair_only=False)
+        if crn:
+            goal.add_argument("--eval-fair-only", action="store_true")
+            goal.add_argument("--lambda-diff", type=float, default=0.5)
+            trunk = goal.add_mutually_exclusive_group()
+            trunk.add_argument("--freeze-trunk", action="store_true", default=True)
+            trunk.add_argument("--unfreeze-trunk", action="store_false", dest="freeze_trunk")
+            goal.add_argument("--train-value", action="store_true")
+            goal.add_argument("--value-anchor-weight", type=float, default=0.,
+                              help="MSE to the frozen initial EOT logits when training the trunk or value head.")
+        else:
+            goal.add_argument("--batch-games", type=int, default=2)
+            goal.add_argument("--kl-weight", type=float, default=0.1)
+            goal.add_argument("--rank-weight", type=float, default=0.25)
+            goal.add_argument("--vf-weight", type=float, default=1.)
+            goal.add_argument("--q-temp", type=float, default=0.5)
+            goal.add_argument("--midgame-turn", type=int, default=3,
+                              help="First turn receiving midgame weights (inclusive).")
+            goal.add_argument("--midgame-vf-weight", type=float, default=1.)
+            goal.add_argument("--midgame-policy-weight", type=float, default=1.)
+
+    bc = training_mode("bc", help="trajectory behavior cloning")
     bc.add_argument("--expert-dirs", type=Path, nargs="+", required=True)
     bc.add_argument("--embeddings", type=Path, default=DEFAULT_EMBEDDINGS)
     bc.add_argument("--config", type=Path)
+    bc.add_argument("--init-ckpt", type=Path, help="Warm start with the checkpoint's config, vocabulary and dense stats")
     bc.add_argument("--epochs", type=int, default=10)
     bc.add_argument("--lr", type=float, default=3e-4)
     bc.add_argument("--wd", type=float, default=0.02)
+    bc.add_argument("--forbid-seeds", default=FORBID)
+    bc.add_argument("--card-delta-lr-mult", type=float, default=1.0)
+    bc.add_argument("--card-delta-wd", type=float)
+    bc.add_argument("--sot-vf-weight", type=float, default=0.0)
     bc.add_argument("--use-matchup-offset", action="store_true", help="train win logits relative to a matchup prior")
     bc.add_argument("--soft-kl-weight", type=float, default=0.5)
+    bc.add_argument("--search-q-kl-weight", type=float, default=0.0)
+    bc.add_argument("--search-q-tau", type=float, default=0.033)
+    bc.add_argument("--root-v-distill-weight", type=float, default=0.0)
     bc.add_argument("--label-smoothing", type=float, default=0.02)
     bc.add_argument("--delta-aux-weight", type=float, default=0.25)
 
-    value_ft = modes.add_parser("value-ft", parents=[common, eot_options],
-                                help="outcome value fine-tuning with optional policy BC")
+    value_ft = training_mode("value-ft", help="outcome value fine-tuning with optional policy BC")
     value_ft.add_argument("--init", type=Path, required=True)
     value_ft.add_argument("--data-dirs", type=Path, nargs="+", required=True,
-                          help="Directories of JSONL shards or individual JSONL files.")
+                          help="Directories or individual HPSH or JSONL shards.")
     value_ft.add_argument("--val-dirs", type=Path, nargs="+", default=None,
-                          help="Validation JSONL shards or directories, filtered by Seed %% val_mod == 0.")
+                          help="Validation shards or directories, filtered by Seed %% val_mod == 0.")
     value_ft.add_argument("--epochs", type=int, default=6)
     value_ft.add_argument("--lr", type=float, default=1e-4)
     value_ft.add_argument("--lr-min-frac", type=float, default=0.1)
@@ -3271,8 +4122,7 @@ def main():
     value_ft.add_argument("--policy-bc-weight", type=float, default=0.0)
     value_ft.add_argument("--label-smoothing", type=float, default=0.02)
     value_ft.add_argument("--soft-kl-weight", type=float, default=0.5)
-    delta_ft = modes.add_parser("delta-ft", parents=[common, eot_options], help="listwise sibling advantage fine-tuning")
-    delta_ft.set_defaults(seed=42, batch_games=8)
+    delta_ft = training_mode("delta-ft", seed=42, batch_games=8, help="listwise sibling advantage fine-tuning")
     delta_ft.add_argument("--data", type=Path, nargs="+", required=True)
     delta_ft.add_argument("--init", type=Path, required=True)
     delta_ft.add_argument("--epochs", type=int, default=6)
@@ -3288,7 +4138,7 @@ def main():
     delta_ft.add_argument("--freeze-trunk", action="store_true")
     for mode in ("grpo", "ppo", "exit"):
         is_exit = mode == "exit"
-        online = modes.add_parser(mode, parents=[common, eot_options])
+        online = training_mode(mode)
         if mode == "ppo":
             online.set_defaults(mode="grpo")
         online.add_argument("--init", type=Path, required=True)
@@ -3347,8 +4197,7 @@ def main():
                             help="Previous round output directories containing training rollout shards.")
         online.add_argument("--port", type=int, default=0)
         online.add_argument("--compile", action="store_true")
-        online.add_argument("--dotnet", type=Path, default=DEFAULT_DOTNET)
-        online.add_argument("--worker", type=Path, default=DEFAULT_WORKER)
+        add_worker_options(online)
         online.add_argument("--worker-timeout", type=int, default=3600)
         if is_exit:
             online.add_argument("--delta-arch", type=int, choices=(1, 2), default=None)
@@ -3372,13 +4221,56 @@ def main():
             online.add_argument("--best-metric", choices=("policy_kl", "eot_vf", "combo"), default="policy_kl",
                                 help="Validation metric to minimize when saving the best offline checkpoint.")
     argv = sys.argv[1:]
+    if argv[:1] == ["--eval-fair-only"]:
+        argv = ["delta-crn-ft", *argv]
     if argv[:1] == ["--mode"] and len(argv) > 1 and argv[1] in ("delta-ft", "exit"):
         argv = argv[1:]
     args = parser.parse_args(argv)
-    if args.batch_games is None:
-        args.batch_games = 8 if args.mode in ("bc", "value-ft") else 2
-    if args.batch_games < 1:
-        parser.error("--batch-games must be positive")
+    check_seed_args(parser, args, (args.seed, 1))
+    for name in ("batch_games", "batch_roots", "max_steps", "nested_limit", "eval_every", "midgame_turn"):
+        if getattr(args, name, None) is not None and getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
+    if getattr(args, "train_dropout", None) is not None and not 0 <= args.train_dropout < 1:
+        parser.error("--train-dropout must be in [0, 1)")
+    if not math.isfinite(getattr(args, "fair_delta_v_beta", 1.)):
+        parser.error("--fair-delta-v-beta must be finite")
+    if args.mode in ("action-q-ft", "delta-crn-ft"):
+        explicit_prefetch = args.prefetch_workers is not None
+        if not explicit_prefetch:
+            args.prefetch_workers = 0
+        if args.prefetch_workers < 0:
+            parser.error("--prefetch-workers must be nonnegative")
+        if args.eval_fair_only:
+            if not args.val_fair or args.resume:
+                parser.error("--eval-fair-only requires --val and cannot resume training")
+        elif not args.out or not args.data:
+            parser.error("Training requires --out and --data")
+        if args.fp16 and torch.device(args.device).type != "cuda":
+            parser.error("--fp16 requires CUDA")
+        for name in ("lr", "wd", "q_temp", "kl_weight", "rank_weight", "vf_weight", "lambda_diff", "delta_v_beta",
+                     "value_anchor_weight", "midgame_vf_weight", "midgame_policy_weight"):
+            value = getattr(args, name, 1.)
+            if (not math.isfinite(value) or (name != "delta_v_beta" and value < 0)
+                    or (name in ("lr", "q_temp", "midgame_vf_weight", "midgame_policy_weight") and value == 0)):
+                parser.error(f"Invalid --{name.replace('_', '-')}")
+        torch.set_num_threads(2)
+        torch.manual_seed(args.seed)
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+        if explicit_prefetch and not args.eval_fair_only and torch.device(args.device).type == "cuda":
+            # Large CUDA embedding gradients otherwise vary even between two synchronous runs.
+            previous = torch.get_deterministic_debug_mode()
+            try:
+                torch.use_deterministic_algorithms(True)
+                return train_goal2(args)
+            finally:
+                torch.set_deterministic_debug_mode(previous)
+        return train_goal2(args)
+    if args.mode == "exit" and not (args.offline_dirs or args.offline_pairs) and (
+            args.max_steps is not None or args.nested_limit is not None or args.train_dropout is not None):
+        parser.error("Step, prefix and dropout overrides for exit require offline data")
+    if getattr(args, "v5_weight", 0):
+        parser.error("v5 cannot be used as a training opponent")
     if args.mode in ("delta-ft", "exit"):
         if not math.isfinite(args.delta_aux_weight) or args.delta_aux_weight < 0:
             parser.error("--delta-aux-weight must be finite and nonnegative")
@@ -3392,6 +4284,18 @@ def main():
             parser.error("Invalid BC epochs, KL weight, or label smoothing")
         if not math.isfinite(args.delta_aux_weight) or args.delta_aux_weight < 0:
             parser.error("--delta-aux-weight must be finite and nonnegative")
+        try:
+            seed_ranges(args.forbid_seeds)
+            check_bc_init_path(args.init_ckpt)
+        except ValueError as exc:
+            parser.error(str(exc))
+        for name in ("card_delta_lr_mult", "card_delta_wd", "sot_vf_weight", "search_q_kl_weight",
+                     "root_v_distill_weight"):
+            value = getattr(args, name)
+            if value is not None and (not math.isfinite(value) or value < 0):
+                parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
+        if not math.isfinite(args.search_q_tau) or args.search_q_tau <= 0:
+            parser.error("--search-q-tau must be finite and positive")
     elif args.mode == "delta-ft":
         if min(args.epochs, args.batch_groups) < 1:
             parser.error("--epochs and --batch-groups must be positive")
@@ -3468,6 +4372,8 @@ def main():
             parser.error("Invalid online batch or iteration sizes")
         if args.total_iters < last_iter:
             parser.error("--total-iters must include the last requested iteration")
+        if args.mode != "exit" or not (args.offline_dirs or args.offline_pairs):
+            check_seed_args(parser, args, (args.first, last_iter * args.rollout_seeds))
         if not (1 <= args.rollout_k <= 65535 and 0 <= args.lethal_k <= 65535 and
                 min(args.gumbel_m, args.mull_draws) >= 1 and min(args.reply_w, args.reply_top) >= 0):
             parser.error("Invalid online search budget")

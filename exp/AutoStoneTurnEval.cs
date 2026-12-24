@@ -94,9 +94,12 @@ internal static partial class TurnValueExperiment
         private readonly double rootMaxPosterior;
         [ThreadStatic] private static (FairCard Card, Card Definition, AutoToken Token, bool Affordable)[] tokenCacheScratch;
         private (FairCard Card, Card Definition, AutoToken Token, bool Affordable)[] tokens;
+        // Entries are immutable snapshots. Eviction never overwrites vectors
+        // retained by another search or a recorded sibling.
+        [ThreadStatic] private static float[][] attributeArrays;
         private float[][] featureArrays;
         internal readonly Dictionary<(string Id, int Zone, int Slot, int Kind, int Flags, int First, int Second, int Third, int ExtraBits), AutoToken> EffectTokens = new();
-        internal readonly EndpointCardInterner EndpointCards = new();
+        internal readonly EndpointCardInterner EndpointCards = EndpointCardInterner.Rent();
         internal AutoToken OwnHeroToken, EnemyHeroToken;
         private readonly (int Opp, int Own) recentThisTurn, recentNextTurn;
         private readonly AutoHistoryProgress rootOwnProgressBase, rootEnemyProgressBase;
@@ -111,7 +114,9 @@ internal static partial class TurnValueExperiment
             var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(values);
             var hash = new HashCode();
             hash.AddBytes(bytes);
-            var cache = featureArrays ??= new float[FeatureCacheSize][];
+            var cache = values.Length == AutoTokAttrDim
+                ? attributeArrays ??= new float[FeatureCacheSize][]
+                : featureArrays ??= new float[FeatureCacheSize][];
             int index = hash.ToHashCode() & (FeatureCacheSize - 1);
             var candidate = cache[index];
             if (candidate != null && bytes.SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(candidate.AsSpan())))
@@ -143,6 +148,7 @@ internal static partial class TurnValueExperiment
 
         internal void ReleaseTokens()
         {
+            EndpointCards.Release();
             if (tokens == null) return;
             Array.Clear(tokens, 0, tokens.Length);
             tokenCacheScratch = tokens;

@@ -28,8 +28,13 @@ namespace SabberStoneCore.Actions
             owner[PendingMana] = 0; owner[GrantedMana] = granted;
             owner.TemporaryMana += granted;
         }
-        public static bool BlocksAttack(IEntity target) => target.AppliedEnchantments?.Any(e =>
-            e[PreviousOwner] != 0 && e[AttackBanTurn] == target.Game.Turn) == true;
+        public static bool BlocksAttack(IEntity target)
+        {
+            if (target.AppliedEnchantments is { } effects)
+                foreach (var effect in effects)
+                    if (effect[PreviousOwner] != 0 && effect[AttackBanTurn] == target.Game.Turn) return true;
+            return false;
+        }
 
         public static void Borrow(Minion target, IPlayable source)
         {
@@ -63,7 +68,7 @@ namespace SabberStoneCore.Actions
         }
         private static void PublishAttack(IPlayable target)
         {
-            if (target.Game.History) target.Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(target.Id,GameTag.CANT_ATTACK,target[GameTag.CANT_ATTACK]));
+            if (target.Game.EmitPowerHistory) target.Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(target.Id,GameTag.CANT_ATTACK,target[GameTag.CANT_ATTACK]));
         }
 
         public static void SwapStartingHand(IPlayable source)
@@ -146,7 +151,7 @@ namespace SabberStoneCore.Actions
                 } });
             }
             // Matches requires HAND; the pre-entry SHOW still contains the undiscounted quote.
-            if (card.Game.History) card.Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(card.Id, GameTag.COST, card.Cost));
+            if (card.Game.EmitPowerHistory) card.Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(card.Id, GameTag.COST, card.Cost));
         }
         internal static void OnHandExit(IPlayable card)
         {

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">HearthPilot Elo 天梯</title>
+  <desc id="desc">相对 GoldenPilot 的 Elo 提升：GoldenPilot 0，v5 +44，v6 +127，v6.2.3 R1 +156，v6.2.3 VP3 +166，S4 +175，S5 +197，v7 (S8) +213。约 95% 置信区间：v6 112 至 143，S5 179 至 215，v7 195 至 231。</desc>
+  <rect width="1200" height="620" fill="#141619"/>
+
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Segoe UI, Arial, sans-serif">
+    <g>
+      <text x="60" y="87" fill="#F3F5F7" font-size="43" font-weight="700">HearthPilot Elo 天梯</text>
+      <text x="62" y="117" fill="#ADB4BD" font-size="18">相对 GoldenPilot 的 Elo 提升</text>
+      <text x="1029" y="85" text-anchor="end" fill="#F1C777" font-size="30" font-weight="700">+85.7 Elo</text>
+      <text x="1140" y="85" text-anchor="end" fill="#C1C7CE" font-size="17">v7 vs v6</text>
+    </g>
+
+    <!-- Plot scale: y = 483 - 1.3 * Elo; versions are spaced 136 units apart. -->
+    <g fill="none" stroke="#282C31" stroke-width="1">
+      <path d="M95 158H1140 M95 223H1140 M95 288H1140 M95 353H1140 M95 418H1140"/>
+      <path d="M95 483H1140" stroke="#373C43"/>
+    </g>
+    <g fill="#9CA4AF" font-size="14" text-anchor="end">
+      <text x="80" y="163">250</text>
+      <text x="80" y="228">200</text>
+      <text x="80" y="293">150</text>
+      <text x="80" y="358">100</text>
+      <text x="80" y="423">50</text>
+      <text x="80" y="488">0</text>
+    </g>
+
+    <g fill="none" stroke="#9098A3" stroke-width="1.25" stroke-linecap="round">
+      <path d="M402 297.1V337.4 M397 297.1H407 M397 337.4H407"/>
+      <path d="M946 203.5V250.3 M941 203.5H951 M941 250.3H951"/>
+      <path d="M1082 182.7V229.5 M1077 182.7H1087 M1077 229.5H1087"/>
+    </g>
+
+    <polyline points="130,483 266,425.8 402,317.9 538,280.2 674,267.2 810,255.5 946,226.9 1082,206.1" fill="none" stroke="#A1CCF3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#A1CCF3">
+      <circle cx="130" cy="483" r="4"/>
+      <circle cx="266" cy="425.8" r="4"/>
+      <circle cx="402" cy="317.9" r="4"/>
+      <circle cx="538" cy="280.2" r="4"/>
+      <circle cx="674" cy="267.2" r="4"/>
+      <circle cx="810" cy="255.5" r="4"/>
+      <circle cx="946" cy="226.9" r="4"/>
+      <circle cx="1082" cy="206.1" r="5" fill="#F1C777"/>
+    </g>
+
+    <g fill="#F3F5F7" font-size="17" font-weight="600" text-anchor="middle">
+      <text x="130" y="466">0</text>
+      <text x="266" y="409">+44</text>
+      <text x="402" y="286">+127</text>
+      <text x="538" y="264">+156</text>
+      <text x="674" y="251">+166</text>
+      <text x="810" y="241">+175</text>
+      <text x="946" y="192">+197</text>
+      <text x="1099" y="211" fill="#F1C777" font-size="20" font-weight="700" text-anchor="start">+213</text>
+    </g>
+
+    <g fill="#ADB4BD" font-size="16" text-anchor="middle">
+      <text x="130" y="522">GoldenPilot</text>
+      <text x="266" y="522">v5</text>
+      <text x="402" y="522">v6</text>
+      <text x="538" y="522">v6.2.3 R1</text>
+      <text x="674" y="522">v6.2.3 VP3</text>
+      <text x="810" y="522">S4</text>
+      <text x="946" y="522">S5</text>
+      <text x="1082" y="522" fill="#F1C777" font-weight="600">v7 (S8)</text>
+    </g>
+
+    <text x="60" y="579" fill="#9CA4AF" font-size="14">基线：GoldenPilot（0 Elo）· 误差棒为 v6、S5 与 v7 的 95% 置信区间。</text>
+  </g>
+</svg>

@@ -17,6 +17,148 @@ internal sealed class OwnDeckLedger
     // CloneExact shares immutable fact objects but intentionally drops presentation history.
     private static readonly ConditionalWeakTable<HistoryFact, Dictionary<int, OwnDeckLedger>> observations
         = new ConditionalWeakTable<HistoryFact, Dictionary<int, OwnDeckLedger>>();
+    // Independently sampled worlds can have identical last facts but different private hands.
+    // Within a projection only an explicit fork carries its parent's observation snapshot.
+    private static readonly ConditionalWeakTable<HistoryFacts, Dictionary<int, OwnDeckLedger>> projections
+        = new ConditionalWeakTable<HistoryFacts, Dictionary<int, OwnDeckLedger>>();
+
+    // Facts are immutable across exact forks. A version owns its dictionary heads and deck
+    // timeline until publication. An append copies only the containers that it changes.
+    private sealed class FactIndex
+    {
+        private sealed record Entry(HistoryFact Fact, Entry Older);
+        private readonly Dictionary<int, Entry> entities;
+        internal readonly List<HistoryFact> Timeline;
+        internal readonly Dictionary<int, string> PublicDefinitions;
+        internal readonly int Count;
+        internal readonly int ProjectionOwner;
+        private readonly int owner;
+
+        internal FactIndex(HistoryFacts facts, int owner, FactIndex prefix, ref PacketCursor packets)
+        {
+            this.owner = owner;
+            Count = facts.Count;
+            ProjectionOwner = facts.ProjectionOwner;
+            entities = prefix?.entities ?? new Dictionary<int, Entry>();
+            Timeline = prefix?.Timeline ?? new List<HistoryFact>();
+            PublicDefinitions = prefix?.PublicDefinitions ?? new Dictionary<int, string>();
+            for (int i = prefix?.Count ?? 0; i < Count; ++i)
+            {
+                var fact = facts.RecordAt(i + 1L);
+                if (fact is TurnStartedFact ||
+                    fact is ResidenceChangedFact deck && deck.ControllerId == owner && deck.Zone == EngineZone.DECK ||
+                    fact is CardPlayedFact play && play.ControllerId == owner && play.DefinitionKnown && play.DbfId == 116495)
+                {
+                    if (Timeline == prefix?.Timeline) Timeline = new List<HistoryFact>(Timeline);
+                    Timeline.Add(fact);
+                }
+
+                int id;
+                if (fact is ResidenceChangedFact residence) id = residence.EntityId;
+                else if (fact.ControllerId != owner) continue;
+                else if (fact is HandEnteredFact hand) id = hand.EntityId;
+                else if (fact is HistoryCardFact card)
+                {
+                    id = card.EntityId;
+                    if (card.DefinitionKnown)
+                    {
+                        if (PublicDefinitions == prefix?.PublicDefinitions)
+                            PublicDefinitions = new Dictionary<int, string>(PublicDefinitions);
+                        string name = Cards.FromAssetId(card.DbfId).Id;
+                        if (!string.IsNullOrEmpty(name)) PublicDefinitions[id] = name;
+                    }
+                    else if (!(fact is CardPlayedFact)) continue;
+                }
+                else continue;
+                // A suspended task can emit SHOW before its matching admission fact arrives.
+                // Reconcile only when a later fact might change a previously missed match.
+                if (packets?.Missing != null && fact.ControllerId == owner &&
+                    (!(fact is ResidenceChangedFact move) || move.Zone == EngineZone.DECK) &&
+                    packets.Missing.Contains((id, fact.GetType(), fact is ResidenceChangedFact { Entered: true })))
+                    packets = null;
+                if (entities == prefix?.entities) entities = new Dictionary<int, Entry>(entities);
+                entities.TryGetValue(id, out var older);
+                entities[id] = new Entry(fact, older);
+            }
+        }
+
+        // Nearest visible definition or residence on the specified side of a movement.
+        internal T Adjacent<T>(int id, long sequence, bool after = false) where T : HistoryFact
+        {
+            entities.TryGetValue(id, out var entry);
+            T next = null;
+            for (; entry != null; entry = entry.Older)
+            {
+                if (after && entry.Fact.Sequence <= sequence) break;
+                if (!(entry.Fact is T match) || match is HistoryCardFact card && !card.DefinitionKnown) continue;
+                if (after) next = match;
+                else if (match.Sequence < sequence) return match;
+            }
+            return next;
+        }
+
+        internal ResidenceChangedFact DepartureBefore(int id, long sequence)
+        {
+            entities.TryGetValue(id, out var entry);
+            for (; entry != null; entry = entry.Older)
+                if (entry.Fact is ResidenceChangedFact move && move.ControllerId == owner && !move.Entered
+                    && move.Zone == EngineZone.DECK && move.Sequence < sequence) return move;
+            return null;
+        }
+
+        // Packet ordinals are oldest first. Most entities have one or two matching entries.
+        internal T Nth<T>(int id, int index, PacketCursor packets, bool entered = false) where T : HistoryFact
+        {
+            entities.TryGetValue(id, out var head);
+            int count = 0;
+            for (var entry = head; entry != null; entry = entry.Older)
+                if (Matches(entry.Fact)) ++count;
+            for (var entry = head; entry != null; entry = entry.Older)
+                if (Matches(entry.Fact) && --count == index) return (T)entry.Fact;
+            (packets.Missing ??= new HashSet<(int, System.Type, bool)>()).Add((id, typeof(T), entered));
+            return null;
+
+            bool Matches(HistoryFact fact) => fact is T && (!(fact is ResidenceChangedFact move)
+                || move.ControllerId == owner && move.Zone == EngineZone.DECK && move.Entered == entered);
+        }
+    }
+
+    // This scratch cursor is exclusively moved to the next observation of the same game.
+    // Forks get a fresh cursor because CloneExact starts a new packet log even with history on.
+    private sealed class PacketCursor
+    {
+        internal readonly Dictionary<int, string> SnapshotNames = new Dictionary<int, string>();
+        internal readonly Dictionary<int, int> Zones = new Dictionary<int, int>();
+        internal readonly Dictionary<int, int> PlayCounts = new Dictionary<int, int>();
+        internal readonly Dictionary<int, int> Arrivals = new Dictionary<int, int>();
+        internal readonly Dictionary<int, int> DeckArrivals = new Dictionary<int, int>();
+        internal readonly Dictionary<int, long> RevealedArrivals = new Dictionary<int, long>();
+        internal readonly HashSet<int> Visible = new HashSet<int>();
+        internal readonly Dictionary<int, string> Definitions = new Dictionary<int, string>();
+        internal HashSet<(int Id, System.Type Kind, bool Entered)> Missing;
+        internal CardPlayedFact CurrentPlay;
+        internal IPowerHistoryEntry Last;
+        internal int Count;
+    }
+
+    private readonly FactIndex index;
+    private PacketCursor packetCursor;
+
+    private bool IsPrefixOf(HistoryFacts facts, int controller) =>
+        owner == controller && index.ProjectionOwner == facts.ProjectionOwner
+        && ReferenceEquals(first, facts.FirstRecord) && last != null
+        && index.Count <= facts.Count && ReferenceEquals(last, facts.RecordAt(index.Count));
+
+    private PacketCursor TakeCursor(EngineGame game)
+    {
+        if (!observedGame.TryGetTarget(out var source) || !ReferenceEquals(source, game)) return null;
+        var cursor = System.Threading.Interlocked.Exchange(ref packetCursor, null);
+        if (cursor == null || cursor.Count == 0) return cursor;
+        var log = game.PowerHistory?.Full;
+        return log != null && cursor.Count <= log.Count && ReferenceEquals(log[cursor.Count - 1], cursor.Last)
+            ? cursor : null;
+    }
+
     private readonly HistoryFact first, last;
     private readonly int owner;
     private readonly int powerHistoryCount;
@@ -25,9 +167,12 @@ internal sealed class OwnDeckLedger
     private readonly Dictionary<int, string> definitions;
     private readonly Dictionary<long, string> moveDefinitions;
     private readonly HashSet<long> neutralTransforms;
+    private sealed record FairStart(long Sequence, Slot[] Cards);
+    private readonly FairStart fairStart;
     internal bool Observed(int id) => definitions.ContainsKey(id);
     private OwnDeckLedger(EngineGame game, EngineController player, HistoryFact first, HistoryFact last,
-        Dictionary<int, string> definitions, Dictionary<long, string> moveDefinitions, HashSet<long> neutralTransforms)
+        Dictionary<int, string> definitions, Dictionary<long, string> moveDefinitions, HashSet<long> neutralTransforms,
+        FactIndex index, PacketCursor packetCursor, FairStart fairStart = null)
     {
         this.first = first;
         this.last = last;
@@ -38,96 +183,133 @@ internal sealed class OwnDeckLedger
         this.definitions = definitions;
         this.moveDefinitions = moveDefinitions;
         this.neutralTransforms = neutralTransforms;
+        this.fairStart = fairStart;
+        this.index = index;
+        this.packetCursor = packetCursor;
+    }
+
+    // Projection replaces masked actors and creates synthetic residences. Start with
+    // the remaining multiset, then replay only real movements after that boundary.
+    internal OwnDeckLedger AtFairRoot(EngineGame game, EngineController player, IReadOnlyDictionary<string, int> known)
+    {
+        var bag = known.OrderBy(p => p.Key, StringComparer.Ordinal)
+            .SelectMany(p => Enumerable.Repeat(new Slot(p.Key, true), p.Value)).ToList();
+        while (bag.Count < player.DeckZone.Count) bag.Add(default);
+        return new OwnDeckLedger(game, player, first, last, definitions, moveDefinitions, neutralTransforms,
+            index, TakeCursor(game), new FairStart(last?.Sequence ?? 0, bag.ToArray()));
     }
 
     internal static OwnDeckLedger Observe(EngineGame game, EngineController player, OwnDeckLedger previous)
     {
         var first = game.HistoryFacts.FirstRecord;
         var last = game.HistoryFacts.LastRecord;
-        int packetCount = game.PowerHistory?.Full.Count ?? 0;
+        var log = game.PowerHistory?.Full;
+        int packetCount = log?.Count ?? 0;
         // Forks can share facts while carrying different visible entities or presentation history.
         bool Matches(OwnDeckLedger ledger) => ledger != null && last != null && ledger.owner == player.Id
+            && ledger.index.ProjectionOwner == game.HistoryFacts.ProjectionOwner
             && ReferenceEquals(ledger.first, first) && ReferenceEquals(ledger.last, last)
             && ledger.powerHistoryCount == packetCount && !ledger.hadChoice && player.Choice == null
             && ledger.observedGame.TryGetTarget(out var observed) && ReferenceEquals(game, observed);
         if (Matches(previous)) return previous;
-        Dictionary<int, OwnDeckLedger> remembered = last == null ? null : observations.GetValue(last, _ => new Dictionary<int, OwnDeckLedger>());
+        Dictionary<int, OwnDeckLedger> remembered = last == null ? null
+            : game.HistoryFacts.IsProjected ? projections.GetOrCreateValue(game.HistoryFacts)
+            : observations.GetOrCreateValue(last);
         OwnDeckLedger inherited = null;
         if (remembered != null) lock (remembered) remembered.TryGetValue(player.Id, out inherited);
+        if (inherited != null && !ReferenceEquals(inherited.last, last)) inherited = null;
         if (Matches(inherited)) return inherited;
-        var facts = game.HistoryFacts.Records;
-        if (previous == null || !ReferenceEquals(previous.first, first) || previous.owner != player.Id
-            || !facts.Contains(previous.last)) previous = inherited;
-        bool same = previous != null && previous.owner == player.Id && ReferenceEquals(previous.first, first);
-        var definitions = same ? new Dictionary<int, string>(previous.definitions) : new Dictionary<int, string>();
-        if (inherited != null)
-            foreach (var pair in inherited.definitions)
-                definitions[pair.Key] = pair.Value;
-        var frozen = same ? new Dictionary<long, string>(previous.moveDefinitions) : new Dictionary<long, string>();
-        if (inherited != null) foreach (var pair in inherited.moveDefinitions) if (!frozen.ContainsKey(pair.Key)) frozen.Add(pair.Key, pair.Value);
-        var transforms = same ? new HashSet<long>(previous.neutralTransforms) : new HashSet<long>();
-        if (inherited != null) transforms.UnionWith(inherited.neutralTransforms);
-        var plays = facts.OfType<CardPlayedFact>().Where(f => f.ControllerId == player.Id).ToLookup(f => f.EntityId);
-        var playCounts = new Dictionary<int, int>();
-        CardPlayedFact currentPlay = null;
-        var deckMoves = facts.OfType<ResidenceChangedFact>().Where(f => f.ControllerId == player.Id && f.Zone == EngineZone.DECK).ToLookup(f => f.EntityId);
-        var hand = facts.OfType<HandEnteredFact>().Where(f => f.ControllerId == player.Id).ToLookup(f => f.EntityId);
-        void Remember(int id, string definition)
+        if (previous?.IsPrefixOf(game.HistoryFacts, player.Id) != true) previous = inherited;
+        // An explicit branch snapshot takes precedence over any sibling at the same boundary.
+        else if (inherited != null && (!inherited.observedGame.TryGetTarget(out var source) || !ReferenceEquals(source, game)))
+            inherited = null;
+        bool same = previous?.IsPrefixOf(game.HistoryFacts, player.Id) == true;
+        var packets = same ? previous.TakeCursor(game) : null;
+        var prefix = same ? previous.index : null;
+        var facts = prefix?.Count == game.HistoryFacts.Count ? prefix
+            : new FactIndex(game.HistoryFacts, player.Id, prefix, ref packets);
+        // Published snapshots are immutable. Most actions change only one of these maps,
+        // and an exact sibling can share the entire prefix without sharing its cursor.
+        var shared = same ? previous : null;
+        var definitions = shared?.definitions ?? new Dictionary<int, string>();
+        var frozen = shared?.moveDefinitions ?? new Dictionary<long, string>();
+        var transforms = shared?.neutralTransforms ?? new HashSet<long>();
+        void Define(int id, string name)
         {
-            if (string.IsNullOrEmpty(definition)) return;
-            definitions[id] = definition;
+            if (definitions.TryGetValue(id, out var known) && known == name) return;
+            if (definitions == shared?.definitions) definitions = new Dictionary<int, string>(definitions);
+            definitions[id] = name;
         }
+        bool Freeze(long sequence, string name)
+        {
+            if (frozen.ContainsKey(sequence)) return false;
+            if (frozen == shared?.moveDefinitions) frozen = new Dictionary<long, string>(frozen);
+            frozen.Add(sequence, name);
+            return true;
+        }
+        void Transform(long sequence)
+        {
+            if (transforms.Contains(sequence)) return;
+            if (transforms == shared?.neutralTransforms) transforms = new HashSet<long>(transforms);
+            transforms.Add(sequence);
+        }
+        if (inherited != null && inherited != shared)
+        {
+            foreach (var pair in inherited.definitions) Define(pair.Key, pair.Value);
+            foreach (var pair in inherited.moveDefinitions) Freeze(pair.Key, pair.Value);
+            foreach (long sequence in inherited.neutralTransforms) Transform(sequence);
+        }
+        packets ??= new PacketCursor();
+        var playCounts = packets.PlayCounts;
+        var currentPlay = packets.CurrentPlay;
         // SHOW precedes HAND for generated cards. Read the frozen definition only once admission makes it visible.
-        var snapshots = new Dictionary<int, PowerHistoryEntity>();
-        var visibleSnapshots = new HashSet<int>();
-        var zones = new Dictionary<int, int>();
-        var arrivals = new Dictionary<int, int>();
-        var deckArrivals = new Dictionary<int, int>();
-        var revealedArrivals = new Dictionary<int, long>();
-        var tentativeArrivals = new HashSet<long>();
+        var snapshots = packets.SnapshotNames;
+        var visibleSnapshots = packets.Visible;
+        var zones = packets.Zones;
+        var arrivals = packets.Arrivals;
+        var deckArrivals = packets.DeckArrivals;
+        var revealedArrivals = packets.RevealedArrivals;
+        HashSet<long> tentativeArrivals = null;
         void ObserveDeck(int id, bool entered, bool visible)
         {
             int index = deckArrivals.TryGetValue(id, out int count) ? count : 0;
             if (!entered) index = Math.Max(0, index - 1);
-            var arrival = deckMoves[id].Where(f => f.Entered).Skip(index).FirstOrDefault();
-            if (arrival != null && visible && snapshots.TryGetValue(id, out var snapshot) && !string.IsNullOrEmpty(snapshot.Name))
+            var arrival = facts.Nth<ResidenceChangedFact>(id, index, packets, entered: true);
+            if (arrival != null && visible && snapshots.TryGetValue(id, out var name) && !string.IsNullOrEmpty(name))
             {
                 if (!entered) revealedArrivals[id] = arrival.Sequence;
-                if (!frozen.ContainsKey(arrival.Sequence))
-                {
-                    frozen.Add(arrival.Sequence, snapshot.Name);
-                    if (!entered) tentativeArrivals.Add(arrival.Sequence);
-                }
-                Remember(id, snapshot.Name);
+                if (Freeze(arrival.Sequence, name) && !entered)
+                    (tentativeArrivals ??= new HashSet<long>()).Add(arrival.Sequence);
+                packets.Definitions[id] = name;
             }
             if (entered) { deckArrivals[id] = index + 1; visibleSnapshots.Remove(id); }
         }
         void ObserveHand(int id, bool entered)
         {
-            if (!snapshots.TryGetValue(id, out var snapshot)) return;
+            if (!snapshots.TryGetValue(id, out var name)) return;
             int index = arrivals.TryGetValue(id, out int count) ? count : 0;
             if (!entered) index = Math.Max(0, index - 1);
-            var arrival = hand[id].Skip(index).FirstOrDefault();
+            var arrival = facts.Nth<HandEnteredFact>(id, index, packets);
             if (arrival == null) return;
-            Remember(id, snapshot.Name);
+            if (!string.IsNullOrEmpty(name)) packets.Definitions[id] = name;
             visibleSnapshots.Add(id);
             if (entered)
             {
-                var departure = deckMoves[id].LastOrDefault(f => !f.Entered && f.Sequence < arrival.Sequence);
-                if (departure != null && !string.IsNullOrEmpty(snapshot.Name) && !frozen.ContainsKey(departure.Sequence))
-                    frozen.Add(departure.Sequence, snapshot.Name);
+                var departure = facts.DepartureBefore(id, arrival.Sequence);
+                if (departure != null && !string.IsNullOrEmpty(name)) Freeze(departure.Sequence, name);
             }
             if (entered) arrivals[id] = index + 1;
         }
-        foreach (var entry in game.PowerHistory?.Full ?? Enumerable.Empty<IPowerHistoryEntry>())
+        for (int i = packets.Count; i < packetCount; ++i)
         {
+            var entry = log[i];
             if (entry is PowerHistoryBlockStart block)
             {
                 // An automatic play (Fyrakk's casts, autoplay) is not one of the deck's card plays.
                 if (block.BlockType == BlockType.PLAY && !(block is PowerHistoryEffectPlayStart))
                 {
                     int index = playCounts.TryGetValue(block.Source, out int count) ? count : 0;
-                    currentPlay = plays[block.Source].Skip(index).FirstOrDefault();
+                    currentPlay = facts.Nth<CardPlayedFact>(block.Source, index, packets);
                     playCounts[block.Source] = index + 1;
                 }
                 // dbf 116495 is EDR_873, Envoy of the Glade: its Battlecry turns the Neutral cards in its player's deck
@@ -136,23 +318,20 @@ internal sealed class OwnDeckLedger
                 // for this dbf.
                 // Observe activation, not CHANGE_ENTITY targets/definitions or an unsuccessful play.
                 if (block.BlockType == BlockType.POWER && currentPlay != null && block.Source == currentPlay.EntityId
-                    && currentPlay.DefinitionKnown && currentPlay.DbfId == 116495) transforms.Add(currentPlay.Sequence);
+                    && currentPlay.DefinitionKnown && currentPlay.DbfId == 116495) Transform(currentPlay.Sequence);
             }
             var snapshot = (entry as PowerHistoryShowEntity)?.Entity ?? (entry as PowerHistoryFullEntity)?.Entity
                 ?? (entry as PowerHistoryChangeEntity)?.Entity;
-            if (entry is PowerHistoryChangeEntity transformed && snapshots.TryGetValue(transformed.Entity.Id, out var priorSnapshot))
-            {
-                snapshot = new PowerHistoryEntity { Id = transformed.Entity.Id, Name = transformed.CardId,
-                    Tags = new Dictionary<GameTag, int>(priorSnapshot.Tags) };
-                foreach (var tag in transformed.Entity.Tags) snapshot.Tags[tag.Key] = tag.Value;
-                if (zones.TryGetValue(snapshot.Id, out int currentZone)) snapshot.Tags[GameTag.ZONE] = currentZone;
-            }
             if (snapshot != null)
             {
-                if (!snapshot.Tags.TryGetValue(GameTag.CONTROLLER, out int controller) || controller != player.PlayerId)
+                // CHANGE_ENTITY inherits the previous owner and live zone. No mutable packet
+                // tag dictionary needs to outlive this pass through the presentation log.
+                bool changed = entry is PowerHistoryChangeEntity && snapshots.ContainsKey(snapshot.Id);
+                if (snapshot.Tags.TryGetValue(GameTag.CONTROLLER, out int controller)
+                    ? controller != player.PlayerId : !changed)
                 { snapshots.Remove(snapshot.Id); zones.Remove(snapshot.Id); visibleSnapshots.Remove(snapshot.Id); continue; }
-                snapshots[snapshot.Id] = snapshot;
-                if (snapshot.Tags.TryGetValue(GameTag.ZONE, out int zone))
+                snapshots[snapshot.Id] = changed ? ((PowerHistoryChangeEntity)entry).CardId : snapshot.Name;
+                if (changed && zones.TryGetValue(snapshot.Id, out int zone) || snapshot.Tags.TryGetValue(GameTag.ZONE, out zone))
                 {
                     if (zone == (int)EngineZone.HAND) ObserveHand(snapshot.Id, !zones.TryGetValue(snapshot.Id, out int old) || old != zone);
                     if (zone == (int)EngineZone.DECK)
@@ -171,13 +350,13 @@ internal sealed class OwnDeckLedger
                     if (zones.TryGetValue(change.EntityId, out int origin) && origin == (int)EngineZone.DECK
                         && (change.Value == (int)EngineZone.GRAVEYARD || change.Value == (int)EngineZone.REMOVEDFROMGAME))
                     {
-                        var departure = deckMoves[change.EntityId].Where(f => !f.Entered)
-                            .Skip(Math.Max(0, (deckArrivals.TryGetValue(change.EntityId, out int count) ? count : 0) - 1)).FirstOrDefault();
+                        deckArrivals.TryGetValue(change.EntityId, out int count);
+                        var departure = facts.Nth<ResidenceChangedFact>(change.EntityId, Math.Max(0, count - 1), packets);
                         // The public SHOW immediately before this exit describes the burn, not its old insertion.
                         if (departure != null && revealedArrivals.TryGetValue(change.EntityId, out long arrival))
                         {
-                            if (tentativeArrivals.Remove(arrival)) frozen.Remove(arrival);
-                            if (!frozen.ContainsKey(departure.Sequence)) frozen.Add(departure.Sequence, snapshots[change.EntityId].Name);
+                            if (tentativeArrivals?.Remove(arrival) == true) frozen.Remove(arrival);
+                            Freeze(departure.Sequence, snapshots[change.EntityId]);
                         }
                     }
                     if (change.Value == (int)EngineZone.HAND && (!zones.TryGetValue(change.EntityId, out int old) || old != change.Value))
@@ -188,32 +367,45 @@ internal sealed class OwnDeckLedger
                 }
             }
         }
-        foreach (var fact in facts.OfType<HistoryCardFact>().Where(f => f.ControllerId == player.Id && f.DefinitionKnown))
-            Remember(fact.EntityId, Cards.FromAssetId(fact.DbfId).Id);
-        // Snapshot-only callers can recover visible cards; absent observations stay unknown.
-        foreach (var actor in player.HandZone.Concat(player.BoardZone.Slots).Concat(player.GraveyardZone))
-            Remember(actor.Id, actor.Card.Id);
-        foreach (int id in player.Choice?.Choices ?? new List<int>())
+        packets.Count = packetCount;
+        packets.Last = packetCount > 0 ? log[packetCount - 1] : null;
+        packets.CurrentPlay = currentPlay;
+        // Match legacy overwrite order even after an actor leaves a visible zone.
+        foreach (var pair in packets.Definitions) Define(pair.Key, pair.Value);
+        foreach (var pair in facts.PublicDefinitions) Define(pair.Key, pair.Value);
+        void Remember(int id, string definition)
         {
-            var offer = game.IdEntityDic[id];
-            Remember(id, offer.Card.Id);
-            int bound = offer[SabberStoneCore.Actions.DiscoverRealRules.BoundEntity];
-            if (bound != 0) Remember(bound, offer.Card.Id);
+            if (!string.IsNullOrEmpty(definition)) Define(id, definition);
         }
+        foreach (var actor in player.HandZone) Remember(actor.Id, actor.Card.Id);
+        foreach (var actor in player.BoardZone.Slots) Remember(actor.Id, actor.Card.Id);
+        foreach (var actor in player.GraveyardZone) Remember(actor.Id, actor.Card.Id);
+        if (player.Choice?.Choices != null)
+            foreach (int id in player.Choice.Choices)
+            {
+                var offer = game.IdEntityDic[id];
+                Remember(id, offer.Card.Id);
+                int bound = offer[SabberStoneCore.Actions.DiscoverRealRules.BoundEntity];
+                if (bound != 0) Remember(bound, offer.Card.Id);
+            }
         // Offers can be shuffled without a HAND packet. Freeze the last observation before that move,
         // so a later draw/transform cannot rewrite the insertion either.
         if (same && previous.last != null)
         {
-            var residences = facts.OfType<ResidenceChangedFact>().ToLookup(f => f.EntityId);
-            foreach (var move in deckMoves.SelectMany(group => group).Where(f => f.Entered && f.Sequence > previous.last.Sequence))
+            for (int i = previous.index.Timeline.Count; i < facts.Timeline.Count; ++i)
             {
-                var origin = residences[move.EntityId].LastOrDefault(f => f.Sequence < move.Sequence);
+                if (!(facts.Timeline[i] is ResidenceChangedFact move) || !move.Entered) continue;
+                var origin = facts.Adjacent<ResidenceChangedFact>(move.EntityId, move.Sequence);
                 if (!frozen.ContainsKey(move.Sequence) && (origin == null || origin.ControllerId == player.Id)
-                    && previous.definitions.TryGetValue(move.EntityId, out string definition)) frozen.Add(move.Sequence, definition);
+                    && previous.definitions.TryGetValue(move.EntityId, out string definition)) Freeze(move.Sequence, definition);
             }
         }
-        var result = new OwnDeckLedger(game, player, first, last, definitions, frozen, transforms);
-        if (remembered != null) lock (remembered) remembered[player.Id] = result;
+        var result = new OwnDeckLedger(game, player, first, last, definitions, frozen, transforms, facts, packets, same ? previous.fairStart : null);
+        if (remembered != null)
+            lock (remembered)
+                if (!remembered.TryGetValue(player.Id, out var prior) ||
+                    prior.observedGame.TryGetTarget(out var priorGame) && ReferenceEquals(priorGame, game))
+                    remembered[player.Id] = result;
         return result;
     }
 
@@ -226,78 +418,109 @@ internal sealed class OwnDeckLedger
 
     internal PreparedDeckSample Prepare(EngineGame game, EngineController player)
     {
-        var initialBag = player.DeckCards.Select(c => new Slot(string.IsNullOrEmpty(c.Id) ? null : c.Id, true)).ToArray();
-        var facts = game.HistoryFacts.Records;
-        var operations = new List<HistoryFact>();
-        var moved = new HashSet<int>();
-        long openingEnd = long.MaxValue;
+        var prefix = IsPrefixOf(game.HistoryFacts, player.Id) ? index : null;
+        PacketCursor unused = null;
+        var facts = prefix?.Count == game.HistoryFacts.Count ? prefix
+            : new FactIndex(game.HistoryFacts, player.Id, prefix, ref unused);
+        var initialBag = fairStart?.Cards ?? new Slot[player.DeckCards.Count];
         int initial = player.DeckCards.Count;
-        foreach (var fact in facts)
+        int hoggers = 0;
+        for (int i = 0; i < initial; ++i)
         {
-            if (fact is ResidenceChangedFact move && move.ControllerId == player.Id && move.Zone == EngineZone.DECK)
-            {
-                if (move.Entered && move.Turn == 0 && initial > 0) { initial--; continue; }
-                operations.Add(move);
-                moved.Add(move.EntityId);
-            }
-            else if (fact is CardPlayedFact && neutralTransforms.Contains(fact.Sequence)) operations.Add(fact);
-            else if (fact is TurnStartedFact && openingEnd == long.MaxValue) openingEnd = fact.Sequence;
+            string id = player.DeckCards[i].Id;
+            if (fairStart == null) initialBag[i] = new Slot(string.IsNullOrEmpty(id) ? null : id, true);
+            if (id == "JAIL_384") ++hoggers;
         }
-        var residences = moved.Count == 0 ? null : facts.OfType<ResidenceChangedFact>().Where(f => moved.Contains(f.EntityId)).ToLookup(f => f.EntityId);
-        var publicCards = moved.Count == 0 ? null : facts.OfType<HistoryCardFact>()
-            .Where(f => f.ControllerId == player.Id && f.DefinitionKnown && moved.Contains(f.EntityId)).ToLookup(f => f.EntityId);
+
         // Hogger's declared copies are known from the decklist, including originals already drawn at game start.
-        var copies = player.DeckCards.Where(c => c.Id == "JAIL_384").SelectMany(_ =>
-            player.DeckCards.Where(c => c.Id != "JAIL_384" && c[GameTag.ELITE] == 1)).Select(c => c.Id).OrderBy(id => id, StringComparer.Ordinal).ToArray();
-        var startCopies = copies.Length == 0 ? null : new HashSet<long>(operations.OfType<ResidenceChangedFact>()
-            .Where(f => f.Entered && f.Sequence < openingEnd).Reverse().Take(copies.Length).Select(f => f.Sequence));
-        int copy = 0;
-        var prepared = new List<DeckOperation>(operations.Count);
-        // The owner sees whether its own observed cards were created; unobserved cards never read an origin.
-        bool Original(int entity) => game.HistoryFacts.Query.KnownOrigin(entity, player.Id) == true;
-        foreach (var operation in operations)
+        List<string> copies = null;
+        if (hoggers > 0)
         {
+            copies = new List<string>();
+            foreach (var card in player.DeckCards)
+                if (card.Id != "JAIL_384" && card[GameTag.ELITE] == 1)
+                    for (int i = 0; i < hoggers; ++i) copies.Add(card.Id);
+            copies.Sort(StringComparer.Ordinal);
+        }
+        int beforeOpening = 0, count = 0;
+        bool opening = true;
+        var operations = facts.Timeline;
+        int start = 0;
+        while (start < operations.Count && operations[start].Sequence <= (fairStart?.Sequence ?? 0)) ++start;
+        for (int i = start; i < operations.Count; ++i)
+        {
+            var operation = operations[i];
+            if (operation is TurnStartedFact) { opening = false; continue; }
+            if (operation is CardPlayedFact && !neutralTransforms.Contains(operation.Sequence)) continue;
+            if (operation is ResidenceChangedFact move && move.Entered)
+            {
+                if (move.Turn == 0 && initial > 0) { --initial; continue; }
+                if (opening) ++beforeOpening;
+            }
+            ++count;
+        }
+        int copy = 0, written = 0;
+        var prepared = new DeckOperation[count];
+        initial = player.DeckCards.Count;
+        // The owner sees whether its own observed cards were created; unobserved cards never read an origin.
+        var query = game.HistoryFacts.Query;
+        bool Original(int entity) => query.KnownOrigin(entity, player.Id) == true;
+        bool InGraveyard(int id)
+        {
+            foreach (var card in player.GraveyardZone) if (card.Id == id) return true;
+            return false;
+        }
+        for (int i = start; i < operations.Count; ++i)
+        {
+            var operation = operations[i];
+            if (operation is TurnStartedFact) continue;
             if (operation is CardPlayedFact)
             {
                 // Envoy's public battlecry changes neutral slots, but never reveals their replacement identities.
-                prepared.Add(new DeckOperation(DeckOperationKind.Transform, default, false));
+                if (neutralTransforms.Contains(operation.Sequence))
+                    prepared[written++] = new DeckOperation(DeckOperationKind.Transform, default, false);
                 continue;
             }
             var move = (ResidenceChangedFact)operation;
             if (move.Entered)
             {
+                if (move.Turn == 0 && initial > 0) { --initial; continue; }
                 Slot slot;
-                if (startCopies?.Contains(move.Sequence) == true) slot = new Slot(copies[copy++], Original(move.EntityId));
+                if (beforeOpening > 0 && beforeOpening <= (copies?.Count ?? 0))
+                    slot = new Slot(copies[copy++], Original(move.EntityId));
                 else
                 {
-                    var previousResidence = residences[move.EntityId].LastOrDefault(f => f.Sequence < move.Sequence);
-                    var previousAppearance = publicCards[move.EntityId].LastOrDefault(f => f.Sequence < move.Sequence);
+                    var previousResidence = facts.Adjacent<ResidenceChangedFact>(move.EntityId, move.Sequence);
+                    var previousAppearance = facts.Adjacent<HistoryCardFact>(move.EntityId, move.Sequence);
                     bool hiddenSource = previousResidence != null && previousResidence.ControllerId != player.Id
                         && (previousAppearance == null || previousAppearance.Sequence < previousResidence.Sequence);
                     string definition = moveDefinitions.TryGetValue(move.Sequence, out string addition) ? addition
                         : !hiddenSource && previousAppearance != null ? Cards.FromAssetId(previousAppearance.DbfId).Id : null;
                     slot = new Slot(definition, definition != null && Original(move.EntityId));
                 }
-                prepared.Add(new DeckOperation(DeckOperationKind.Add, slot, false));
+                if (beforeOpening > 0) --beforeOpening;
+                prepared[written++] = new DeckOperation(DeckOperationKind.Add, slot, false);
                 continue;
             }
-            var destination = residences[move.EntityId].FirstOrDefault(f => f.Sequence > move.Sequence);
-            var appearance = publicCards[move.EntityId].FirstOrDefault(f => f.Sequence > move.Sequence);
+            var destination = facts.Adjacent<ResidenceChangedFact>(move.EntityId, move.Sequence, after: true);
+            var appearance = facts.Adjacent<HistoryCardFact>(move.EntityId, move.Sequence, after: true);
             // A later return from an opponent's private zone cannot identify an earlier secret removal.
             bool observed = destination != null && destination.Entered && destination.Zone == EngineZone.HAND && destination.ControllerId == player.Id
                 || appearance != null && (destination == null || appearance.Sequence < destination.Sequence)
-                || destination == null && player.GraveyardZone.Any(c => c.Id == move.EntityId);
+                || destination == null && InGraveyard(move.EntityId);
             string departure = moveDefinitions.TryGetValue(move.Sequence, out string frozenDeparture) ? frozenDeparture
                 : appearance != null && (destination == null || appearance.Sequence < destination.Sequence) ? Cards.FromAssetId(appearance.DbfId).Id : null;
+            if (fairStart != null && observed && departure == null && move.EntityId != 0)
+                definitions.TryGetValue(move.EntityId, out departure);
             bool departed = departure != null && Original(move.EntityId);
             bool known = (observed || moveDefinitions.ContainsKey(move.Sequence)) && departure != null;
             bool retained = game.IdEntityDic.TryGetValue(move.EntityId, out var actor)
                 && actor.Zone == player.SetasideZone && SabberStoneCore.Actions.PayloadRules.IsStored(actor);
-            prepared.Add(new DeckOperation(DeckOperationKind.Remove, new Slot(known ? departure : null, departed), retained));
+            prepared[written++] = new DeckOperation(DeckOperationKind.Remove, new Slot(known ? departure : null, departed), retained);
         }
         var druidPool = neutralTransforms.Count == 0 ? null : OfflineCardPools.Candidates(game, player.BaseClass,
             new OfflinePoolFilter(classMode: PoolClassMode.Exact, exactClass: CardClass.DRUID), 116495);
-        return new PreparedDeckSample(initialBag, prepared.ToArray(), player.DeckZone.Count, druidPool);
+        return new PreparedDeckSample(initialBag, prepared, player.DeckZone.Count, druidPool);
     }
 
     internal enum DeckOperationKind { Add, Remove, Transform }

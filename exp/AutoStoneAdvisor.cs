@@ -401,6 +401,12 @@ internal static partial class TurnValueExperiment
         bool darkGift = string.Equals(req.ChoiceSource, "EDR_102t", StringComparison.OrdinalIgnoreCase);
         bool archaedas = string.Equals(req.ChoiceSource, "BE_055", StringComparison.OrdinalIgnoreCase);
         bool isTargetChoice = string.Equals(req.ChoiceType, "TARGET", StringComparison.OrdinalIgnoreCase);
+        bool assemble = !isTargetChoice && options.Length > 1 && req.AssembleTarget != null &&
+            string.Equals(req.ChoiceLayout, "ASSEMBLE", StringComparison.OrdinalIgnoreCase);
+        bool bashana = !isTargetChoice && options.Length > 1 &&
+            string.Equals(req.ChoiceSource, "MEND_046", StringComparison.OrdinalIgnoreCase);
+        bool composedChoice = assemble || bashana;
+        var warnings = new List<string>();
         bool isRewind = !isTargetChoice && options.Length >= 2 &&
             options.Any(o => o.CardId == "TIME_000ta") && options.Any(o => o.CardId == "TIME_000tb");
         var played = req.OppPlayed ?? [];
@@ -717,35 +723,41 @@ internal static partial class TurnValueExperiment
         }
         else if (!isTargetChoice && options.Length > 1)
         {
+            var results = new LiveHandCardDto[options.Length];
             for (int i = 0; i < options.Length; i++)
             {
                 try
                 {
-                    var snapshot = BuildPostChoiceRequest(req, options[i], darkGift);
-                    var game = BuildLiveSnapshot(snapshot, meta, [], out _);
-                    int slot = Array.FindIndex(snapshot.OwnHand, c => c.EntityId == options[i].EntityId);
-                    if (slot >= 0 && snapshot.OwnHand.Length > req.OwnHand.Length)
-                    {
-                        int sourceId = game.Player1.HandZone.Last().Id;
-                        playable[i] = game.Player1.Options().Any(t => t.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
-                            t.Source?.Id == sourceId);
-                    }
+                    var result = results[i] = assemble ? BuildAssembleChoiceCard(req.AssembleTarget, options[i]) :
+                        bashana ? BuildBashanaChoiceCard(options[i]) : options[i];
+                    var snapshot = BuildPostChoiceRequest(req, result, isDarkGiftDiscover: !composedChoice && darkGift,
+                        assembleTargetEntityId: assemble ? req.AssembleTarget.EntityId : null);
+                    var ids = new Dictionary<int, int>();
+                    var game = BuildLiveSnapshot(snapshot, meta, composedChoice ? warnings : [], out _, ids);
+                    playable[i] = game.Player1.Options().Any(t => t.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
+                        t.Source != null && ids.TryGetValue(t.Source.Id, out int liveId) && liveId == result.EntityId);
                     slots[i] = AddSample(game, snapshot, true, i, out lethal[i]);
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException) { playable[i] = false; slots[i] = Fallback(i); }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    if (composedChoice) warnings.Add($"Choice {options[i].EntityId}: {ex.Message}");
+                    playable[i] = false;
+                    slots[i] = Fallback(i);
+                }
             }
             var values = OptionValues();
             bool allTied = values.Max() - values.Min() < 0.05;
-            if (allTied || darkGift || playable.Any(p => !p))
+            bool alwaysProbe = darkGift || composedChoice;
+            if (allTied || alwaysProbe || playable.Any(p => !p))
             {
                 var probes = new List<(int Option, int Sample)>();
                 for (int i = 0; i < options.Length; i++)
                 {
-                    if (!allTied && !darkGift && playable[i]) continue;
+                    if (results[i] == null || (!allTied && !alwaysProbe && playable[i])) continue;
                     try
                     {
-                        var snapshot = BuildChoiceProbeRequest(req, options[i]);
-                        var game = BuildLiveSnapshot(snapshot, meta, [], out _);
+                        var snapshot = BuildChoiceProbeRequest(req, results[i], darkGiftAlreadyApplied: assemble);
+                        var game = BuildLiveSnapshot(snapshot, meta, composedChoice ? warnings : [], out _);
                         int sourceId = game.Player1.HandZone.FirstOrDefault()?.Id ?? 0;
                         var plays = game.Player1.Options().Where(t => t.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
                             t.Source?.Id == sourceId).Select(BotAction.From).ToArray();
@@ -761,11 +773,17 @@ internal static partial class TurnValueExperiment
                                 });
                                 if (after != null) probes.Add((i, AddSample(after, snapshot, false, i, out _)));
                             }
-                            catch (Exception ex) when (ex is not OutOfMemoryException) { continue; }
+                            catch (Exception ex) when (ex is not OutOfMemoryException)
+                            {
+                                if (composedChoice) warnings.Add($"Choice {options[i].EntityId} play probe: {ex.Message}");
+                            }
                         }
                         if (!probes.Any(p => p.Option == i)) probes.Add((i, AddSample(game, snapshot, false, i, out _)));
                     }
-                    catch (Exception ex) when (ex is not OutOfMemoryException) { continue; }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        if (composedChoice) warnings.Add($"Choice {options[i].EntityId} probe: {ex.Message}");
+                    }
                 }
                 var probeValues = Evaluate();
                 for (int i = 0; i < options.Length; i++)
@@ -774,7 +792,7 @@ internal static partial class TurnValueExperiment
                         .DefaultIfEmpty(values[i]).Max();
                     if (darkGift && string.Equals(options[i].DarkGiftCardId, "EDR_100t8", StringComparison.OrdinalIgnoreCase))
                         bonus -= 0.055;
-                    scores[i] = allTied ? bonus : darkGift || !playable[i] ? 0.35 * values[i] + 0.65 * bonus : values[i];
+                    scores[i] = allTied ? bonus : alwaysProbe || !playable[i] ? 0.35 * values[i] + 0.65 * bonus : values[i];
                 }
             }
             else scores = Array.ConvertAll(values, v => (double)v);
@@ -787,6 +805,7 @@ internal static partial class TurnValueExperiment
         return new
         {
             ok = true, type = "choose", model = label, source = req.ChoiceSource ?? "", elapsedMs = sw.ElapsedMilliseconds,
+            warnings = warnings.Distinct().ToArray(),
             winProb = Math.Round(topProb, 4),
             options = ordered.Select((i, rank) => new
             {
@@ -795,6 +814,37 @@ internal static partial class TurnValueExperiment
                 winProb = Math.Round(Prob(i), 4), winrateDelta = Math.Round(Prob(i) - topProb, 4),
                 lethal = lethal[i], recommended = rank == 0
             }).ToArray()
+        };
+    }
+
+    private static LiveHandCardDto BuildAssembleChoiceCard(LiveHandCardDto target, LiveHandCardDto option)
+    {
+        var donor = TryCard(option.CardId);
+        if (donor == null || donor.AssetId <= 0)
+            throw new ArgumentException($"Unknown Assemble donor {option.CardId}.");
+        int slot = option.AssembleSlot?.Trim().ToLowerInvariant() switch
+        {
+            "first" => 1,
+            "second" => 2,
+            _ => throw new ArgumentException($"Invalid Assemble slot '{option.AssembleSlot}'.")
+        };
+        var result = target.Copy();
+        result.EntityId = option.EntityId;
+        // The retail parser omits CardType on the Assemble target.
+        result.CardType = "MINION";
+        result.AssembleFirstHalfDbfId = slot == 1 ? donor.AssetId : 0;
+        result.AssembleSecondHalfDbfId = slot == 2 ? donor.AssetId : 0;
+        return result;
+    }
+
+    private static LiveHandCardDto BuildBashanaChoiceCard(LiveHandCardDto option)
+    {
+        if (TryCard(option.CardId) is not { Implemented: true, Type: CardType.SPELL } spell)
+            throw new ArgumentException($"Unknown Bashana spell {option.CardId}.");
+        return new LiveHandCardDto
+        {
+            EntityId = option.EntityId, CardId = "MEND_046t", CardType = "MINION",
+            Cost = 1, Attack = 2, Health = 2, StoredSpellCardId = spell.Id
         };
     }
 }

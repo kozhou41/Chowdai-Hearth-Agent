@@ -12,12 +12,33 @@ internal static partial class TurnValueExperiment
     private sealed class EndpointCardInterner
     {
         private static int nextEpoch;
-        internal readonly int Epoch = Interlocked.Increment(ref nextEpoch);
+        [ThreadStatic] private static EndpointCardInterner spare;
+        internal int Epoch { get; private set; }
         internal readonly int[] MaskedSlots = new int[20];
         private readonly Dictionary<byte[], int> content = new(new BytesComparer());
         private readonly Dictionary<byte[], int> tagContent = new(new BytesComparer());
         private readonly Dictionary<byte[], int> decks = new(new BytesComparer());
         private readonly Dictionary<int[], int> packedDecks = new(ReferenceEqualityComparer.Instance);
+
+        internal static EndpointCardInterner Rent()
+        {
+            var value = spare ?? new EndpointCardInterner();
+            spare = null;
+            // FairCard and FairTags survive turns and hold epoch-stamped IDs.
+            value.Epoch = Interlocked.Increment(ref nextEpoch);
+            return value;
+        }
+
+        internal void Release()
+        {
+            if (!FairBotState.FastPath || content.Count > 1024) return;
+            content.Clear();
+            tagContent.Clear();
+            decks.Clear();
+            packedDecks.Clear();
+            Array.Clear(MaskedSlots);
+            spare = this;
+        }
 
         internal int Intern(ReadOnlySpan<byte> bytes) => Intern(content, bytes);
         internal int InternTags(ReadOnlySpan<byte> bytes) => Intern(tagContent, bytes);
@@ -61,6 +82,10 @@ internal static partial class TurnValueExperiment
         private byte[] compact = new byte[4096];
         private int length;
         private FairCard[] sorted = new FairCard[16];
+        private readonly List<string> deckKeys = [];
+        private readonly List<int> rewardKeys = [];
+        private readonly List<(int Host, int Card, int Creator)> effects = [];
+        private readonly SabberStoneCore.Model.Entities.Controller.OptionBuffer options = new();
         private EndpointCardInterner cards;
 
         internal static AutoEndpointKey Encode(FairBotState state, int world, EndpointCardInterner cards = null)
@@ -75,7 +100,12 @@ internal static partial class TurnValueExperiment
                 return new AutoEndpointKey(cards == null ? writer.buffer.AsSpan(0, writer.length).ToArray()
                     : writer.PackWords(), world);
             }
-            finally { writer.cards = null; reusable = writer; }
+            finally
+            {
+                if (writer.options.Count != 0 || FairBotState.FastPath) writer.options.Release();
+                writer.cards = null;
+                reusable = writer;
+            }
         }
 
         private byte[] PackWords()
@@ -141,11 +171,24 @@ internal static partial class TurnValueExperiment
                 else
                 {
                     int deckStart = length;
-                    foreach (var pair in state.OwnDeckKnowledgeIsSorted ? deck :
-                        (IEnumerable<KeyValuePair<string, int>>)deck.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+                    if (state.OwnDeckKnowledgeIsSorted)
                     {
-                        Int(SabberStoneCore.Model.Card.InternCardId(pair.Key));
-                        Int(pair.Value);
+                        foreach (var pair in deck)
+                        {
+                            Int(SabberStoneCore.Model.Card.InternCardId(pair.Key));
+                            Int(pair.Value);
+                        }
+                    }
+                    else
+                    {
+                        deckKeys.Clear();
+                        deckKeys.AddRange(deck.Keys);
+                        deckKeys.Sort(StringComparer.Ordinal);
+                        foreach (string key in deckKeys)
+                        {
+                            Int(SabberStoneCore.Model.Card.InternCardId(key));
+                            Int(deck[key]);
+                        }
                     }
                     if (cards != null)
                     {
@@ -155,7 +198,16 @@ internal static partial class TurnValueExperiment
                     }
                 }
             }
-            String(state.OwnVisibleEffectsKey());
+            if (FairBotState.FastPath)
+            {
+                state.CollectOwnVisibleEffects(effects);
+                Int(effects.Count);
+                foreach (var effect in effects)
+                {
+                    Int(effect.Host); Int(effect.Card); Int(effect.Creator);
+                }
+            }
+            else String(state.OwnVisibleEffectsKey());
             if (state.RewindKeep is { } rewind)
             {
                 Int(1);
@@ -171,7 +223,8 @@ internal static partial class TurnValueExperiment
             }
             else if (state.CanExpand)
             {
-                var tasks = state.FingerprintGame.CurrentPlayer.Options();
+                var player = state.FingerprintGame.CurrentPlayer;
+                var tasks = FairBotState.FastPath ? player.OptionsInto(options) : player.Options();
                 tasks.Sort(CompareActions);
                 Int(tasks.Count);
                 foreach (var action in tasks)
@@ -234,11 +287,16 @@ internal static partial class TurnValueExperiment
             foreach (string reward in player.PendingQuestRewards) String(reward);
             Int(player.OpaqueQuestRewards.Count);
             if (player.OpaqueQuestRewards.Count != 0)
-                foreach (var reward in player.OpaqueQuestRewards.OrderBy(pair => pair.Key))
+            {
+                rewardKeys.Clear();
+                rewardKeys.AddRange(player.OpaqueQuestRewards.Keys);
+                rewardKeys.Sort();
+                foreach (int id in rewardKeys)
                 {
-                    Int(reward.Key);
-                    String(reward.Value);
+                    Int(id);
+                    String(player.OpaqueQuestRewards[id]);
                 }
+            }
             sorted[0] = player.Hero;
             sorted[1] = player.HeroPower;
             sorted[2] = player.Weapon;

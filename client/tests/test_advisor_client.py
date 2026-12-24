@@ -1058,6 +1058,91 @@ class AdvisorClientTests(unittest.TestCase):
                 self.assertFalse(tracker.pending_choice["discover_layout"])
                 self.assertIsNone(tracker.advisor_request())
 
+    def test_rewind_reused_choice_entities_keep_updated_card_ids(self):
+        tracker = self.tracker
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        for body in (
+            "FULL_ENTITY - Creating ID=102 CardID=TLC_102",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "FULL_ENTITY - Creating ID=103 CardID=BE_044",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "FULL_ENTITY - Updating [entityName=Choice id=102 zone=SETASIDE cardId=TLC_102 player=1] CardID=BE_859",
+            "FULL_ENTITY - Updating [entityName=Choice id=103 zone=SETASIDE cardId=BE_044 player=1] CardID=TLC_245",
+        ):
+            tracker.feed_line(power + body)
+        tracker.feed_line(choices + "id=55 Player=Local ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=102 zone=SETASIDE cardId=TLC_102 player=1]")
+        tracker.feed_line(choices + "Entities[1]=[id=103 zone=SETASIDE cardId=BE_044 player=1]")
+
+        expected = [(102, "BE_859"), (103, "TLC_245")]
+        self.assertEqual(expected, tracker.pending_choice["entities"])
+        request = tracker.advisor_request()
+        self.assertEqual("choose", request["type"])
+        self.assertEqual(expected, [(c["entityId"], c["cardId"]) for c in request["choiceOptions"]])
+
+        tracker.feed_line("GameState.SendChoices() - id=55")
+        tracker.feed_line(power + "TAG_CHANGE Entity=102 tag=ZONE value=HAND")
+        tracker.feed_line(power + "TAG_CHANGE Entity=102 tag=ZONE_POSITION value=3")
+        hand = tracker.build_advise_request()["ownHand"]
+        self.assertEqual("BE_859", next(c["cardId"] for c in hand if c["entityId"] == 102))
+
+    def test_choice_fills_card_id_for_hidden_entity(self):
+        tracker = self.tracker
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        tracker.feed_line(power + "FULL_ENTITY - Creating ID=102 CardID=")
+        tracker.feed_line(power + "tag=CONTROLLER value=1")
+        tracker.feed_line(power + "tag=ZONE value=SETASIDE")
+        self.assertEqual("", tracker.entities[102].card_id)
+        tracker.feed_line(choices + "id=55 Player=Local ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=102 zone=SETASIDE cardId=BE_859 player=1]")
+
+        self.assertEqual("BE_859", tracker.entities[102].card_id)
+        self.assertEqual([(102, "BE_859")], tracker.pending_choice["entities"])
+        request = tracker.advisor_request()
+        self.assertEqual("choose", request["type"])
+        self.assertEqual(["BE_859"], [c["cardId"] for c in request["choiceOptions"]])
+
+    def test_retail_assemble_inverse_mask_and_completed_body(self):
+        tracker = self.tracker
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+
+        def feed(*lines):
+            for line in lines:
+                tracker.feed_line(power + line)
+
+        feed("FULL_ENTITY - Creating ID=80 CardID=BE_044", "tag=ZONE value=PLAY",
+             "tag=CONTROLLER value=1", "FULL_ENTITY - Creating ID=81 CardID=BE_044t",
+             "tag=ZONE value=SETASIDE", "tag=CONTROLLER value=1", "tag=CARDTYPE value=MINION",
+             "tag=COST value=0", "tag=ATK value=3", "tag=HEALTH value=4",
+             "TAG_CHANGE Entity=80 tag=ASSEMBLE_TARGET value=81")
+        donors = ("CS2_182", "CS2_182", "EX1_096", "EX1_096")
+        tags = ("CRAFTABLE_SECOND_HALF_DBID", "4572", "4573", "CRAFTABLE_FIRST_HALF_DBID")
+        for eid, (card, tag) in enumerate(zip(donors, tags), start=101):
+            feed(f"FULL_ENTITY - Creating ID={eid} CardID={card}", "tag=ZONE value=SETASIDE",
+                 "tag=CONTROLLER value=1", f"TAG_CHANGE Entity={eid} tag={tag} value=1")
+        tracker.feed_line(choices + "id=55 Player=Local ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Source=[id=80 zone=PLAY cardId=BE_044 player=1]")
+        for i, card in enumerate(donors):
+            tracker.feed_line(choices + f"Entities[{i}]=[id={101 + i} zone=SETASIDE cardId={card} player=1]")
+        req = tracker.advisor_request()
+        self.assertEqual(("choose", "assemble", "BE_044t"),
+                         (req["type"], req["choiceLayout"], req["assembleBodyCardId"]))
+        self.assertEqual(dict(entityId=81, cardId="BE_044t", cost=0, attack=3, health=4), req["assembleTarget"])
+        self.assertEqual([(101, "left", "first"), (102, "left", "second"),
+                          (103, "right", "first"), (104, "right", "second")],
+                         [(opt["entityId"], opt["assembleSide"], opt["assembleSlot"]) for opt in req["choiceOptions"]])
+        feed("TAG_CHANGE Entity=81 tag=4572 value=129943",
+             "TAG_CHANGE Entity=81 tag=CRAFTABLE_SECOND_HALF_DBID value=129944")
+        for zone, collection in (("HAND", "ownHand"), ("PLAY", "ownBoard")):
+            feed(f"TAG_CHANGE Entity=81 tag=ZONE value={zone}")
+            body = next(c for c in tracker.build_advise_request()[collection] if c["entityId"] == 81)
+            self.assertEqual((129943, 129944), (body["assembleFirstHalfDbfId"], body["assembleSecondHalfDbfId"]))
+
     def test_live_composite_location_exports_modular_parts_and_updates_signature(self):
         power = "GameState.DebugPrintPower() - "
         for zone, controller, key in (("HAND", 1, "ownHand"), ("PLAY", 1, "ownBoard"), ("PLAY", 2, "enemyBoard")):
@@ -1216,6 +1301,20 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual(["灌注德"], mt.deck_names("WILD"))
         self.assertEqual(["拉夏防骑", "防战", "审判鱼人骑", "蛋战"], mt.deck_names("STANDARD"))
 
+    def test_deck_ids_deduplicate_renames_and_process_deletions(self):
+        tracker = MenuLogTracker()
+        for line in ("Deck Contents Received:", "### A", "# Deck ID: 11", "# Format: Standard",
+                     "### B", "# Deck ID: 22", "# Format: Wild",
+                     "Finished editing deck ### Renamed A", "# Deck ID: 11", "# Format: Standard"):
+            tracker.feed_decks_line(line)
+        self.assertEqual(["B", "Renamed A"], tracker.deck_names())
+        self.assertEqual(["Renamed A"], tracker.deck_names("STANDARD"))
+        tracker.feed_decks_line("Deleted Deck ### B")
+        tracker.feed_decks_line("# Deck ID: 22")
+        self.assertEqual(["Renamed A"], tracker.deck_names())
+        tracker.feed_decks_line("Deleted Deck ID: 11")
+        self.assertEqual([], tracker.deck_names())
+
     def test_profile_resolution_and_legacy_config_compatibility(self):
         legacy = {"deck_name": "防战", "model": MODEL, "blend": 0.6}
         self.assertEqual(["防战"], list_profiles(legacy))
@@ -1258,6 +1357,25 @@ class OverlayTests(unittest.TestCase):
         app.winrate_var, app.winrate_lbl = Mock(), Mock()
         return app
 
+    def test_assemble_advice_labels_duplicate_donors_by_entity(self):
+        app = self.make_app()
+        app._apply_spans = Mock()
+        req = dict(type="choose", choiceLayout="assemble", assembleBodyCardId="BE_044t",
+                   choiceOptions=[dict(entityId=101, assembleSide="left", assembleSlot="first"),
+                                  dict(entityId=102, assembleSide="left", assembleSlot="second")])
+        daemon = Mock()
+        daemon.request.return_value = dict(ok=True, type="choose", options=[
+            dict(entityId=102, cardId="CS2_182"), dict(entityId=101, cardId="CS2_182")])
+        app._run_request(req, app.req_seq, daemon)
+        _, status = app.ui_queue.get_nowait()
+        kind, response = app.ui_queue.get_nowait()
+        self.assertEqual("response", kind)
+        self.assertEqual(app.req_seq, status[0])
+        app._render_response(response)
+        spans = "".join(label for _, label in app._apply_spans.call_args.args[0])
+        self.assertLess(spans.index("[左下半]"), spans.index("[左上半]"))
+        daemon.request.assert_called_once_with(req)
+
     def test_live_dispatch_deduplicates_and_limits_turn_advice_to_local_turn(self):
         app = self.make_app()
         tracker = app.tracker
@@ -1270,6 +1388,29 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(1, app._submit_advice.call_count)
         self.assertIsNone(app.last_scheduled_sig)
         self.assertEqual(1, app.req_seq)
+
+    def test_live_dispatch_waits_for_discover_task_list_but_not_block_end(self):
+        app = self.make_app()
+        tracker = app.tracker
+        tracker.player_names["Local"] = 1
+        app._submit_advice = Mock()
+        tracker.feed_line("GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY")
+        app._request_current_advice()
+        app._submit_advice.assert_not_called()
+
+        tracker.feed_line("PowerProcessor.PrepareHistoryForCurrentTaskList() - m_currentTaskList=45")
+        choices = "GameState.DebugPrintEntityChoices() - "
+        tracker.feed_line(choices + "id=7 Player=Local TaskList=45 ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=70 zone=SETASIDE cardId=TEST_001 player=1]")
+        app._request_current_advice()
+        app._submit_advice.assert_not_called()
+
+        tracker.feed_line("PowerProcessor.EndCurrentTaskList() - m_currentTaskList=45")
+        self.assertGreater(tracker.block_depth, 0)
+        app._request_current_advice()
+        app._request_current_advice()
+        app._submit_advice.assert_called_once_with(tracker.advisor_request())
+        self.assertEqual("choose", app._submit_advice.call_args.args[0]["type"])
 
     def test_live_dispatch_routes_discover_and_mulligan_to_distinct_requests(self):
         app = self.make_app()
@@ -1895,6 +2036,35 @@ class MinionReadinessTests(unittest.TestCase):
         self.assert_readiness(33, 2, False)
         self.assert_readiness(34, 0, False)
         self.assertNotEqual(before_face_target, self.tracker.state_signature())
+
+    def test_granted_rush_with_live_minion_target_overrides_stale_exhaustion(self):
+        self.minion(176, "BE_850t", JUST_PLAYED=1, EXHAUSTED=1)
+        self.minion(18, "CATA_139", controller=2)
+        self.power("TAG_CHANGE Entity=176 tag=RUSH value=1",
+                   "TAG_CHANGE Entity=176 tag=ATTACKABLE_BY_RUSH value=1")
+        self.assert_readiness(176, 0, True)
+        self.options(52, (176, "NONE", (18,)))
+        self.assert_readiness(176, 0, False)
+        self.assertTrue(self.board_card(176)["rush"])
+        # Only the current options can override the tag. Do not change the entity itself.
+        self.options(53, (176, "REQ_NOT_EXHAUSTED_ACTIVATE", ()))
+        self.assert_readiness(176, 0, True)
+
+    def test_granted_rush_needs_a_valid_enemy_minion_and_unused_attack(self):
+        self.minion(18, "CATA_139", controller=2)
+        self.minion(33, "CS2_tk1")
+        self.minion(176, "BE_850t", JUST_PLAYED=1, RUSH=1, EXHAUSTED=1, ATTACKABLE_BY_RUSH=1)
+        for error, targets in (("NONE", ()), ("NONE", (21, 33)), ("REQ_ATTACKER_CAN_ATTACK", (18,))):
+            with self.subTest(error=error, targets=targets):
+                self.options(52, (176, error, targets))
+                self.assert_readiness(176, 0, True)
+        self.options(53, (176, "NONE", (18,)))
+        for tag, value in (("FROZEN", 1), ("CANT_ATTACK", 1), ("NUM_ATTACKS_THIS_TURN", 1),
+                           ("ACTIVATABLE_MINION", 1), ("DORMANT", 1), ("RUSH", 0)):
+            with self.subTest(tag=tag):
+                self.power(f"TAG_CHANGE Entity=176 tag={tag} value={value}")
+                self.assert_readiness(176, 0, True)
+                self.power(f"TAG_CHANGE Entity=176 tag={tag} value={1 - value}")
 
     def test_readiness_tag_changes_mark_state_dirty_and_invalidate_signature(self):
         self.minion(33, "CS2_tk1")

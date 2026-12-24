@@ -21,6 +21,7 @@ namespace SabberStoneCore.Model
 		private readonly Card _card;
 		[NonSerialized] private readonly Card _source;
 		[NonSerialized] private string _encoded;
+		[NonSerialized] private volatile byte[] _detached;
 		public string Data => _encoded ??= SnapshotCodec.EncodeDefinition(_card);
 		public int DbfId => _card.AssetId;
 		internal HistoryDefinition(Card card)
@@ -54,7 +55,10 @@ namespace SabberStoneCore.Model
 			return (Card)Copy(card);
 		}
 		internal bool Matches(Card card) => ReferenceEquals(_source,card) || ReferenceEquals(_card,card);
-		public Card Materialize() => SnapshotCodec.DecodeDefinition(SnapshotCodec.EncodeDefinition(_card, detached: true));
+		// Rollouts share immutable definitions. Cache only the detached recipe, never
+		// the mutable card or its nested state. Every replay gets its own graph.
+		public Card Materialize() => SnapshotCodec.DecodeDefinition(
+			_detached ??= SnapshotCodec.EncodeDefinitionBytes(_card, detached: true));
 		internal Card ReadDefinition() => _card;
 		internal void Validate()
 		{
@@ -692,6 +696,10 @@ namespace SabberStoneCore.Model
 
 		internal HistoryDefinition Definition(Card card)
 		{
+			// A copied hidden card can reach play in a sampled world. Its placeholder has
+			// no catalogue entry and must never be published as a history definition.
+			if (_projected && ReferenceEquals(card, Entities.Unknown.UnknownCard))
+				throw new NotSupportedException("Private historical card definition is unavailable in a fair view.");
 			var definitions = _definitions;
 			for (int i = 0; i < definitions.Length; i++)
 				if (definitions[i].Matches(card)) return definitions[i];

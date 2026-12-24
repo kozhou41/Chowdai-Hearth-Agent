@@ -90,6 +90,7 @@ internal static class DiscoverClassFallbackProof
         Console.WriteLine("PASS Unpinned_DiscoverClassFallback: generated source live/fair; Rogue Studies/DH RNG; clone/snapshot continuation; nonempty hero pool; OtherClass; both empty");
     }
 
+    [GroupProof("lazy-offer-redaction")]
     private static void GeneratedSource()
     {
         var game = OfflinePoolTestRecipes.NewGame(hero: CardClass.ROGUE);
@@ -108,6 +109,17 @@ internal static class DiscoverClassFallbackProof
         End(game);
         Core2026Proof.Check(stolen.Controller == owner && stolen.Zone == owner.HandZone, "Rat Burglar steals generated definition intact");
         End(game);
+        var source = game.CloneExact(history: true);
+        if (source.Player1.HandZone.IsFull)
+            Generic.RemoveFromZone(source.Player1, source.Player1.HandZone.First(c => c.Id != stolen.Id));
+        var conditional = Generic.DrawCard(source.Player1, Cards.FromId("CORE_EDR_004_2026"));
+        var lazy = source.CloneExact(history: false, suppressPowerHistory: true, lazyDormant: true);
+        DiscoverRealRules.RedactSuspiciousOffers(lazy);
+        Core2026Proof.Check(lazy.IdEntityDic.RawAt(conditional.Id).Controller == lazy.Player1,
+            "hand conditions read the search branch's controller after lazy redaction");
+        Core2026Proof.Check(lazy.IdEntityDic[stolen.Id].Card.Id == "FIR_952" &&
+            source.IdEntityDic[stolen.Id].Card.Id == "JAIL_EVENT_100t",
+            "lazy offer redaction projects the child without mutating its source");
         var fair = game.CloneExact(history: true);
         Watfin.RedactForFairView(fair.IdEntityDic[stolen.Id]);
         Core2026Proof.Check(fair.IdEntityDic[stolen.Id].Card.Id == "FIR_952", "fair-search redaction restores original source identity");

@@ -9,6 +9,7 @@ using SabberStoneCore.Auras;
 using SabberStoneCore.Config;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
+using SabberStoneCore.Loader;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
 using SabberStoneCore.Model.Zones;
@@ -73,9 +74,14 @@ internal static partial class TurnValueExperiment
         public int ScriptData2 { get; set; }
         public int ModularPart1 { get; set; }
         public int ModularPart2 { get; set; }
+        public int AssembleFirstHalfDbfId { get; set; }
+        public int AssembleSecondHalfDbfId { get; set; }
+        public string AssembleSlot { get; set; }
+        public string AssembleSide { get; set; }
         public bool PoweredUp { get; set; }
         public string DarkGiftCardId { get; set; }
         public string StoredSpellCardId { get; set; }
+        public string[] CapturedCardIds { get; set; } = [];
         public bool Taunt { get; set; }
         public bool DivineShield { get; set; }
         public bool Rush { get; set; }
@@ -93,6 +99,8 @@ internal static partial class TurnValueExperiment
         public bool Prepared { get; set; }
         public bool? Tradeable { get; set; }
         [JsonIgnore] internal bool ApplyDarkGiftStats { get; set; }
+
+        internal LiveHandCardDto Copy() => (LiveHandCardDto)MemberwiseClone();
     }
 
     internal sealed class LiveBoardEntityDto
@@ -128,6 +136,8 @@ internal static partial class TurnValueExperiment
         public int Cooldown { get; set; }
         public int ModularPart1 { get; set; }
         public int ModularPart2 { get; set; }
+        public int AssembleFirstHalfDbfId { get; set; }
+        public int AssembleSecondHalfDbfId { get; set; }
         public int ScriptData1 { get; set; }
         public int ScriptData2 { get; set; }
         public string[] Enchantments { get; set; } = [];
@@ -183,6 +193,7 @@ internal static partial class TurnValueExperiment
     internal sealed class AdvisorRequest
     {
         public string ChoiceLayout { get; set; } = "";
+        public LiveHandCardDto AssembleTarget { get; set; }
         public RewindContextDto RewindContext { get; set; }
         public string Type { get; set; } = "advise"; // "advise" | "mulligan" | "choose" | "ping"
         public string DeckName { get; set; } = "防战";
@@ -425,6 +436,8 @@ internal static partial class TurnValueExperiment
             bool isMinionFallback = string.Equals(hc.CardType, "MINION", StringComparison.OrdinalIgnoreCase);
             var card = SafeLookupCard(hc.CardId, fallbackMinion: isMinionFallback, warnings, "己方手牌");
             card = TryComposeModularLocation(card, hc.ModularPart1, hc.ModularPart2);
+            bool assembled = hc.AssembleFirstHalfDbfId > 1 || hc.AssembleSecondHalfDbfId > 1;
+            card = RestoreLiveAssembledCard(card, hc.AssembleFirstHalfDbfId, hc.AssembleSecondHalfDbfId, warnings);
             // TradeCardTask reads the card definition. Keep this override local to the live entity.
             if (hc.Tradeable is bool tradeable && tradeable != (card[GameTag.TRADEABLE] == 1))
             {
@@ -450,7 +463,13 @@ internal static partial class TurnValueExperiment
             if (hc.ScriptData2 != 0) tags[GameTag.TAG_SCRIPT_DATA_NUM_2] = hc.ScriptData2;
             if (hc.PoweredUp && card.Id == "BE_EVENT_104") tags[(GameTag)31164] = 1;
             var ent = Entity.FromCard(p1, card, tags);
+            ApplyFallbackAssembleTags(ent, card, hc.AssembleFirstHalfDbfId, hc.AssembleSecondHalfDbfId);
             RestoreLiveHandMember(p1.HandZone, ent);
+            if (assembled && ent is Minion hm && hc.Health > 0 && string.IsNullOrEmpty(hc.DarkGiftCardId))
+            {
+                hm.AttackDamage = Math.Max(0, hc.Attack);
+                hm.BaseHealth = Math.Max(1, hc.Health);
+            }
             if (ent is Weapon hw && hc.Health > 0)
             {
                 hw.AttackDamage = Math.Max(0, hc.Attack);
@@ -466,6 +485,20 @@ internal static partial class TurnValueExperiment
                         PayloadPolicy.Copy | PayloadPolicy.Silence | PayloadPolicy.ShowOwner);
                     if (hc.CardId == "MEND_046t") ent[GameTag.TAG_SCRIPT_DATA_NUM_1] = carved.Id;
                     ent.Card.UpdateHistoryDisplays(ent);
+                }
+            }
+            if (hc.CardId == "CAP_805t" && hc.CapturedCardIds is { Length: > 0 })
+            {
+                var captureEnchant = TryCard("CAP_805e");
+                if (captureEnchant != null)
+                {
+                    foreach (var rawCapturedId in hc.CapturedCardIds)
+                    {
+                        var capturedId = rawCapturedId?.Trim();
+                        if (string.IsNullOrEmpty(capturedId)) continue;
+                        var captured = SafeLookupCard(capturedId, fallbackMinion: true, warnings, "灵质捕获随从");
+                        Enchantment.GetInstance(p1, ent, ent, captureEnchant).CapturedCard = captured;
+                    }
                 }
             }
 
@@ -865,6 +898,36 @@ internal static partial class TurnValueExperiment
             : card;
     }
 
+    private static Card ResolveAssembledCard(Card baseCard, int firstHalfDbf, int secondHalfDbf)
+    {
+        if (firstHalfDbf <= 1 && secondHalfDbf <= 1) return baseCard;
+        try
+        {
+            var first = firstHalfDbf > 1 ? Cards.FromAssetId(firstHalfDbf) : baseCard;
+            var second = secondHalfDbf > 1 ? Cards.FromAssetId(secondHalfDbf) : baseCard;
+            if (AssembleCatalog.Supports(baseCard) && AssembleCatalog.Supports(first) && AssembleCatalog.Supports(second))
+                return Card.CreateAssembledCard(baseCard, first, second);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        return baseCard;
+    }
+
+    private static Card RestoreLiveAssembledCard(Card baseCard, int firstHalfDbf, int secondHalfDbf, List<string> warnings)
+    {
+        var card = ResolveAssembledCard(baseCard, firstHalfDbf, secondHalfDbf);
+        if (card == baseCard && (firstHalfDbf > 1 || secondHalfDbf > 1))
+            warnings.Add($"拼装牌 {baseCard.Id} 半段({firstHalfDbf}/{secondHalfDbf})暂未实现，已按白板属性近似");
+        return card;
+    }
+
+    private static void ApplyFallbackAssembleTags(IPlayable ent, Card baseCard, int firstHalfDbf, int secondHalfDbf)
+    {
+        if ((firstHalfDbf <= 1 && secondHalfDbf <= 1) ||
+            ent.Card[AssembleRules.FirstHalf] != 0 || ent.Card[AssembleRules.SecondHalf] != 0) return;
+        ent[AssembleRules.FirstHalf] = firstHalfDbf > 1 ? firstHalfDbf : baseCard.AssetId;
+        ent[AssembleRules.SecondHalf] = secondHalfDbf > 1 ? secondHalfDbf : baseCard.AssetId;
+    }
+
     private static void PopulateBoard(Game game, Controller ctrl, LiveBoardEntityDto[] items, bool isOwn,
         List<string> warnings, Dictionary<int, string> entityLabels, Dictionary<int, int> liveIds,
         List<(Minion Minion, LiveBoardEntityDto Live)> boardPairs)
@@ -874,6 +937,7 @@ internal static partial class TurnValueExperiment
             if (!CanAddLiveCard(ctrl.BoardZone, warnings, isOwn ? "Own board" : "Enemy board")) break;
             var card = SafeLookupCard(b.CardId, fallbackMinion: true, warnings, isOwn ? "己方场面" : "敌方场面");
             card = TryComposeModularLocation(card, b.ModularPart1, b.ModularPart2);
+            card = RestoreLiveAssembledCard(card, b.AssembleFirstHalfDbfId, b.AssembleSecondHalfDbfId, warnings);
             var tags = new Dictionary<GameTag, int>
             {
                 [GameTag.ZONE] = (int)Zone.PLAY,
@@ -915,6 +979,11 @@ internal static partial class TurnValueExperiment
             }
             // The minion is already in play. Install its zone effects without running summon effects.
             var ent = Entity.FromCard(ctrl, card, tags);
+            // Already-awake native-dormant minions (e.g. Dreadseeds EDR_840t/t1/t2) must not be
+            // re-slept by BoardZone.Add -> DormantRules.Initialize when the live snapshot says awake.
+            if (ent is Minion liveMinion && b.Dormant <= 0 && card.Dormant != null)
+                DormantRules.MarkAwake(liveMinion);
+            ApplyFallbackAssembleTags(ent, card, b.AssembleFirstHalfDbfId, b.AssembleSecondHalfDbfId);
             if (ent is BoardObject boardObject) ctrl.BoardZone.Add(boardObject);
             else ctrl.BoardZone.Add((Minion)ent);
             if (b.ScriptData1 != 0) ent[GameTag.TAG_SCRIPT_DATA_NUM_1] = b.ScriptData1;
@@ -1097,7 +1166,7 @@ internal static partial class TurnValueExperiment
         m[GameTag.SPELLPOWER] = Math.Max(0, b.SpellPower);
         if (b.ScriptData1 != 0) m[GameTag.TAG_SCRIPT_DATA_NUM_1] = b.ScriptData1;
         if (b.ScriptData2 > 0) m[GameTag.TAG_SCRIPT_DATA_NUM_2] = b.ScriptData2;
-        if (b.Dormant <= 0 && !DormantRules.HasState(m))
+        if (b.Dormant <= 0 && (!DormantRules.HasState(m) || !m.IsDormant))
         {
             m[GameTag.DORMANT] = 0;
             m[GameTag.DORMANT_VISUAL] = 0;
@@ -1111,7 +1180,16 @@ internal static partial class TurnValueExperiment
 
     private static void SyncLiveDormantMinion(Game game, Minion m, LiveBoardEntityDto b, List<string> warnings)
     {
-        if (b.Dormant <= 0 || b.Silenced || DormantRules.HasState(m)) return;
+        if (b.Dormant <= 0 || b.Silenced) return;
+        bool alreadyHasState = DormantRules.HasState(m);
+        if (alreadyHasState)
+        {
+            // Native timed-dormant minions enter with printed turns in PopulateBoard; resync
+            // remaining turns when the live snapshot reports a shorter/different counter.
+            if (b.DormantTurns <= 0 || m.Card.Dormant?.Turns is not > 0
+                || DormantRules.TurnsRemaining(m) == b.DormantTurns)
+                return;
+        }
         var enchantmentIds = b.Enchantments ?? Array.Empty<string>();
         var statEnchantments = enchantmentIds
             .Select(TryCard)
@@ -1496,26 +1574,29 @@ internal static partial class TurnValueExperiment
         return current;
     }
 
-    private static LiveHandCardDto CloneWithDarkGiftApply(LiveHandCardDto o) => new()
+    private static LiveHandCardDto CloneWithDarkGiftApply(LiveHandCardDto o, bool alreadyApplied = false)
     {
-        EntityId = o.EntityId, CardId = o.CardId, Cost = o.Cost, Attack = o.Attack, Health = o.Health,
-        ScriptData1 = o.ScriptData1, ScriptData2 = o.ScriptData2, PoweredUp = o.PoweredUp,
-        DarkGiftCardId = o.DarkGiftCardId, StoredSpellCardId = o.StoredSpellCardId,
-        Taunt = o.Taunt, DivineShield = o.DivineShield, Rush = o.Rush, Charge = o.Charge,
-        Lifesteal = o.Lifesteal, Reborn = o.Reborn, Windfury = o.Windfury, Stealth = o.Stealth,
-        Poisonous = o.Poisonous, Elusive = o.Elusive,
-        CantPlay = o.CantPlay, LockEnchantment = o.LockEnchantment, Prepare = o.Prepare,
-        Preparing = o.Preparing, Prepared = o.Prepared, Tradeable = o.Tradeable,
-        ApplyDarkGiftStats = !string.IsNullOrEmpty(o.DarkGiftCardId)
-    };
+        var copy = o.Copy();
+        copy.ApplyDarkGiftStats = !alreadyApplied && !string.IsNullOrEmpty(o.DarkGiftCardId);
+        return copy;
+    }
 
-    private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover)
+    private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover,
+        int? assembleTargetEntityId = null)
     {
-        var optSim = CloneWithDarkGiftApply(opt);
+        var optSim = CloneWithDarkGiftApply(opt, alreadyApplied: assembleTargetEntityId.HasValue);
         bool isSweetDreams = isDarkGiftDiscover && string.Equals(opt.DarkGiftCardId, "EDR_100t8", StringComparison.OrdinalIgnoreCase);
-        var handWithOpt = (!isSweetDreams && req.OwnHand.Length < 10)
-            ? req.OwnHand.Concat(new[] { optSim }).ToArray()
-            : req.OwnHand;
+        var handWithOpt = req.OwnHand;
+        int targetIndex = assembleTargetEntityId is > 0
+            ? Array.FindIndex(handWithOpt, c => c.EntityId == assembleTargetEntityId.Value)
+            : -1;
+        if (targetIndex >= 0)
+        {
+            handWithOpt = (LiveHandCardDto[])handWithOpt.Clone();
+            handWithOpt[targetIndex] = optSim;
+        }
+        else if (!isSweetDreams && handWithOpt.Length < 10)
+            handWithOpt = [.. handWithOpt, optSim];
         var deckRem = isSweetDreams
             ? new[] { opt.CardId }.Concat(req.OwnDeckRemaining ?? []).ToArray()
             : req.OwnDeckRemaining;
@@ -1539,6 +1620,8 @@ internal static partial class TurnValueExperiment
             EnemyDrSummons = req.EnemyDrSummons, EnemySpellSchools = req.EnemySpellSchools,
             EnemyDeadMinions = req.EnemyDeadMinions,
             OwnPlayedCards = req.OwnPlayedCards,
+            OwnLastTurnPlayedCards = req.OwnLastTurnPlayedCards,
+            OpponentLastTurnOtherPlayedCards = req.OpponentLastTurnOtherPlayedCards,
             OwnSeteshTurns = req.OwnSeteshTurns,
             OwnCoinReplacement = req.OwnCoinReplacement, OwnJadeGolem = req.OwnJadeGolem,
             EnemyCoinReplacement = req.EnemyCoinReplacement, EnemyJadeGolem = req.EnemyJadeGolem,
@@ -1559,9 +1642,10 @@ internal static partial class TurnValueExperiment
         };
     }
 
-    private static AdvisorRequest BuildChoiceProbeRequest(AdvisorRequest req, LiveHandCardDto opt)
+    private static AdvisorRequest BuildChoiceProbeRequest(AdvisorRequest req, LiveHandCardDto opt, bool darkGiftAlreadyApplied = false)
     {
-        int effCost = string.Equals(opt.DarkGiftCardId, "EDR_100t2", StringComparison.OrdinalIgnoreCase)
+        var optSim = CloneWithDarkGiftApply(opt, alreadyApplied: darkGiftAlreadyApplied);
+        int effCost = optSim.ApplyDarkGiftStats && string.Equals(opt.DarkGiftCardId, "EDR_100t2", StringComparison.OrdinalIgnoreCase)
             ? Math.Max(0, opt.Cost - 2)
             : opt.Cost;
         var probeHero = new LiveHeroDto
@@ -1596,7 +1680,7 @@ internal static partial class TurnValueExperiment
             OwnCoinReplacement = req.OwnCoinReplacement, OwnJadeGolem = req.OwnJadeGolem,
             EnemyCoinReplacement = req.EnemyCoinReplacement, EnemyJadeGolem = req.EnemyJadeGolem,
             OwnHero = probeHero, EnemyHero = req.EnemyHero,
-            OwnHand = new[] { CloneWithDarkGiftApply(opt) },
+            OwnHand = [optSim],
             OwnBoard = req.OwnBoard, EnemyBoard = req.EnemyBoard,
             OwnActiveEnchantments = req.OwnActiveEnchantments,
             OwnSecrets = req.OwnSecrets, EnemyQuests = req.EnemyQuests,

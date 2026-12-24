@@ -108,6 +108,8 @@ internal static partial class TurnValueExperiment
             bool delta = search.EotEval == "delta";
             var before = from.State.FingerprintGame;
             bool legal = ReferenceEquals(task.Game, before);
+            if (consume && FairBotState.FastPath && move.Type == PlayerTaskType.END_TURN &&
+                NeedsHandSnapshot(before.CurrentPlayer)) consume = false;
             var log = consume ? (forkLog ? from.Log.Clone() : from.Log) : null;
             var action = log?.Before(before, task);
             var next = TryV7Simulation(() => consume ? from.State.ApplyConsumable(move, legal, allowEndTurn: !delta) :
@@ -315,12 +317,13 @@ internal static partial class TurnValueExperiment
             bool lethalPlausible, bool recordPolicy, Action<AutoTurnCandidate> collect = null,
             AutoState rootSample = null, bool capturePath = false)
         {
-            bool cachePlan = search.PlanReuse && !recordPolicy;
+            bool cachePlan = search.PlanReuse && !ActivePolicyRecording(recordPolicy);
             if (cachePlan) cachedPlan = null;
             bool delta = search.EotEval == "delta";
             var rootLog = trace.Log(actor);
             FairBotState.FairWorldTemplate template = null;
             var root = CreateRoot(0);
+            using var taskPool = FairBotState.FastPath ? SearchTaskPool.Rent() : null;
             var visits = new int[legal.Length];
             var bestQ = Enumerable.Repeat(double.NegativeInfinity, legal.Length).ToArray();
             if (root?.CanExpand != true || legal.Length == 0) return Finish(null);
@@ -358,7 +361,7 @@ internal static partial class TurnValueExperiment
                 var pending = new List<(BeamLane Lane, PlayerTask[] Tasks)>();
                 foreach (var lane in frontier)
                 {
-                    var tasks = AutoSearchTasks(lane.Position.State);
+                    var tasks = AutoSearchTasks(lane.Position.State, taskPool);
                     if (tasks.Length == 0) completed.Add(lane);
                     else if (tasks.Length > 1) pending.Add((lane, tasks));
                     else if (Expand(lane, tasks[0], BotAction.From(tasks[0]), 0, next, lastBranch: true) is { } win) return Win(win);
@@ -454,7 +457,7 @@ internal static partial class TurnValueExperiment
             }
 
             PlayerTask FindPass(BeamPosition position) =>
-                Array.Find(AutoSearchTasks(position.State), task => task.PlayerTaskType == PlayerTaskType.END_TURN);
+                Array.Find(AutoSearchTasks(position.State, taskPool), task => task.PlayerTaskType == PlayerTaskType.END_TURN);
 
             BeamLane Expand(BeamLane lane, PlayerTask task, BotAction move, double prior, List<BeamLane> next, bool lastBranch = false)
             {

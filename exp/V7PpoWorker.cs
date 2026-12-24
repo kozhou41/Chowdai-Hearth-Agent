@@ -326,6 +326,7 @@ internal static partial class TurnValueExperiment
     {
         using var timing = SearchPhaseTiming.Measure(SearchPhaseTiming.Phase.V7EotKey);
         var key = EndpointKeyWriter.Encode(state, world, cards);
+        fastPathAudit?.Endpoint(key, state, world);
         if (ObserveEndpointKey is { } observe)
         {
             string legacy = V7EotKey(state);
@@ -492,13 +493,132 @@ internal static partial class TurnValueExperiment
         return decks.ToArray();
     }
 
-    private static (ImportedDeck Primary, ImportedDeck Opponent) V7DeckPair(ImportedDeck[] decks, int seed)
+    public static int AutoStoneDeckScheduleVerify(string[] args)
+    {
+        static void Reject(int first, int count, Dictionary<string, string> options)
+        {
+            try { ValidateDevSeedRange(first, count, options); }
+            catch (ArgumentException) { return; }
+            throw new InvalidOperationException($"Accepted invalid seed range {first}+{count}.");
+        }
+
+        Reject(-1, 1, []);
+        Reject(7000000, 1, []);
+        Reject(6999999, 2, []);
+        Reject(7000000, 1, new() { ["allow_locked_test_seeds"] = "true" });
+        ValidateDevSeedRange(6999999, 1, []);
+        var unlocked = new Dictionary<string, string> { ["allow_locked_test_seeds"] = "1" };
+        ValidateDevSeedRange(7000000, 1, unlocked);
+        Reject(int.MaxValue, 2, unlocked);
+        Reject(0, 0, unlocked);
+
+        static int Check(int count)
+        {
+            int pairs = count * (count - 1);
+            var decks = Enumerable.Range(0, count)
+                .Select(i => new ImportedDeck(i.ToString(), "", default, null, [], null)).ToArray();
+            var schedule = ReadDeckSchedule(new() { ["deck_schedule"] = "balanced" });
+            if (ReadDeckSchedule([]) != DeckScheduleKind.Legacy || V7DeckPair(decks, 0) != (decks[0], decks[1]))
+                throw new InvalidOperationException("Legacy deck schedule must remain the default.");
+            var seen = new bool[20, pairs];
+            var block = new int[pairs];
+            var primary = new int[count];
+            var opponent = new int[count];
+            for (int seed = 0; seed < 20 * pairs; seed++)
+            {
+                var (p, o) = V7DeckPair(decks, seed, schedule);
+                int own = Array.IndexOf(decks, p), other = Array.IndexOf(decks, o);
+                int pair = own * (count - 1) + (other > own ? other - 1 : other);
+                int cycle = seed / pairs + 1;
+                if (own == other || other >= count || block[pair] == cycle || seen[seed % 20, pair])
+                    throw new InvalidOperationException($"Duplicate or invalid pairing for N={count}, seed={seed}.");
+                block[pair] = cycle;
+                seen[seed % 20, pair] = true;
+                if (seed < 10 * pairs && seed % 10 == 0)
+                {
+                    primary[own]++;
+                    opponent[other]++;
+                }
+            }
+            if (primary.Concat(opponent).Any(n => n != count - 1))
+                throw new InvalidOperationException($"Unbalanced validation split for N={count}.");
+            if (Enumerable.Range(6800000, pairs).Select(seed => V7DeckPair(decks, seed, schedule)).Distinct().Count() != pairs)
+                throw new InvalidOperationException($"Incomplete pairing at the default development start for N={count}.");
+            return pairs;
+        }
+
+        Check(2);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ordered_pairs_51 = Check(51), ordered_pairs_52 = Check(52), uniform_validation = true,
+            split_residues = 20, seed_firewall = true, passed = true
+        }));
+        return 0;
+    }
+
+    private enum DeckScheduleKind { Legacy, Balanced }
+
+    private static DeckScheduleKind ReadDeckSchedule(Dictionary<string, string> options) =>
+        options.GetValueOrDefault("deck_schedule", "legacy").ToLowerInvariant() switch
+        {
+            "legacy" => DeckScheduleKind.Legacy,
+            "balanced" => DeckScheduleKind.Balanced,
+            _ => throw new ArgumentException("Expected deck_schedule=legacy or balanced.")
+        };
+
+    private static (int Primary, int Opponent) BalancedDeckPair(int seed, int count, int[] primarySubset = null)
+    {
+        int rows = primarySubset?.Length ?? count, cols = count - 1;
+        long pairs = (long)rows * cols;
+        // Block starts visit 10/gcd(P,10) residues mod 10. Rotate one slot after
+        // each such orbit, covering all splits in 10P and both mod-20 halves in 20P.
+        long index = (uint)seed;
+        int block = (int)(index / pairs % 20);
+        int gcd10 = (pairs % 2 == 0 ? 2 : 1) * (pairs % 5 == 0 ? 5 : 1);
+        int gcd20 = pairs % 4 == 0 ? 2 * gcd10 : gcd10;
+        int shift = block / (10 / gcd10);
+        if (block >= 10 && pairs % 4 == 2) shift++; // Break the repeated parity of the second ten blocks.
+        // Rotate inside groups of gcd(P,20), preserving full coverage from any group boundary.
+        long slot = index % pairs - index % gcd20 + (index + shift) % gcd20;
+        int row = (int)(slot / cols), col = (int)(slot % cols);
+        // Mixed-radix Feistel. Each half-round adds a salted hash of the other digit
+        // modulo its own radix, so the mapping remains bijective for composite sizes.
+        for (uint round = 0; round < 3; round++)
+        {
+            row = (int)((row + Mix(col, 2 * round)) % rows);
+            col = (int)((col + Mix(row, 2 * round + 1)) % cols);
+        }
+        int primary = primarySubset?[row] ?? row;
+        return (primary, col < primary ? col : col + 1);
+
+        static uint Mix(int digit, uint salt)
+        {
+            uint x = unchecked((uint)digit + 0x9e3779b9u * (salt + 1));
+            x = unchecked((x ^ (x >> 16)) * 0x85ebca6bu);
+            x = unchecked((x ^ (x >> 13)) * 0xc2b2ae35u);
+            return x ^ (x >> 16);
+        }
+    }
+
+    private static (ImportedDeck Primary, ImportedDeck Opponent) V7DeckPair(ImportedDeck[] decks, int seed,
+        DeckScheduleKind schedule = DeckScheduleKind.Legacy, int[] primarySubset = null)
     {
         int count = decks.Length;
+        if (schedule == DeckScheduleKind.Balanced)
+        {
+            var (own, other) = BalancedDeckPair(seed, count, primarySubset);
+            return (decks[own], decks[other]);
+        }
         int i = ((seed % count) + count) % count;
         int step = (int)(((long)(seed / count) * 7 + (long)seed * 3) % (count - 1));
         int offset = (step + count - 1) % (count - 1);
-        return (decks[i], decks[(i + 1 + offset) % count]);
+        int j = (i + 1 + offset) % count;
+        if (primarySubset != null)
+        {
+            i = primarySubset[((seed % primarySubset.Length) + primarySubset.Length) % primarySubset.Length];
+            if (decks[i].Label == decks[j].Label) j = (j + 1) % count;
+        }
+        return (decks[i], decks[j]);
     }
 
     private static StreamWriter V7Output(string path)
@@ -573,6 +693,9 @@ internal static partial class TurnValueExperiment
     public static int V7PpoRollout(string[] args)
     {
         var options = V7Options(args);
+        var seeds = ReadGameSeeds(options, 1);
+        int games = seeds.Games;
+        var schedule = ReadDeckSchedule(options);
         var model = LoadV7Evaluator(V7Required(options, "model"));
         using var modelLifetime = model as IDisposable;
         string opponentSpec = options.GetValueOrDefault("opp_model", "self");
@@ -581,12 +704,10 @@ internal static partial class TurnValueExperiment
         bool v6fast = string.Equals(opponentSpec, "v6fast", StringComparison.OrdinalIgnoreCase);
         var opponentModel = golden || v6fast ? null : selfPlay ? model : LoadV7Evaluator(opponentSpec);
         using var opponentLifetime = selfPlay ? null : opponentModel as IDisposable;
-        int first = V7Int(options, "first", 6800000), seeds = V7Int(options, "seeds", 1);
         int lethalMs = V7Int(options, "lethal_ms", 0), workers = V7Int(options, "workers", Environment.ProcessorCount);
         double temperature = V7Double(options, "temp", 1);
         if (lethalMs < 0 || workers < 1 || !double.IsFinite(temperature))
             throw new ArgumentException("Expected lethal_ms >= 0, workers >= 1 and finite temp.");
-        int games = V7GameCount(first, seeds);
 
         var meta = ExperimentMeta.Load("black-empire");
         var decks = V7ReadDecks(V7DeckPath(options, "standard-decks-top50.json"), meta);
@@ -605,12 +726,12 @@ internal static partial class TurnValueExperiment
         long totalSteps = 0;
         Parallel.For(0, games, new ParallelOptions { MaxDegreeOfParallelism = workers }, index =>
         {
-            int seed = first + index / 2, seat = index % 2 + 1;
+            int seed = seeds.At(index / 2), seat = index % 2 + 1;
             V7Game result;
             string line;
             try
             {
-                var (primary, opponent) = V7DeckPair(decks, seed);
+                var (primary, opponent) = V7DeckPair(decks, seed, schedule);
                 var steps = new List<V7Step>();
                 var learner = new V7SeatPolicy(model, seed, seat, primary, opponent, temperature, lethalMs, steps);
                 int winner, turns;
@@ -668,10 +789,11 @@ internal static partial class TurnValueExperiment
         var options = V7Options(args);
         string uniSpec = V7Required(options, "unistone");
         string outPath = V7Required(options, "out");
-        int first = V7Int(options, "first", 6800000), seeds = V7Int(options, "seeds", 1);
+        var seeds = ReadGameSeeds(options, 1);
         int workers = V7Int(options, "workers", Math.Min(4, Environment.ProcessorCount));
         if (workers < 1) throw new ArgumentException("Expected workers >= 1.");
-        int games = V7GameCount(first, seeds);
+        int games = seeds.Games;
+        var schedule = ReadDeckSchedule(options);
         var meta = ExperimentMeta.Load("black-empire");
         var decks = V7ReadDecks(V7Path(options.GetValueOrDefault("decks", "standard-decks-top50.json")), meta);
         if (decks.Length < 2) throw new ArgumentException("V7 expert collection needs at least two decks.");
@@ -693,12 +815,12 @@ internal static partial class TurnValueExperiment
         long totalSteps = 0;
         Parallel.For(0, games, new ParallelOptions { MaxDegreeOfParallelism = workers }, index =>
         {
-            int seed = first + index / 2, seat = index % 2 + 1;
+            int seed = seeds.At(index / 2), seat = index % 2 + 1;
             var steps = new List<V7Step>();
             string line;
             try
             {
-                var (primary, opponent) = V7DeckPair(decks, seed);
+                var (primary, opponent) = V7DeckPair(decks, seed, schedule);
                 var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
                 V7Observation[] observations = [new(seed, 1, deck1, deck2), new(seed, 2, deck2, deck1)];
                 var match = MetaPlayMatch(deck1, deck2, seed, meta, settings, settings, 0, 0, false, false, brain,
@@ -749,11 +871,40 @@ internal static partial class TurnValueExperiment
         return valid > 0 ? 0 : 1;
     }
 
-    private static int V7GameCount(int first, int seeds)
+    private static void ValidateDevSeedRange(int first, int count, Dictionary<string, string> options)
     {
-        if (seeds <= 0 || (long)first + seeds - 1 > int.MaxValue || seeds > int.MaxValue / 2)
+        long end = checked((long)first + count);
+        if (count < 1 || end - 1 > int.MaxValue)
             throw new ArgumentException("Expected a nonempty seed range within Int32.");
-        return 2 * seeds;
+        string allow = options.GetValueOrDefault("allow_locked_test_seeds", "0");
+        if (allow is not ("0" or "1")) throw new ArgumentException("Expected allow_locked_test_seeds=0 or 1.");
+        if (allow != "1" && (first < 0 || end > 7000000))
+            throw new ArgumentException($"Seeds [{first}, {end}) must be in [0, 7000000) unless allow_locked_test_seeds=1.");
+    }
+
+    private sealed record GameSeeds(int First, int Games, int[] Explicit)
+    {
+        public int At(int index) => Explicit == null ? First + index : Explicit[index];
+    }
+
+    private static GameSeeds ReadGameSeeds(Dictionary<string, string> options, int defaultCount)
+    {
+        if (options.TryGetValue("seed_list", out string value))
+        {
+            if (options.ContainsKey("seeds")) throw new ArgumentException("Use either seed_list or seeds.");
+            var list = value.Split(',', StringSplitOptions.TrimEntries).Select(token =>
+            {
+                if (!int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out int seed))
+                    throw new ArgumentException($"Invalid seed_list entry: {token}.");
+                ValidateDevSeedRange(seed, 1, options);
+                return seed;
+            }).ToArray();
+            return new GameSeeds(list[0], checked(2 * list.Length), list);
+        }
+        int first = V7Int(options, "first", 6800000), count = V7Int(options, "seeds", defaultCount);
+        ValidateDevSeedRange(first, count, options);
+        if (count > int.MaxValue / 2) throw new ArgumentException("Too many seeds for two games per seed.");
+        return new GameSeeds(first, 2 * count, null);
     }
 
     private sealed record V7DuelGame(int Seed, int Seat, string Primary, string Opponent, int Winner, int Turns,
@@ -783,9 +934,11 @@ internal static partial class TurnValueExperiment
     public static int V7Duel(string[] args)
     {
         var options = V7Options(args);
+        var seeds = ReadGameSeeds(options, 50);
+        int games = seeds.Games;
+        var schedule = ReadDeckSchedule(options);
         var model = LoadV7Evaluator(V7Required(options, "model"));
         using var modelLifetime = model as IDisposable;
-        int first = V7Int(options, "first", 6800000), seeds = V7Int(options, "seeds", 50);
         int lethalMs = V7Int(options, "lethal_ms", 15);
         int workers = V7Int(options, "workers", Math.Min(4, Environment.ProcessorCount));
         if (lethalMs < 0 || workers < 1) throw new ArgumentException("Expected lethal_ms >= 0 and workers >= 1.");
@@ -794,7 +947,6 @@ internal static partial class TurnValueExperiment
         if (search.BeamWidth < 0 || search.BeamWidth > int.MaxValue / 12 || search.BeamActions < 0
             || search.BeamWidth > 0 && search.BeamActions == 0 || search.ReplyTop < 0 || search.ReplyWorlds < 0)
             throw new ArgumentException("Expected beam_w >= 0 with a representable node cap, beam_k >= 1 when enabled, and nonnegative reply options.");
-        int games = V7GameCount(first, seeds);
         var meta = ExperimentMeta.Load("black-empire");
         var decks = V7ReadDecks(V7DeckPath(options, "standard-decks-top50.json"), meta);
         if (decks.Length < 2) throw new ArgumentException("V7 duels need at least two decks.");
@@ -809,8 +961,8 @@ internal static partial class TurnValueExperiment
         var results = new V7DuelGame[games];
         Parallel.For(0, games, new ParallelOptions { MaxDegreeOfParallelism = workers }, i =>
         {
-            int seed = first + i / 2, seat = i % 2 + 1;
-            var (primary, opponent) = V7DeckPair(decks, seed);
+            int seed = seeds.At(i / 2), seat = i % 2 + 1;
+            var (primary, opponent) = V7DeckPair(decks, seed, schedule);
             var policy = new V7SeatPolicy(model, seed, seat, primary, opponent, 0, lethalMs, search: search);
             int winner = -1, turns = 0;
             try

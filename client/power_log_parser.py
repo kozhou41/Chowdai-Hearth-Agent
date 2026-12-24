@@ -155,6 +155,17 @@ class EntityState:
         return _to_int(self.tags.get(name), default)
 
 
+_ASSEMBLE_HALF_TAGS = (
+    ("CRAFTABLE_FIRST_HALF_DBID", "4572"),
+    ("CRAFTABLE_SECOND_HALF_DBID", "4573"),
+)
+
+
+def _assemble_half_dbf_ids(entity):
+    return tuple(next((value for tag in tags if (value := entity.itag(tag)) > 1), 0)
+                 for tags in _ASSEMBLE_HALF_TAGS)
+
+
 @dataclass
 class _ActionBlock:
     depth: int
@@ -254,6 +265,8 @@ class PowerLogTracker:
         self.spell_schools: dict[int, set[int]] = {1: set(), 2: set()}
         self._spell_casts = {}
         self.dr_summons: dict[int, set[int]] = {1: set(), 2: set()}
+        self.captured_cards: dict[int, list[str]] = {}
+        self._slime_em_block = None
         self._pending_history = []
         self.mulligan_emitted = False
         self.dirty = False           # true when a relevant board/hand/turn change happened
@@ -502,6 +515,18 @@ class PowerLogTracker:
             self._cthun_attack = (self.block_depth, source_player)
         if block in ("PLAY", "POWER", "TRIGGER", "ACTION") and progress_card in CTHUN_ABILITIES:
             self._record_cthun_cast(source_player, progress_card)
+        if block == "PLAY" and progress_card == "CAP_805" and self._slime_em_block is None:
+            self._start_slime_em_block(self.block_depth, is_play=True)
+        elif block in ("POWER", "TRIGGER") and progress_card == "CAP_805":
+            if self._slime_em_block is None:
+                self._start_slime_em_block(self.block_depth, is_play=False)
+            elif self._slime_em_block["is_play"]:
+                if self._slime_em_block["spells"]:
+                    play_depth = self._slime_em_block["depth"]
+                    self._finish_slime_em_block()
+                    self._start_slime_em_block(play_depth, is_play=True)
+                elif not self._slime_em_block["destroyed"]:
+                    self._slime_em_block["snapshot"] = self._snapshot_slime_em_board()
         if (src_id and block in ("PLAY", "POWER") and
                 fields.get("TriggerKeyword") not in ("TRADE", "TRADE_CARD", "TRADEABLE")):
             self._spell_casts[self.block_depth] = (src_id, source_player)
@@ -582,8 +607,50 @@ class PowerLogTracker:
             elif tag == "IS_USING_TRADE_OPTION" and _to_int(value) == 1:
                 action.used_trade = True
 
+    def _snapshot_slime_em_board(self):
+        snapshot = {}
+        for ent in self.entities.values():
+            if (ent.tag("ZONE") == "PLAY" and ent.tag("CARDTYPE") == "MINION"
+                    and ent.card_id and ent.itag("CONTROLLER") in (1, 2)
+                    and not ent.itag("DORMANT") and not ent.itag("UNTOUCHABLE")):
+                snapshot[ent.id] = (ent.itag("CONTROLLER"), ent.card_id, ent.itag("ZONE_POSITION", 99))
+        return snapshot
+
+    def _start_slime_em_block(self, depth, is_play):
+        self._slime_em_block = {
+            "depth": depth,
+            "is_play": is_play,
+            "snapshot": self._snapshot_slime_em_board(),
+            "destroyed": set(),
+            "spells": [],
+        }
+
+    def _finish_slime_em_block(self):
+        slime = self._slime_em_block
+        if slime is None:
+            return
+        self._slime_em_block = None
+        for spell_eid in slime["spells"]:
+            spell_ent = self.entities.get(spell_eid)
+            if spell_ent is None or spell_ent.card_id != "CAP_805t":
+                continue
+            owner_pid = spell_ent.itag("CONTROLLER")
+            if owner_pid not in (1, 2):
+                continue
+            captured = [
+                cid for eid, (pid, cid, _pos) in sorted(
+                    slime["snapshot"].items(), key=lambda item: (item[1][2], item[0])
+                )
+                if pid == owner_pid and eid in slime["destroyed"]
+            ]
+            self.captured_cards[spell_eid] = captured
+            if captured:
+                self.dirty = True
+
     def _event_block_end(self):
         action = self._active_action_block
+        if self._slime_em_block is not None and self._slime_em_block["depth"] == self.block_depth:
+            self._finish_slime_em_block()
         if self._cthun_attack is not None and self._cthun_attack[0] == self.block_depth:
             self._cthun_attack = None
         cast = self._spell_casts.pop(self.block_depth, None)
@@ -864,6 +931,8 @@ class PowerLogTracker:
             e = self._get_entity(eid)
             if cid:
                 e.card_id = cid
+                if cid == "CAP_805t" and self._slime_em_block is not None and eid not in self._slime_em_block["spells"]:
+                    self._slime_em_block["spells"].append(eid)
             ref_fields = dict(RE_BLOCK_REF_FIELD.findall(body.split(" CardID=", 1)[0])) if m.group(2) else {}
             self._observe_progress_entity(e, ref_player=_to_int(ref_fields.get("player")),
                                           ref_zone=ref_fields.get("zone", ""))
@@ -887,7 +956,12 @@ class PowerLogTracker:
                 e.tags.pop("TAG_SCRIPT_DATA_NUM_1", None)
             if cid:
                 e.card_id = cid
+                if cid == "CAP_805t" and self._slime_em_block is not None and eid not in self._slime_em_block["spells"]:
+                    self._slime_em_block["spells"].append(eid)
                 action = self._active_action_block
+                if (cid == "CAP_805" and self._slime_em_block is None
+                        and action is not None and action.kind == 1 and action.source.id == eid):
+                    self._start_slime_em_block(action.depth, is_play=True)
                 if (action is not None and action.from_hand and action.source.id == eid
                         and not action.board_play_invalidated and not action.played_card):
                     action.played_card = cid
@@ -922,6 +996,8 @@ class PowerLogTracker:
                 e.tags.pop(stale_tag, None)
             if cid:
                 e.card_id = cid
+            if cid != "CAP_805t":
+                self.captured_cards.pop(eid, None)
             self._observe_progress_entity(e)
             self.current_entity = e
             self.dirty = True
@@ -964,6 +1040,12 @@ class PowerLogTracker:
                 e.tags[tag] = val
                 if tag == "ZONE" and val == "DECK":
                     e.was_burned = False
+                if tag == "ZONE" and val in ("GRAVEYARD", "REMOVEDFROMGAME"):
+                    self.captured_cards.pop(eid, None)
+                if (self._slime_em_block is not None and eid in self._slime_em_block["snapshot"]
+                        and ((tag == "TO_BE_DESTROYED" and _to_int(val) == 1)
+                             or (tag == "ZONE" and val == "GRAVEYARD"))):
+                    self._slime_em_block["destroyed"].add(eid)
                 self._event_source_tag_change(e, tag, val)
                 self._observe_progress_entity(e, tag, ref_fields.get("cardId", ""), ref_player, ref_fields.get("zone", ""))
                 if tag in ("CURRENT_PLAYER", "STEP", "TURN") and val != prev_val:
@@ -1094,6 +1176,7 @@ class PowerLogTracker:
                 "type": m.group(4),
                 "count_max": int(m.group(5)) if m.group(5) else 3,
                 "source_card_id": "",
+                "source_entity_id": None,
                 "entities": [],
                 "discover_layout": True,
                 "effect_card_id": "",
@@ -1112,6 +1195,9 @@ class PowerLogTracker:
         ms = RE_CHOICE_SRC.match(body)
         if ms:
             src_raw = ms.group(1)
+            source_id = RE_BRACKET_ID.search(src_raw)
+            if source_id:
+                self.pending_choice["source_entity_id"] = int(source_id.group(1))
             mcid = re.search(r"cardId=(\S+)", src_raw)
             if mcid:
                 self.pending_choice["source_card_id"] = normalize_card_id(mcid.group(1))
@@ -1124,10 +1210,13 @@ class PowerLogTracker:
         if not entity_id:
             return None
         eid = int(entity_id.group(1))
+        entity = self._get_entity(eid)
         card = RE_CHOICE_CARD.search(ref)
-        cid = normalize_card_id(card.group(1) if card else self._get_entity(eid).card_id)
-        if cid:
-            self._get_entity(eid).card_id = cid
+        # Choice references can retain pre-Rewind card IDs after FULL_ENTITY updates.
+        cid = normalize_card_id(entity.card_id)
+        if not cid and card:
+            cid = normalize_card_id(card.group(1))
+            entity.card_id = cid
         if self.pending_choice["type"] == "MULLIGAN":
             choice = self.pending_choice
             player = re.search(r"\bplayer=(\d+)\b", ref)
@@ -1279,6 +1368,66 @@ class PowerLogTracker:
                 return spell_ent.card_id
         return ""
 
+    def _captured_card_ids(self, entity):
+        if entity.card_id != "CAP_805t":
+            return []
+        attached = []
+        for other in sorted(self.entities.values(), key=lambda item: item.id):
+            if (other.card_id == "CAP_805e" and other.tag("ZONE") in ("PLAY", "SETASIDE", "HAND")
+                    and other.itag("ATTACHED") == entity.id):
+                ref_eid = other.itag("TAG_SCRIPT_DATA_ENT_1")
+                ref_ent = self.entities.get(ref_eid) if ref_eid else None
+                if ref_ent is not None and ref_ent.card_id and ref_ent.tag("CARDTYPE") in ("", "MINION"):
+                    attached.append(ref_ent.card_id)
+        if attached:
+            return attached
+        return list(self.captured_cards.get(entity.id, ()))
+
+    def _add_assemble_choice_layout(self, req):
+        source = self.entities.get(self.pending_choice.get("source_entity_id"))
+        target_id = source.itag("ASSEMBLE_TARGET") if source else 0
+        options = req["choiceOptions"]
+        markers = [
+            tuple(any(self.entities[opt["entityId"]].itag(tag) == 1 for tag in tags)
+                  for tags in _ASSEMBLE_HALF_TAGS)
+            for opt in options
+        ]
+        if target_id <= 0 and not any(any(pair) for pair in markers):
+            return False
+
+        req["choiceLayout"] = "assemble"
+        body = self.entities.get(target_id) if target_id > 0 else None
+        if body is not None:
+            req["assembleBodyCardId"] = body.card_id
+            req["assembleTarget"] = {
+                "entityId": body.id, "cardId": body.card_id,
+                "cost": body.itag("COST"), "attack": body.itag("ATK"), "health": body.itag("HEALTH"),
+            }
+
+        # Retail marks the opposite half from the slot the user clicks.
+        slots = [None if first == second else ("first" if second else "second")
+                 for first, second in markers]
+        sides = ("left", "right")
+        donors = list(dict.fromkeys(opt["cardId"] for opt in options))
+        split = None
+        if len(donors) == 1 and None not in slots:
+            # Top then bottom is the only way to continue within a column.
+            restarts = [i for i, pair in enumerate(zip(slots, slots[1:]), start=1)
+                        if pair != ("first", "second")]
+            if len(restarts) <= 1:
+                split = restarts[0] if restarts else len(slots)
+
+        for index, (opt, slot) in enumerate(zip(options, slots)):
+            if len(donors) == 2:
+                side = sides[donors.index(opt["cardId"])]
+            elif split is not None:
+                side = "left" if index < split else "right"
+            else:
+                side = None
+            opt["assembleSide"] = side
+            opt["assembleSlot"] = slot
+        return True
+
     def build_choice_request(self):
         if not self.pending_choice or not self.pending_choice["entities"]:
             return None
@@ -1299,6 +1448,8 @@ class PowerLogTracker:
                 "darkGiftCardId": self._dark_gift_card_id(e),
             })
         req["choiceOptions"] = opts
+        if req["choiceType"] == "GENERAL" and self._add_assemble_choice_layout(req):
+            return req
         return req
 
     def is_our_main_turn(self):
@@ -1416,8 +1567,10 @@ class PowerLogTracker:
         if choice and choice["type"] == "GENERAL":
             if self.has_task_list_stream and choice.get("task_list") and self.last_ended_task_list < choice["task_list"]:
                 return None
-            if choice["discover_layout"] and (choice["count_min"], choice["count_max"]) == (1, 1):
-                return self.build_choice_request()
+            if (choice["count_min"], choice["count_max"]) == (1, 1):
+                req = self.build_choice_request()
+                if req and (req.get("choiceLayout") == "assemble" or choice["discover_layout"]):
+                    return req
             return None
         if choice and choice["type"] == "TARGET":
             if (choice.get("count_min"), choice.get("count_max")) == (1, 1) and choice.get("entities"):
@@ -1650,6 +1803,22 @@ class PowerLogTracker:
                 used.add(cid)
         return sorted(used)
 
+    def _has_live_rush_target(self, entity, entries, opponent):
+        # A minion can gain Rush after entering play with EXHAUSTED=1. Only
+        # trust a current, legal enemy minion target, never the Rush tag alone.
+        if (not self.is_our_main_turn() or entity.itag("FROZEN") or entity.itag("DORMANT")
+                or self._cant_attack(entity)):
+            return False
+        for error, targets in entries:
+            if error != "NONE":
+                continue
+            for target_id in targets:
+                target = self.entities.get(target_id)
+                if (target is not None and target.itag("CONTROLLER") == opponent
+                        and target.tag("ZONE") == "PLAY" and target.tag("CARDTYPE") == "MINION"):
+                    return True
+        return False
+
     def _build_board_dtos(self, pid):
         items = []
         opponent = 3 - self.local_player_id if self.local_player_id is not None else None
@@ -1683,6 +1852,9 @@ class PowerLogTracker:
                         exhausted = True
                     elif entries and all(err == "REQ_NOT_EXHAUSTED_ACTIVATE" for err, _ in entries):
                         exhausted = True
+                    elif (exhausted and not is_old_god and raw_attacks == 0 and num_turns_in_play == 0
+                          and e.itag("RUSH") == 1 and self._has_live_rush_target(e, entries, opponent)):
+                        exhausted = False
                     elif e.itag("RUSH") == 1 and not exhausted:
                         opp_pe = self.entities.get(self.players.get(3 - pid))
                         opp_hero_eid = opp_pe.itag("HERO_ENTITY") if opp_pe else 0
@@ -1691,6 +1863,7 @@ class PowerLogTracker:
                             num_turns_in_play = max(2, num_turns_in_play)
             dormant_turns = self._attached_dormant_turns(e) if ct == "MINION" else 0
             dormant = max(e.itag("DORMANT"), dormant_turns)
+            first_dbf, second_dbf = _assemble_half_dbf_ids(e)
             dto = {
                 "entityId": e.id,
                 "zonePosition": e.itag("ZONE_POSITION"),
@@ -1726,6 +1899,8 @@ class PowerLogTracker:
                 "cooldown": e.itag("LOCATION_ACTION_COOLDOWN"),
                 "modularPart1": e.itag("MODULAR_ENTITY_PART_1"),
                 "modularPart2": e.itag("MODULAR_ENTITY_PART_2"),
+                "assembleFirstHalfDbfId": first_dbf,
+                "assembleSecondHalfDbfId": second_dbf,
                 "scriptData1": e.itag("TAG_SCRIPT_DATA_NUM_1"),
                 "scriptData2": e.itag("TAG_SCRIPT_DATA_NUM_2"),
             }
@@ -1809,17 +1984,21 @@ class PowerLogTracker:
                 if e.card_id == "BE_557e2" and zone in ("PLAY", "SETASIDE"):
                     own_setesh_turns = max(own_setesh_turns, max(1, e.itag("TAG_SCRIPT_DATA_NUM_1", 2)))
                 if zone == "HAND":
+                    first_dbf, second_dbf = _assemble_half_dbf_ids(e)
                     own_hand.append((e.itag("ZONE_POSITION", 99), {
                         "entityId": e.id, "cardId": e.card_id,
                         "cardType": ct, "zonePosition": e.itag("ZONE_POSITION"),
                         "cost": e.itag("COST"), "attack": e.itag("ATK"), "health": e.itag("HEALTH"),
                         "modularPart1": e.itag("MODULAR_ENTITY_PART_1"),
                         "modularPart2": e.itag("MODULAR_ENTITY_PART_2"),
+                        "assembleFirstHalfDbfId": first_dbf,
+                        "assembleSecondHalfDbfId": second_dbf,
                         "scriptData1": e.itag("TAG_SCRIPT_DATA_NUM_1"),
                         "scriptData2": e.itag("TAG_SCRIPT_DATA_NUM_2"),
                         "poweredUp": e.card_id == "BE_EVENT_104" and e.itag("POWERED_UP") == 1,
                         "darkGiftCardId": self._dark_gift_card_id(e),
                         "storedSpellCardId": self._stored_spell_card_id(e),
+                        "capturedCardIds": self._captured_card_ids(e),
                         **self._hand_action_state(e),
                         "taunt": e.itag("TAUNT") == 1,
                         "divineShield": e.itag("DIVINE_SHIELD") == 1,
@@ -1977,18 +2156,22 @@ class PowerLogTracker:
              tuple((e["cardId"], e.get("scriptData1", 0), e.get("scriptData2", 0))
                    for e in req["ownActiveEnchantments"]),
             tuple((c["cardId"], c["cost"], c.get("scriptData1", 0), c.get("poweredUp", False), c.get("darkGiftCardId", ""),
-                   c.get("storedSpellCardId", ""), c["cantPlay"], c["lockEnchantment"], c["prepare"],
+                   c.get("storedSpellCardId", ""), tuple(c.get("capturedCardIds", ())),
+                   c["cantPlay"], c["lockEnchantment"], c["prepare"],
                    c["preparing"], c["prepared"], c["tradeable"],
-                   c["modularPart1"], c["modularPart2"]) for c in req["ownHand"]),
+                   c["modularPart1"], c["modularPart2"],
+                   c["assembleFirstHalfDbfId"], c["assembleSecondHalfDbfId"]) for c in req["ownHand"]),
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["exhausted"],
                    min(2, m["numTurnsInPlay"]), m["attacksThisTurn"],
                    m.get("oldGodActivationsThisTurn", 0), tuple(m.get("usedAbilities", ())),
                    m["frozen"], m["cantAttack"], m["dormant"], m["cooldown"],
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
+                   m["assembleFirstHalfDbfId"], m["assembleSecondHalfDbfId"],
                    tuple(m.get("enchantments", ()))) for m in req["ownBoard"]),
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["taunt"], m["divineShield"],
                    m["stealth"], m["dormant"], m["cantAttack"],
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
+                   m["assembleFirstHalfDbfId"], m["assembleSecondHalfDbfId"],
                    tuple(m.get("enchantments", ()))) for m in req["enemyBoard"]),
             tuple((s["cardId"], s["questProgress"]) for s in req["ownSecrets"]),
         )

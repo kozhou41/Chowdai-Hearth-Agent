@@ -163,6 +163,11 @@ namespace SabberStoneCore.Triggers
 			else if (!IsAncillaryTrigger)
 				source.ActivatedTrigger = instance;
 
+			// Game restores both registries from the source after binding all entities.
+			// Subscribing here builds temporary callback arrays that are immediately discarded.
+			if (cloning && source.Game.FastSimulation && source.Game.CloningLazyDormant)
+				return instance;
+
 			if (_sequenceType != SequenceType.None)
 				source.Game.AddTrigger(instance);
 

@@ -26,7 +26,7 @@ internal static partial class TurnValueExperiment
             if (cases < 1 || worlds < 1 || horizon is < 1 or > 8 || lethalCap < 1)
                 throw new ArgumentException("Expected positive cases, worlds and lethal_cap, and max_turns in 1..8.");
             var run = new AutoRun(options, seeds: 1);
-            SrbSeedRange(run.First, cases);
+            ValidateDevSeedRange(run.First, cases, options);
             alias = ClockVerifyAlias(options, run.First);
             using var gpu = options.TryGetValue("model", out string spec) && spec != "mock" ? new AutoStoneGpuClient(spec) : null;
             IAutoStoneEvaluator model = (IAutoStoneEvaluator)gpu ?? new SrbMockEvaluator();
@@ -54,7 +54,7 @@ internal static partial class TurnValueExperiment
                     var primary = run.Decks.Single(deck => deck.Label == ClockEgg);
                     var opponent = i == 0
                         ? run.Decks.First(deck => deck.Hero.Class == CardClass.MAGE)
-                        : V7DeckPair(run.Decks, seed).Opponent;
+                        : run.DeckPair(seed).Opponent;
                     if (opponent == primary) opponent = run.Decks.First(deck => deck != primary);
                     var eot = ClockFixture(run, primary, opponent, seed, seat, i == 0, 3 + i % 3);
                     if (i == 0) ClockVerifyDeckComposition(eot, seat, primary, seed);
@@ -451,6 +451,7 @@ internal static partial class TurnValueExperiment
         var clean = new Dictionary<string, string>(options, options.Comparer);
         clean.Remove("primary_deck");
         clean.Remove("primary_decks");
+        clean.Remove("deck_schedule"); // This fixture compares against the legacy pairing formula.
         var legacy = new AutoRun(clean, 1);
         var plural = new AutoRun(new(clean) { ["primary_decks"] = ClockEgg }, 1);
         var alias = new AutoRun(new(clean) { ["primary_deck"] = ClockEgg }, 1);

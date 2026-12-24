@@ -221,8 +221,29 @@ internal static class HistoryFairOriginProof
         }
         Console.WriteLine("PASS history visible origins: Dagger Mastery, initial weapons, direct locations, heroes/powers, secrets/legacy+modern quests, revealed setaside, graveyard, both viewers, clone/snapshot, privacy");
     }
+    // Fair-label seed 6883020, seat 2, step 31. A hidden copy reached the
+    // history recorder during continuation and was looked up by its empty ID.
+    private static void HiddenCopyPlay()
+    {
+        var game = HistoryFactsProof.Fixture();
+        game.ProjectHistoryForFairView(game.Player1.PlayerId);
+        var player = game.Player1;
+        var hidden = Entity.FromCard(player, Unknown.UnknownCard, zone: player.HandZone);
+        try
+        {
+            Generic.PlayCard(player, hidden, skipPrePhase: true);
+        }
+        catch (NotSupportedException error) when (FairHistory.IsPrivate(error))
+        {
+            Check(!game.HistoryFacts.Query.Plays().Any(), "A masked play cannot publish a card definition.");
+            return;
+        }
+        throw new InvalidOperationException("Playing a masked copy must refuse private history.");
+    }
+
     internal static void Run()
     {
+        HiddenCopyPlay();
         PlayedSecrets();
         VisibleZones();
         var g = HistoryFactsProof.Fixture(); var p = g.Player1;

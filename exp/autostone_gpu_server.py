@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import Future
 from contextlib import nullcontext
+from hashlib import blake2b, sha256
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -19,27 +20,35 @@ from weakref import ref
 import numpy as np
 import torch
 
-from autostone_fast_inference import _validate, prepare_policy_rows, prepare_value_rows, validate_results
+from autostone_fast_inference import (
+    StagingSlot, _validate, prepare_policy_rows, prepare_value_rows, stage_coarse_batch, validate_results,
+)
+from autostone_shm import DeferredResponse, EMPTY_HISTORY, TensorBatch, decode_tensor
 from train_autostone import (
     clock_metrics_from_logits, eot_mask_tag_ids, load_checkpoint, mask_eot_dead_features_row, pack_history,
-    pack_states, strip_global_dead_tags_row,
+    normalize_comp_roles_rows, pack_states, strip_global_dead_tags_row,
 )
 
 
 MAX_FRAME = 64 * 1024 * 1024
-MAX_BATCH = 256
-FAST_BATCH_CHOICES = (32, 64, 128, MAX_BATCH)
+DEFAULT_BATCH = 256
+MAX_BATCH = 512
+FAST_BATCH_CHOICES = (32, 64, 128, DEFAULT_BATCH, MAX_BATCH, 1024)
 POLICY_CACHE_ROWS = 4096
 POLICY_CACHE_KEY_BYTES = 96 * 1024 * 1024
 COALESCE_SEC = 0.001
 FRAME_HEADER = struct.Struct(">I")
 REQUEST_HEADER = struct.Struct("<BBH")
+SLIM_HEADER = struct.Struct("<BBQ")  # mask version, enabled, slot protocol fingerprint
+ARRAY_COUNT = struct.Struct("<i")
 
 
 class FrameReader:
-    def __init__(self, payload, offset=0, *, policy_keys=False):
+    def __init__(self, payload, offset=0, *, policy_keys=False, slim=False, shm=False):
         self.payload = payload
         self.offset = offset
+        self.slim = slim
+        self.bounded = shm or slim
         self.policy_keys = [] if policy_keys and isinstance(payload, bytes) else None
 
     def array(self, dtype, count, width=None):
@@ -49,16 +58,22 @@ class FrameReader:
         return values if width is None else values.reshape(count, width)
 
     def count(self, limit):
-        count = int(self.array("<i4", 1)[0])
+        count, = ARRAY_COUNT.unpack_from(self.payload, self.offset)
+        self.offset += ARRAY_COUNT.size
         if not 0 <= count <= limit:
             raise ValueError(f"Unexpected array length: {count}")
         return count
 
     def state(self, dense_dim, tok_attr_dim, max_comp):
+        if self.slim:
+            flags = self.payload[self.offset]
+            self.offset += 1
+            if flags not in (1, 3):
+                raise ValueError("Expected a pre-masked slim row")
         start = self.offset
         row = {"dense": self.array("<f4", dense_dim)}
         for name in ("deck", "played"):
-            count = self.count(MAX_FRAME // 8)
+            count = self.count(65535 if self.bounded else MAX_FRAME // 8)
             row[name] = self.array("<i4", count)
             row[name + "_counts"] = self.array("<f4", count)
         ntok = self.count(32767)
@@ -71,6 +86,9 @@ class FrameReader:
             row["tok_comp_roles"] = self.array("u1", ntok, max_comp)
         if self.policy_keys is not None:
             self.policy_state_span = start, self.offset
+        if self.slim:
+            row.update(EMPTY_HISTORY, _premasked=True, _is_own_eot=bool(flags & 2))
+            return row
         nev = self.count(256)
         row["ev_src"] = self.array("<i4", nev)
         row["ev_tgt"] = self.array("<i4", nev)
@@ -80,14 +98,15 @@ class FrameReader:
 
     def actions(self, row):
         start = self.offset
-        count = self.count(MAX_FRAME // 34)
+        count = self.count(65535 if self.bounded else MAX_FRAME // 34)
         row["act_info"] = self.array("<i2", count, 5)
         row["act_ids"] = self.array("<i4", count, 2)
         row["act_flags"] = self.array("<f4", count, 4)
         if self.policy_keys is not None:
             lo, hi = self.policy_state_span
             # Include the action count and omit the event count and all events.
-            self.policy_keys.append((self.payload[lo:hi], self.payload[start:self.offset]))
+            key = (self.payload[lo:hi], self.payload[start:self.offset])
+            self.policy_keys.append((*key, b"slim") if self.slim else key)
 
 
 def read_frame(stream):
@@ -133,7 +152,8 @@ def prev_turns_prefix_length(meta):
 
 
 class SamplingRequest:
-    __slots__ = ("loaded_slot", "opcode", "rows", "policy_keys", "results", "future")
+    __slots__ = ("loaded_slot", "opcode", "rows", "policy_keys", "results", "future", "staged", "queued",
+                 "decode_ms", "stage_ms")
 
     def __init__(self, loaded_slot, opcode, rows, policy_keys=None):
         self.loaded_slot = loaded_slot
@@ -142,6 +162,9 @@ class SamplingRequest:
         self.policy_keys = policy_keys
         self.results = []
         self.future = Future()
+        self.staged = None
+        self.queued = perf_counter()
+        self.decode_ms = self.stage_ms = 0.
 
 
 def unpack_slot(loaded_slot):
@@ -185,7 +208,24 @@ def validate_stable_options(device, bf16, compile_model, fast_sampling, policy_c
 class InferenceWorker:
     def __init__(self, device, bf16, compile_model, *, fast_sampling=False,
                  bench_graph_ties=False, bench_audit_ties=False, policy_cache=False, sim_graph=False,
-                 fast_batch=None, stable_sampling=False):
+                 fast_batch=None, stable_sampling=False, async_batch=False, coarse_buckets=False,
+                 padded_coarse=False, fast_dtype="bf16", shm_slots=2, fast_coalesce_us=0):
+        if type(fast_coalesce_us) is not int or not 0 <= fast_coalesce_us <= 1_000_000:
+            raise ValueError("fast_coalesce_us must be in 0..1000000")
+        if fast_coalesce_us and not fast_sampling:
+            raise ValueError("fast_coalesce_us requires fast_sampling")
+        if type(shm_slots) is not int or not 2 <= shm_slots <= 4:
+            raise ValueError("shm_slots must be in 2..4")
+        if fast_dtype not in ("bf16", "fp16"):
+            raise ValueError("fast_dtype must be bf16 or fp16")
+        if (padded_coarse or fast_dtype == "fp16") and not fast_sampling:
+            raise ValueError("--padded-coarse and --fast-dtype=fp16 require --fast-sampling")
+        if stable_sampling and (padded_coarse or fast_dtype == "fp16"):
+            raise ValueError("--stable-sampling is incompatible with --padded-coarse and --fast-dtype=fp16")
+        if async_batch and not fast_sampling:
+            raise ValueError("async_batch requires fast_sampling")
+        if coarse_buckets and not fast_sampling:
+            raise ValueError("coarse_buckets requires fast_sampling")
         if stable_sampling:
             validate_stable_options(device, bf16, compile_model, fast_sampling, policy_cache, sim_graph,
                                     bench_graph_ties, bench_audit_ties)
@@ -205,18 +245,36 @@ class InferenceWorker:
         if sim_graph and (bench_graph_ties or bench_audit_ties or policy_cache):
             raise ValueError("Sim graph is mutually exclusive with tie diagnostics and policy cache")
         self.device = torch.device(device)
-        self.bf16 = bf16
+        self.bf16 = bf16 or fast_dtype == "fp16"  # mixed precision graph eligibility
+        self.fast_dtype = fast_dtype
+        self.padded_coarse = padded_coarse
+        self.shm_slots = shm_slots
         self.compile_model = compile_model
         self.fast_sampling = fast_sampling
+        self.coarse_buckets = coarse_buckets
+        self.async_batch = async_batch and not (bench_graph_ties or bench_audit_ties or sim_graph)
         self.stable_sampling = stable_sampling
-        self.fast_batch = MAX_BATCH if fast_batch is None else fast_batch
+        self.fast_batch = DEFAULT_BATCH if fast_batch is None else fast_batch
+        self.fast_coalesce = fast_coalesce_us / 1_000_000
         self.policy_cache = policy_cache
         self.bench_graph_ties = bench_graph_ties
         self.bench_audit_ties = bench_audit_ties
         self.sim_graph = sim_graph
         self.slots = {}
+        self.checkpoint_hashes = {}
         self.lock = Lock()
         self.queue = SimpleQueue() if fast_sampling else Queue()
+        self.staging = None
+        if ((coarse_buckets or padded_coarse) and self.bf16 and self.device.type == "cuda" and not stable_sampling
+                and not policy_cache):
+            # SHM listeners and TCP handlers can fill a second pinned batch
+            # while the inference thread owns the first. Never wait for space.
+            try:
+                self.staging = Queue(maxsize=shm_slots)
+                for _ in range(shm_slots):
+                    self.staging.put(StagingSlot())
+            except (torch.OutOfMemoryError, MemoryError):
+                self.staging = None
         if fast_sampling:
             self.fast_stats_lock = Lock()
             self.fast_stats = defaultdict(lambda: dict(batches=0, rows=0, mixed_policy_batches=0, errors=0))
@@ -229,8 +287,13 @@ class InferenceWorker:
     def reload(self, slot, path, *, mask_eot_dead_features=None, eot_mask_version=None):
         if not 0 <= slot <= 255:
             raise ValueError("Slot must be in 0..255")
-        model, vocab = load_checkpoint(path, self.device, mask_eot_dead_features=mask_eot_dead_features,
-                                       eot_mask_version=eot_mask_version)
+        digest = sha256()
+        with Path(path).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            stream.seek(0)
+            model, vocab = load_checkpoint(stream, self.device, mask_eot_dead_features=mask_eot_dead_features,
+                                           eot_mask_version=eot_mask_version)
         model.eval()
         predict = model
         if self.compile_model:
@@ -245,15 +308,73 @@ class InferenceWorker:
                     raise ValueError("Reload must preserve the slot vocabulary and protocol cached by C# clients")
             self.slots[slot] = (predict, vocab, model.config, vocab.get("TAG_406", 0),
                                 *eot_mask_tag_ids(vocab, model.config))
+            self.checkpoint_hashes[slot] = digest.hexdigest()
         return vocab
+
+    def enqueue(self, loaded_slot, opcode, rows, policy_keys, *, stage=False):
+        request = SamplingRequest(loaded_slot, opcode, rows, policy_keys)
+        if stage:
+            try:
+                tiles = self.staging.get_nowait()
+            except Empty:
+                pass
+            else:
+                try:
+                    stage_coarse_batch(tiles, loaded_slot[2], rows, opcode != 2, self.async_batch,
+                                       padded_coarse=self.padded_coarse)
+                except (torch.OutOfMemoryError, MemoryError):
+                    tiles.clear()
+                    self.staging.put_nowait(tiles)
+                except BaseException:
+                    self.staging.put_nowait(tiles)
+                    raise
+                else:
+                    request.staged = tiles
+        self.queue.put(request)
+        return request.future
+
+    def accepts_tensor(self, cfg):
+        return (self.fast_sampling and not self.policy_cache and not self.stable_sampling and
+                cfg.history_mode == "none" and cfg.arch_version == 3 and
+                cfg.dense_dim == 128 and cfg.tok_attr_dim == 44 and cfg.max_comp == 6)
+
+    def enqueue_tensor(self, loaded_slot, header, payload, config_id):
+        _, vocab, cfg, *_ = loaded_slot
+        wire_op, _, count = header
+        tiles = None
+        if self.padded_coarse and self.staging is not None and count <= self.fast_batch:
+            try:
+                tiles = self.staging.get_nowait()
+            except Empty:
+                pass
+
+        try:
+            started = perf_counter()
+            rows = decode_tensor(payload, cfg, len(vocab), config_id, expected=header, staging=tiles)
+            decoded = perf_counter()
+            if tiles is not None and (count == self.fast_batch or self.queue.empty()):
+                stage_coarse_batch(tiles, cfg, rows, wire_op == 23, self.async_batch, padded_coarse=True)
+            elif tiles is not None:
+                # A queued frame will probably merge with this one. Retain
+                # the snapshot lease but never advertise stale tiles.
+                tiles.clear()
+                tiles.jobs = None
+            request = SamplingRequest(loaded_slot, wire_op - 20, rows)
+            request.staged = tiles
+            request.decode_ms = (decoded - started) * 1000
+            request.stage_ms = (request.queued - decoded) * 1000
+            self.queue.put(request)
+            return request.future
+        except BaseException:
+            if tiles is not None:
+                self.staging.put_nowait(tiles)
+            raise
 
     def submit(self, loaded_slot, opcode, rows, *, policy_keys=None):
         if self.fast_sampling:
             if not rows:
                 return []
-            request = SamplingRequest(loaded_slot, opcode, rows, policy_keys)
-            self.queue.put(request)
-            return request.future.result(timeout=120)
+            return self.enqueue(loaded_slot, opcode, rows, policy_keys).result(timeout=120)
         model, vocab, cfg, tag406_id, global_strip_ids, eot_strip_ids = unpack_slot(loaded_slot)
         futures = [Future() for _ in rows]
         batch_key = (model, len(vocab), cfg, tag406_id, global_strip_ids, eot_strip_ids, opcode)
@@ -280,7 +401,7 @@ class InferenceWorker:
             if job is None:
                 return
             batches = defaultdict(list)
-            room = MAX_BATCH
+            room = DEFAULT_BATCH
             deadline = perf_counter() + COALESCE_SEC
             stopping = False
             while room:
@@ -289,7 +410,7 @@ class InferenceWorker:
                 if opcode in (4, 5):
                     # A request contributes one future, but its root and candidates share a forward pass.
                     cost = len(rows[0])
-                    take = int(cost <= room or room == MAX_BATCH)
+                    take = int(cost <= room or room == DEFAULT_BATCH)
                 else:
                     take = min(room, len(rows))
                     cost = take
@@ -322,6 +443,7 @@ class InferenceWorker:
 
     def run_fast(self):
         policy_cache = PolicyCache() if self.policy_cache else None
+        tensor_buffers = {} if self.padded_coarse else None
         batch_limit = self.fast_batch
         pending = None
         while True:
@@ -332,11 +454,17 @@ class InferenceWorker:
             batches = {}
             room = batch_limit
             stopping = False
+            deadline = request.queued + self.fast_coalesce
             while room:
                 model, vocab, cfg, tag406_id, global_strip_ids, eot_strip_ids = unpack_slot(request.loaded_slot)
                 opcode = request.opcode
                 start = len(request.results)
                 remaining = len(request.rows) - start
+                # Don't split an already coalesced request across two forwards
+                # just to fill the unused space behind an earlier request.
+                if (self.async_batch or isinstance(request.rows, TensorBatch)) and room < remaining <= batch_limit:
+                    pending = request
+                    break
                 if opcode in (4, 5):
                     # The root and all candidates must stay together, even if oversized.
                     cost = len(request.rows[start])
@@ -346,9 +474,14 @@ class InferenceWorker:
                 if take:
                     merge_policy = self.stable_sampling or cfg.history_mode == "none"
                     batch_op = 3 if opcode == 1 and merge_policy else opcode
-                    key = (id(model), len(vocab), id(cfg), tag406_id, global_strip_ids, eot_strip_ids, batch_op)
+                    tensor = isinstance(request.rows, TensorBatch)
+                    key = (id(model), len(vocab), id(cfg), tag406_id, global_strip_ids, eot_strip_ids, batch_op, tensor)
                     batch_rows, chunks = batches.setdefault(key, ([], []))
-                    batch_rows.extend(request.rows[start:start + take])
+                    if tensor:
+                        batch_rows.append(request.rows if take == len(request.rows)
+                                          else request.rows[start:start + take])
+                    else:
+                        batch_rows.extend(request.rows[start:start + take])
                     chunks.append((request, take))
                     room = max(0, room - cost)
                 if take < remaining:
@@ -356,7 +489,11 @@ class InferenceWorker:
                     break
                 if room:
                     try:
-                        request = self.queue.get_nowait()
+                        # Drain backlog immediately. Only a small fresh batch can
+                        # wait for another producer, never reset the first deadline.
+                        wait = (deadline - perf_counter() if self.fast_coalesce and
+                                batch_limit - room < MAX_BATCH else 0)
+                        request = self.queue.get(timeout=wait) if wait > 0 else self.queue.get_nowait()
                     except Empty:
                         break
                     if request is None:
@@ -364,6 +501,7 @@ class InferenceWorker:
                         break
             for batch_rows, chunks in batches.values():
                 first = chunks[0][0]
+                tensor = isinstance(first.rows, TensorBatch)
                 model, vocab, cfg, tag406_id, global_strip_ids, eot_strip_ids = unpack_slot(first.loaded_slot)
                 mixed = any(request.opcode != first.opcode for request, _ in chunks)
                 opcode = 3 if mixed else first.opcode
@@ -372,6 +510,22 @@ class InferenceWorker:
                 started = perf_counter()
                 try:
                     predict_options = {}
+                    if tensor:
+                        batch_rows = TensorBatch.concat(batch_rows, buffers=tensor_buffers)
+                        timings["tensor_rows"] += len(batch_rows)
+                        timings["tensor_merged_batches"] += len(chunks) > 1
+                        for request, _ in chunks:
+                            if not len(request.results):
+                                timings["tensor_decode_ms"] += request.decode_ms
+                                timings["tensor_stage_ms"] += request.stage_ms
+                    # A merge changes the partition. Reuse one of the held
+                    # slots to gather directly into pinned storage.
+                    if tensor and self.padded_coarse and len(chunks) > 1 and first.staged is not None:
+                        stage_coarse_batch(first.staged, cfg, batch_rows, opcode != 2, self.async_batch,
+                                           padded_coarse=True)
+                        predict_options["staged"] = first.staged
+                    if first.staged is not None and len(chunks) == 1 and len(first.rows) == len(batch_rows):
+                        predict_options["staged"] = first.staged
                     if self.sim_graph and mixed:
                         main_policy_indices = set()
                         offset = 0
@@ -396,12 +550,22 @@ class InferenceWorker:
                         raise ValueError("Unexpected inference result count")
                     offset = 0
                     for request, take in chunks:
-                        request.results.extend(results[offset:offset + take])
+                        if tensor and take == len(request.rows):
+                            request.results = results[offset:offset + take]
+                        else:
+                            request.results.extend(results[offset:offset + take])
                         offset += take
                 except Exception as exc:
                     error = exc
+                finally:
+                    for request, _ in chunks:
+                        if request.staged is not None:
+                            request.staged.jobs = None
+                            self.staging.put_nowait(request.staged)
+                            request.staged = None
                 timings["total_ms"] = (perf_counter() - started) * 1000
                 peak_cache_bytes = timings.pop("peak_cache_bytes", 0)
+                peak_tie_cache_bytes = timings.pop("peak_tie_cache_bytes", 0)
                 batch_size = sum(map(len, batch_rows)) if opcode in (4, 5) else len(batch_rows)
                 with self.fast_stats_lock:
                     stats = self.fast_stats[opcode]
@@ -412,6 +576,7 @@ class InferenceWorker:
                     detail = self.fast_details[opcode]
                     detail.update(timings)
                     detail["peak_cache_bytes"] = max(detail["peak_cache_bytes"], peak_cache_bytes)
+                    detail["peak_tie_cache_bytes"] = max(detail["peak_tie_cache_bytes"], peak_tie_cache_bytes)
                     self.fast_batch_sizes[opcode][batch_size] += 1
                 for request, _ in chunks:
                     if error is not None:
@@ -433,7 +598,11 @@ class InferenceWorker:
                     for key in (
                         "capture_attempts", "captures", "cache_hits", "cache_evictions", "peak_cache_bytes",
                         "graph_batches", "graph_rows", "graph_bucket_rows", "eager_batches", "eager_rows",
+                        "graph_replays", "graph_syncs", "tie_graph_syncs", "graph_sync_ms",
+                        "recovery_syncs", "staged_rows", "parent_budget_misses",
+                        "tensor_rows", "tensor_merged_batches", "tensor_decode_ms", "tensor_stage_ms", "nonfinite_rows",
                         "fallback_batches", "fallback_rows", "tie_rows", "skipped_tie_rows",
+                        "tie_graph_rows", "tie_graph_batches", "tie_graph_ms", "peak_tie_cache_bytes",
                         "audit_policy_rows", "audit_changed_top1", "fallback_unsupported", "fallback_shape",
                         "fallback_cached_failure", "fallback_cuda_error", "fallback_graph_budget",
                         "fallback_legacy", "validation_ms", "graph_ms", "capture_ms", "replay_ms",
@@ -451,19 +620,25 @@ class InferenceWorker:
 
     @torch.inference_mode()
     def predict(self, model, vocab_size, cfg, opcode, rows, *, tag406_id=0, global_strip_ids=frozenset(),
-                eot_strip_ids=None, sampling=None, policy_cache_input=None, main_policy_indices=frozenset()):
+                eot_strip_ids=None, sampling=None, policy_cache_input=None, main_policy_indices=frozenset(),
+                staged=None):
         if getattr(self, "stable_sampling", False) and opcode not in (1, 2, 3):
             raise ValueError("--stable-sampling supports inference opcodes 1, 2 and 3")
+        if isinstance(rows, TensorBatch):
+            # The listener has validated the exact snapshot, including masks.
+            return self._predict_prepared(model, vocab_size, cfg, opcode, rows, rows, None,
+                                          tag406_id, global_strip_ids, eot_strip_ids, sampling, staged=staged)
         grouped = opcode in (4, 5)
         counts = None
         if grouped:
             counts = [len(group) - 1 for group in rows]
             rows = [group[0] for group in rows] + [state for group in rows for state in group[1:]]
+        rows = normalize_comp_roles_rows(rows, cfg)
         policy = opcode in (1, 3)
         started = perf_counter() if sampling is not None else 0
         try:
             native_validated = False
-            if self.fast_sampling:
+            if self.fast_sampling or any(row.get("_premasked") for row in rows):
                 try:
                     from autostone_native_validate import try_validate
                 except ImportError:
@@ -507,7 +682,7 @@ class InferenceWorker:
                                         tag406_id, global_strip_ids, eot_strip_ids, sampling)
         return InferenceWorker._predict_prepared(self, model, vocab_size, cfg, opcode, original_rows, rows, counts,
                                                  tag406_id, global_strip_ids, eot_strip_ids, sampling,
-                                                 main_policy_indices=main_policy_indices)
+                                                 main_policy_indices=main_policy_indices, staged=staged)
 
     def _predict_cached(self, cache, scope, keys, model, vocab_size, cfg, opcode, original_rows, rows,
                         tag406_id, global_strip_ids, eot_strip_ids, sampling):
@@ -556,7 +731,8 @@ class InferenceWorker:
         return results
 
     def _predict_prepared(self, model, vocab_size, cfg, opcode, original_rows, rows, counts,
-                          tag406_id, global_strip_ids, eot_strip_ids, sampling, *, main_policy_indices=frozenset()):
+                          tag406_id, global_strip_ids, eot_strip_ids, sampling, *, main_policy_indices=frozenset(),
+                          staged=None):
         if getattr(self, "stable_sampling", False):
             from autostone_fast_inference import predict_stable_batch
 
@@ -574,7 +750,8 @@ class InferenceWorker:
                     sampling["eager_ms"] += (perf_counter() - started) * 1000
 
             return predict_stable_batch(model, vocab_size, cfg, opcode, rows, device=self.device,
-                                        bf16=self.bf16, stats=sampling, eager_row=eager_row)
+                                        bf16=self.bf16, stats=sampling, eager_row=eager_row,
+                                        coarse_buckets=getattr(self, "coarse_buckets", False))
         policy = opcode in (1, 3)
         use_fast = self.fast_sampling and opcode in (1, 2, 3) and cfg.history_mode in ("none", "full")
         graph_results, retry = NotImplemented, []
@@ -584,11 +761,21 @@ class InferenceWorker:
 
             if sampling is None:
                 sampling = Counter()
+            graph_batches_before = sampling["graph_batches"]
             started = perf_counter()
             try:
                 if hasattr(fast, "predict_fast_batch"):
+                    options = {"async_batch": True} if getattr(self, "async_batch", False) else {}
+                    if getattr(self, "coarse_buckets", False):
+                        options["coarse_buckets"] = True
+                    if getattr(self, "padded_coarse", False):
+                        options["padded_coarse"] = True
+                    if getattr(self, "fast_dtype", "bf16") == "fp16":
+                        options["fast_dtype"] = "fp16"
+                    if staged is not None:
+                        options["staged"] = staged
                     attempt = fast.predict_fast_batch(model, vocab_size, cfg, opcode, rows,
-                                                      device=self.device, bf16=self.bf16, stats=sampling)
+                                                      device=self.device, bf16=self.bf16, stats=sampling, **options)
                     if attempt is not NotImplemented:
                         graph_results, retry = attempt
                 elif cfg.history_mode == "none":
@@ -609,17 +796,21 @@ class InferenceWorker:
             finally:
                 sampling["graph_ms"] += (perf_counter() - started) * 1000
             if graph_results is not NotImplemented:
-                sampling["graph_batches"] += 1
-                if retry:
-                    sampling["tie_rows"] += len(retry)
-                    if policy and getattr(self, "bench_graph_ties", False):
-                        sampling["skipped_tie_rows"] += len(retry)
-                        retry = []
+                if sampling["graph_batches"] == graph_batches_before:
+                    sampling["graph_batches"] += 1  # Unpartitioned legacy backend.
+                if retry and policy:
+                    # An absent result is a mandatory eager row, even in tie diagnostics.
+                    ties = {i for i in retry if graph_results[i] is not None}
+                    sampling["tie_rows"] += len(ties)
+                    if getattr(self, "bench_graph_ties", False):
+                        skip = ties
                     elif opcode == 3 and cfg.history_mode == "none" and getattr(self, "sim_graph", False):
-                        # A mixed batch uses opcode 3 but must still retry its opcode 1 ties.
-                        original_tie_count = len(retry)
-                        retry = [i for i in retry if i in main_policy_indices]
-                        sampling["skipped_tie_rows"] += original_tie_count - len(retry)
+                        skip = ties - main_policy_indices
+                    else:
+                        skip = set()
+                    if skip:
+                        sampling["skipped_tie_rows"] += len(skip)
+                        retry = [i for i in retry if i not in skip]
                 if not retry:
                     sampling["graph_rows"] += len(rows)
                     return graph_results
@@ -645,7 +836,10 @@ class InferenceWorker:
                 sampling["eager_ms"] += (perf_counter() - started) * 1000
         if policy and getattr(self, "bench_audit_ties", False) and graph_results is not NotImplemented:
             graph_recomputed = (graph_results[i] for i in retry) if retry else graph_results
-            for (_, graph_logits), (_, eager_logits) in zip(graph_recomputed, results):
+            for predicted, (_, eager_logits) in zip(graph_recomputed, results):
+                if predicted is None:
+                    continue
+                _, graph_logits = predicted
                 if len(graph_logits) and len(eager_logits):
                     sampling["audit_policy_rows"] += 1
                     sampling["audit_changed_top1"] += int(np.argmax(graph_logits) != np.argmax(eager_logits))
@@ -658,11 +852,13 @@ class InferenceWorker:
     def _predict_eager(self, model, cfg, opcode, rows, counts, *, sampling=None):
         grouped = counts is not None
         started = perf_counter() if sampling is not None else 0
-        histories = []
-        for row in rows:
-            if cfg.history_mode == "none":
-                histories.append({k: row[k][:0] for k in ("ev_src", "ev_tgt", "ev_meta", "ev_delta")})
-            else:
+        if isinstance(rows, TensorBatch):
+            rows = list(rows)
+        if cfg.history_mode == "none":
+            histories = [EMPTY_HISTORY] * len(rows)
+        else:
+            histories = []
+            for row in rows:
                 end = (prev_turns_prefix_length(row["ev_meta"])
                        if cfg.history_mode == "prev_turns" else len(row["ev_meta"]))
                 histories.append({k: row[k][:end][-cfg.max_events:]
@@ -678,7 +874,9 @@ class InferenceWorker:
             batch = pack(rows, histories, self.device, cfg)
         if sampling is not None:
             sampling["eager_pack_ms"] += (perf_counter() - started) * 1000
-        with (torch.autocast(self.device.type, dtype=torch.bfloat16) if self.bf16 else nullcontext()):
+        # FP16 overflow recovery must re-evaluate in the checkpoint's FP32 precision.
+        use_bf16 = self.bf16 and getattr(self, "fast_dtype", "bf16") == "bf16"
+        with (torch.autocast(self.device.type, dtype=torch.bfloat16) if use_bf16 else nullcontext()):
             output = model(batch, return_aux=False, return_rep=grouped)
             if grouped:
                 rep = output["state_rep"]
@@ -730,31 +928,68 @@ class AutoServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
-    def __init__(self, address, worker, *, static_weights=False):
+    def __init__(self, address, worker, *, static_weights=False, enable_shm=False, shm_slots=None):
+        slots = getattr(worker, "shm_slots", 2) if shm_slots is None else shm_slots
+        if type(slots) is not int or not 2 <= slots <= 4:
+            raise ValueError("shm_slots must be in 2..4")
         super().__init__(address, Handler)
         self.worker = worker
         self.static_weights = static_weights
+        self.enable_shm = enable_shm
+        self.shm_slots = slots
+        self.channels = set()
+        self.channel_lock = Lock()
+        self.wire_configs = {}
         self.stats_lock = Lock()
         self.latencies = defaultdict(lambda: deque(maxlen=10000))
         self.counts = defaultdict(int)
+
+    def server_close(self):
+        with self.channel_lock:
+            self.enable_shm = False
+            channels = tuple(self.channels)
+        for channel in channels:
+            channel.close()
+        super().server_close()
 
     def track(self, opcode, started):
         with self.stats_lock:
             self.counts[opcode] += 1
             self.latencies[opcode].append((perf_counter() - started) * 1000)
 
+    def wire_config(self, slot, loaded_slot):
+        # Called under worker.lock. Reuse the fingerprint across weight-only reloads.
+        # Exclude model references so old CUDA weights can be released immediately.
+        fields = unpack_slot(loaded_slot)[1:]
+        cached = self.wire_configs.get(slot)
+        if cached is not None and cached[0][0] is fields[0] and cached[0] == fields:
+            return cached[1]
+        vocab, cfg, tag, global_ids, eot_ids = fields
+        if eot_ids is None:
+            eot_ids = {tag} if tag > 0 else ()
+        result = dict(vocab=vocab, arch_version=cfg.arch_version, dense_dim=cfg.dense_dim,
+                      tok_attr_dim=cfg.tok_attr_dim, max_comp=cfg.max_comp,
+                      has_delta_head=cfg.use_delta_head, has_clock_head=cfg.use_clock_head,
+                      history_mode=cfg.history_mode, eot_mask_version=getattr(cfg, "eot_mask_version", 1),
+                      mask_eot_dead_features=cfg.mask_eot_dead_features, tag406_id=tag,
+                      global_strip_ids=sorted(global_ids), eot_strip_ids=sorted(eot_ids))
+        digest = blake2b(json.dumps(result, sort_keys=True).encode(), digest_size=8).digest()
+        result["slim_config_id"] = int.from_bytes(digest, "little")
+        # Provenance changes on a weight-only reload, the slim protocol does not.
+        checkpoint_hash = getattr(self.worker, "checkpoint_hashes", {}).get(slot)
+        if checkpoint_hash:
+            result["checkpoint_sha256"] = checkpoint_hash
+        if self.static_weights:
+            result["static_weights"] = True
+        self.wire_configs[slot] = fields, result
+        return result
+
     def control(self, request):
         op = request["op"]
         slot = int(request.get("slot", 0))
         if op == "vocab":
             with self.worker.lock:
-                _, vocab, cfg, *_ = self.worker.slots[slot]
-            result = {"vocab": vocab, "arch_version": cfg.arch_version, "dense_dim": cfg.dense_dim,
-                      "tok_attr_dim": cfg.tok_attr_dim, "max_comp": cfg.max_comp,
-                      "has_delta_head": cfg.use_delta_head, "has_clock_head": cfg.use_clock_head}
-            if self.static_weights:
-                result.update(static_weights=True, history_mode=cfg.history_mode)
-            return result
+                return self.wire_config(slot, self.worker.slots[slot])
         if op == "reload":
             if self.static_weights:
                 raise ValueError("Reload is disabled with --static-weights")
@@ -796,6 +1031,9 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 if opcode == 0:
                     request = json.loads(payload[1:])
+                    if request["op"] == "shm_open":
+                        self.open_shm(request)
+                        return
                     response = b"\x00" + json.dumps(self.server.control(request)).encode()
                     stop = request["op"] == "shutdown"
                 else:
@@ -814,16 +1052,90 @@ class Handler(socketserver.StreamRequestHandler):
                 self.server.shutdown()
                 return
 
-    def infer(self, payload):
+    def open_shm(self, request):
+        from autostone_shm import ShmChannel
+
+        slot = request.get("slot", 0)
+        version = request.get("version", 1)
+        slots = request.get("slots", self.server.shm_slots)
+        tensor = request.get("tensor", False)
+        if type(slot) is not int or not 0 <= slot <= 255 or type(version) is not int or version != 1:
+            raise ValueError("Invalid SHM slot or protocol version")
+        if type(slots) is not int or not 2 <= slots <= 4 or type(tensor) is not bool:
+            raise ValueError("Invalid SHM ring slots or tensor option")
+        with self.server.worker.lock:
+            if slot not in self.server.worker.slots:
+                raise ValueError("Unknown AutoStone SHM slot")
+            if tensor:
+                tensor = self.server.worker.accepts_tensor(self.server.worker.slots[slot][2])
+
+        channel = None
+        try:
+            with self.server.channel_lock:
+                if not self.server.enable_shm:
+                    raise ValueError("Start the AutoStone server with --enable-shm")
+                channel = ShmChannel(lambda payload: self.infer(payload, shm=True, expected_slot=slot),
+                                     slot, slots=slots, tensor=tensor)
+                channel.start()
+                self.server.channels.add(channel)
+            self.wfile.write(frame(b"\x00" + json.dumps(channel.info).encode()))
+            # This socket now only owns the lease. EOF releases the names even on a client crash.
+            self.connection.settimeout(1)
+            while not channel.closed.is_set():
+                try:
+                    self.connection.recv(1)
+                    break
+                except socket.timeout:
+                    continue
+        except OSError:
+            if channel is None:
+                raise
+        finally:
+            if channel is not None:
+                channel.close()
+                with self.server.channel_lock:
+                    self.server.channels.discard(channel)
+
+    def infer(self, payload, *, shm=False, expected_slot=None):
+        started = perf_counter() if shm else None
         op, slot, count = REQUEST_HEADER.unpack_from(payload)
+        tensor = op in (22, 23)
+        if (expected_slot is not None and slot != expected_slot) or (isinstance(payload, memoryview) and not tensor):
+            raise ValueError("Invalid shared-memory lease")
+        slim = op in (11, 12, 13)
+        offset = REQUEST_HEADER.size
         worker = self.server.worker
         with worker.lock:
             loaded_slot = worker.slots[slot]
-        model, _, cfg, *_ = loaded_slot
-        reader = FrameReader(payload, REQUEST_HEADER.size,
+            if tensor:
+                if not shm or not worker.accepts_tensor(loaded_slot[2]):
+                    raise ValueError("Tensor wire requires a compatible SHM sampling slot")
+                options = self.server.wire_config(slot, loaded_slot)
+            elif slim:
+                options = self.server.wire_config(slot, loaded_slot)
+                if options["history_mode"] != "none" or SLIM_HEADER.unpack_from(payload, offset) != (
+                    options["eot_mask_version"], options["mask_eot_dead_features"], options["slim_config_id"]
+                ):
+                    raise ValueError("Slim wire configuration does not match the loaded slot")
+                offset += SLIM_HEADER.size
+                op -= 10  # Preserve primary/simulation policy and response semantics.
+        if tensor:
+            future = worker.enqueue_tensor(loaded_slot, (op, slot, count), payload, options["slim_config_id"])
+            return self.deferred(future, op - 20, count, op, started)
+        model, vocab, cfg, *_ = loaded_slot
+        reader = FrameReader(payload, offset, slim=slim, shm=shm,
                              policy_keys=worker.policy_cache and cacheable_policy(model, cfg, op))
         widths = cfg.dense_dim, cfg.tok_attr_dim, cfg.max_comp
-        if op == 1 and count == 0:
+        rows = NotImplemented
+        if shm and slim and ((op == 1 and not count) or (op in (2, 3) and count)):
+            from autostone_shm import decode_slim
+            rows = decode_slim(payload, offset, count or 1, op != 2, cfg, len(vocab))
+        packed = rows is not NotImplemented
+        if packed:
+            reader.offset = len(payload)  # The packed decoder verifies the entire immutable frame.
+            if reader.policy_keys is not None:
+                reader.policy_keys = [row.policy_key for row in rows]
+        elif op == 1 and count == 0:
             rows = [reader.state(*widths)]
             reader.actions(rows[0])
         elif op == 2 and count:
@@ -844,16 +1156,50 @@ class Handler(socketserver.StreamRequestHandler):
             raise ValueError("Invalid inference opcode or count")
         if reader.offset != len(payload):
             raise ValueError("Trailing bytes in AutoStone request")
+        stage = (slim and isinstance(worker, InferenceWorker) and worker.staging is not None
+                 and 32 <= len(rows) <= worker.fast_batch)
+        if (shm or stage) and not packed:
+            raw_rows = rows[0] if op in (4, 5) else rows
+            raw_rows = normalize_comp_roles_rows(raw_rows, cfg)
+            rows = [raw_rows] if op in (4, 5) else raw_rows
+            _validate(raw_rows, cfg, len(vocab), op in (1, 3))
+            if not slim:
+                fields = ("dense", "deck_counts", "played_counts", "tok_attrs", "ev_delta", "act_flags")
+                if any(not np.isfinite(row[key]).all() for row in raw_rows for key in fields if key in row):
+                    raise ValueError("Nonfinite AutoStone SHM feature")
+        if stage or (shm and isinstance(worker, InferenceWorker) and worker.fast_sampling):
+            future = (worker.enqueue(loaded_slot, op, rows, reader.policy_keys, stage=True) if stage
+                      else worker.enqueue(loaded_slot, op, rows, reader.policy_keys))
+            if not shm:
+                return self.encode_response(op, count, future.result(timeout=120))
+            return self.deferred(future, op, count, payload[0], started)
         if reader.policy_keys is None:
             results = worker.submit(loaded_slot, op, rows)
         else:
             results = worker.submit(loaded_slot, op, rows, policy_keys=reader.policy_keys)
+        response = self.encode_response(op, count, results)
+        if shm:
+            self.server.track(payload[0], started)
+        return response
+
+    def deferred(self, future, op, count, wire_op, started):
+        def encode(results):
+            response = self.encode_response(op, count, results)
+            self.server.track(wire_op, started)
+            return response
+
+        return DeferredResponse(future, encode)
+
+    @staticmethod
+    def encode_response(op, count, results):
         if op in (4, 5):
             return bytes([op]) + b"".join(array.astype("<f4", copy=False).tobytes() for array in results[0])
         if op == 1:
             value, logits = results[0]
             return struct.pack("<Bfi", 0, value, len(logits)) + logits.astype("<f4", copy=False).tobytes()
         if op == 3:
+            if hasattr(results, "encode"):
+                return results.encode()
             response = bytearray(struct.pack("<Bi", 0, count))
             for value, logits in results:
                 response.extend(struct.pack("<fi", value, len(logits)))
@@ -871,11 +1217,24 @@ def main():
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--fast-sampling", action="store_true",
-                        help="Enable opportunistic batching and CUDA graphs for supported BF16 sampling inference.")
+                        help="Enable opportunistic batching and CUDA graphs for supported sampling inference.")
+    parser.add_argument("--fast-dtype", choices=("bf16", "fp16"), default="bf16",
+                        help="Mixed precision for sampling graphs. FP16 enables mixed precision directly.")
+    parser.add_argument("--enable-shm", action="store_true", help="Allow Windows shared memory on local connections.")
+    parser.add_argument("--shm-slots", type=int, choices=(2, 3, 4), default=2,
+                        help="Default outstanding frames per Windows SHM channel.")
+    parser.add_argument("--async-batch", action="store_true",
+                        help="Enable adaptive graph shapes and FP32 policy tie retries with fast sampling.")
+    parser.add_argument("--coarse-buckets", action="store_true",
+                        help="Group history-free rows into three enclosing widths and pre-stage slim frames.")
+    parser.add_argument("--padded-coarse", action="store_true",
+                        help="Replay up to three tight graph widths in one history-free sampling wave.")
+    parser.add_argument("--fast-coalesce-us", type=int, default=0,
+                        help="Maximum queue age for merging small sampling batches across clients (default 0).")
     parser.add_argument("--stable-sampling", action="store_true",
                         help="Use per-row deterministic CUDA BF16 inference shapes for opcodes 1, 2 and 3.")
     parser.add_argument("--fast-batch", type=int, choices=FAST_BATCH_CHOICES,
-                        help=f"Batch row limit with --fast-sampling (default: {MAX_BATCH}).")
+                        help=f"Batch row limit with --fast-sampling (default: {DEFAULT_BATCH}).")
     parser.add_argument("--policy-cache", action="store_true",
                         help="Reuse exact no-history policy rows with --fast-sampling.")
     parser.add_argument("--static-weights", action="store_true",
@@ -893,7 +1252,11 @@ def main():
     parser.add_argument("--eot-mask-version", type=int, choices=(1, 2, 3), default=None,
                         help="Override the initial slot 0 end-of-turn mask version. Versions 2 and 3 enable masking.")
     args = parser.parse_args()
+    if (args.padded_coarse or args.fast_dtype == "fp16") and not args.fast_sampling:
+        parser.error("--padded-coarse and --fast-dtype=fp16 require --fast-sampling")
     if args.stable_sampling:
+        if args.padded_coarse or args.fast_dtype == "fp16":
+            parser.error("--stable-sampling is incompatible with --padded-coarse and --fast-dtype=fp16")
         try:
             validate_stable_options(args.device, args.bf16, args.compile, args.fast_sampling, args.policy_cache,
                                     args.sim_graph, args.bench_graph_ties, args.bench_audit_ties)
@@ -901,6 +1264,12 @@ def main():
             parser.error(str(error))
     if args.fast_batch is not None and not args.fast_sampling:
         parser.error("--fast-batch requires --fast-sampling")
+    if not 0 <= args.fast_coalesce_us <= 1_000_000 or (args.fast_coalesce_us and not args.fast_sampling):
+        parser.error("--fast-coalesce-us requires --fast-sampling and a delay in 0..1000000")
+    if args.async_batch and not args.fast_sampling:
+        parser.error("--async-batch requires --fast-sampling")
+    if args.coarse_buckets and not args.fast_sampling:
+        parser.error("--coarse-buckets requires --fast-sampling")
     if (args.bench_graph_ties or args.bench_audit_ties) and not args.fast_sampling:
         parser.error("tie diagnostics require --fast-sampling")
     if args.policy_cache and not args.fast_sampling:
@@ -917,14 +1286,18 @@ def main():
     worker = InferenceWorker(args.device, args.bf16, args.compile, fast_sampling=args.fast_sampling,
                              bench_graph_ties=args.bench_graph_ties, bench_audit_ties=args.bench_audit_ties,
                              policy_cache=args.policy_cache, sim_graph=args.sim_graph, fast_batch=args.fast_batch,
-                             stable_sampling=args.stable_sampling)
+                             stable_sampling=args.stable_sampling, async_batch=args.async_batch,
+                             coarse_buckets=args.coarse_buckets, padded_coarse=args.padded_coarse,
+                             fast_dtype=args.fast_dtype, shm_slots=args.shm_slots,
+                             fast_coalesce_us=args.fast_coalesce_us)
     try:
         mask_override = True if args.eot_mask_version in (2, 3) else args.mask_eot_dead_features
         worker.reload(0, args.ckpt0, mask_eot_dead_features=mask_override,
                       eot_mask_version=args.eot_mask_version)
         if args.ckpt1:
             worker.reload(1, args.ckpt1)
-        with AutoServer(("127.0.0.1", args.port), worker, static_weights=args.static_weights) as server:
+        with AutoServer(("127.0.0.1", args.port), worker, static_weights=args.static_weights,
+                        enable_shm=args.enable_shm) as server:
             print(f"READY {server.server_address[1]}", flush=True)
             server.serve_forever()
     finally:

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using SabberStoneCore.Actions;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -93,12 +95,6 @@ internal static partial class TurnValueExperiment
         return (index, count);
     }
 
-    private static void SrbSeedRange(int first, int count)
-    {
-        if (first < 0 || count < 1 || (long)first + count > 7000000)
-            throw new ArgumentException("SRB seeds must be below the held-out range starting at 7000000.");
-    }
-
     public static int AutoStoneCrnVerify(string[] args)
     {
         var options = V7Options(args);
@@ -106,12 +102,12 @@ internal static partial class TurnValueExperiment
         options.TryAdd("workers", "8");
         int cases = SrbPositive(options, "cases", 200);
         var run = new AutoRun(options, seeds: 1);
-        SrbSeedRange(run.First, cases);
+        ValidateDevSeedRange(run.First, cases, options);
         int identical = 0, outcomeDiff = 0, turnDiff = 0, eitherDiff = 0, errors = 0;
         Parallel.For(0, cases, new ParallelOptions { MaxDegreeOfParallelism = run.Workers }, i =>
         {
             int seed = run.First + i;
-            var (primary, opponent) = V7DeckPair(run.Decks, seed);
+            var (primary, opponent) = run.DeckPair(seed);
             var game = CreateGame(primary, opponent, i % 2 + 1, seed, run.Meta);
             int step = 0, turn = 4 + i % 5;
             try
@@ -192,9 +188,8 @@ internal static partial class TurnValueExperiment
         using var v5Guard = V5PathGuard.Forbid();
         long v5HitsBefore = V5PathGuard.Hits;
         var run = new AutoRun(options, seeds: 1);
-        SrbSeedRange(run.First, cases);
         int totalCases = Math.Max(cases, nonLeakCases);
-        if (totalCases > cases) SrbSeedRange(run.First, totalCases);
+        ValidateDevSeedRange(run.First, totalCases, options);
         using var client = p1 && !mock ? new AutoStoneGpuClient(modelSpec) : null;
         IAutoStoneEvaluator model = p1 && mock ? new SrbMockEvaluator() : client;
         var search = AutoSearch(new Dictionary<string, string>()) with
@@ -308,7 +303,7 @@ internal static partial class TurnValueExperiment
     private static (SrbPosition Position, SrbEndpoint Endpoint, int Step) SrbSimLabelEndpoint(
         AutoRun run, int seed, int seat, int targetTurn)
     {
-        var (primary, opponent) = V7DeckPair(run.Decks, seed);
+        var (primary, opponent) = run.DeckPair(seed);
         foreach (int turn in new[] { targetTurn, 3, 1 })
         {
             var game = CreateGame(primary, opponent, seat, seed, run.Meta);
@@ -383,12 +378,631 @@ internal static partial class TurnValueExperiment
             CardClass ownClass, CardClass oppClass, int seed, int drawsPerMask) => [];
     }
 
+    // Proposal, replay and continuation only receive the actor's observations.
+    private sealed record FairObservation(int Seed, int Seat, int Step, ImportedDeck Own, AutoMatchTrace Trace,
+        FairBotState.FairWorldTemplate Template)
+    {
+        public static FairObservation Project(Game source, AutoMatchTrace trace, ImportedDeck own, int seed,
+            int seat, int step) => new(seed, seat, step, own, trace.ForFairRoot(source, seat),
+                FairBotState.CreateTemplate(source, seat, DeckStyle.Control, SrbFairOptions(trace.Ledger(seat), maskHand: true)));
+
+        public FairSample Sample(int salt)
+        {
+            var view = Template.Instantiate(salt);
+            var secrets = view.PlausibleOpponentSecretWorlds(out _, out _);
+            if (secrets.Count > 0)
+                view = view.WithOpponentSecrets(secrets[new Random(Salt(salt, Seat, 13)).Next(secrets.Count)], 0);
+            var game = TruncatedFairWorld(view, Own, Seat, salt);
+            var trace = Trace.ForkReplay();
+            trace.StartFairDecks(game, Seat, view.Facts.OwnDeckKnowledge);
+            return new FairSample(game, trace, view.WithSampledWorld(game));
+        }
+    }
+
+    private sealed record FairSample(Game Game, AutoMatchTrace Trace, FairBotState View)
+    {
+        public string Digest() => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new[] { Game.Player1, Game.Player2 }.Select(p => new
+            {
+                Hand = p.HandZone.Select(CardKey), Deck = p.DeckZone.Select(CardKey),
+                Secrets = p.SecretZone.Select(CardKey)
+            }))));
+
+        private static string CardKey(IPlayable card) => $"{card.Id}:{card.Card.Id}";
+    }
+
+    private sealed record FairSettings(AutoRun Run, IAutoStoneEvaluator Proposer, IAutoStoneEvaluator Model0,
+        IAutoStoneEvaluator Model1, AutoSearchOptions Search, AutoSearchOptions Continuation,
+        int Worlds, int MaxCandidates, int ChallengerPool);
+    private sealed record FairCandidate(int ProposalRank, double ProposalProb, double InclusionProb,
+        AutoAction FirstAction, int[] ActionSteps, AutoState EndpointState, AutoEvent[] DeltaEvents,
+        bool Stochastic, double[] Outcomes);
+    private readonly record struct FairOutcome(int TurnsToEnd, int HeroHp, int OppHp, bool Terminal);
+    private sealed record FairMetadata(int Turn, string ActiveHero, string OppHero, float RootV,
+        FairCandidate[] Candidates, float[] RootLogits, double[] RootPi, FairOutcome[] Outcomes);
+    private sealed record FairLabel(int Seed, int Seat, int StepIndex, string LabelMode, AutoState RootState,
+        AutoEvent[] RootEvents, int ProposalSeed, string ProposalDigest, int[] WorldSeeds, string[] WorldDigests,
+        FairCandidate[] Candidates = null, AutoAction? A0Action = null, AutoAction? A1Action = null,
+        double? A1Prob = null, double? InclusionProb = null, double[] Outcomes0 = null, double[] Outcomes1 = null,
+        [property: JsonIgnore] FairMetadata Metadata = null);
+    private sealed record FairPlan(BotAction[] Moves, string[] After, FairCandidate Candidate);
+
+    private static readonly JsonSerializerOptions FairJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private static FairSettings FairParameters(Dictionary<string, string> options, AutoRun run,
+        IAutoStoneEvaluator proposer, IAutoStoneEvaluator model0, IAutoStoneEvaluator model1)
+    {
+        int max = SrbPositive(options, "max_candidates", 4);
+        if (max is < 2 or > 4) throw new ArgumentException("Expected max_candidates in 2..4.");
+        int k = SrbPositive(options, "rollout_k", 8);
+        int contK = SrbPositive(options, "cont_k", 1);
+        double temp = V7Double(options, "cont_temp", 0);
+        if (k is < 2 or > ushort.MaxValue || contK > ushort.MaxValue || !double.IsFinite(temp) || temp < 0)
+            throw new ArgumentException("Expected rollout_k in 2..65535, cont_k in 1..65535 and finite cont_temp >= 0.");
+        var search = AutoSearch([]) with
+        {
+            RolloutK = k, RolloutTemp = 0, SearchMode = "gumbel", GumbelScale = 0, ReplyMode = "none",
+            GumbelM = SrbPositive(options, "gumbel_m", 8), LethalK = 0, DeterministicSearch = true,
+            SampleTurn = ReadSampleTurn(options), ShardFormat = ReadShardFormat(options),
+            NnDedup = SrbFlag(options, "nn_dedup", false), ProfilePhases = SrbFlag(options, "profile_phases", false)
+        };
+        return new FairSettings(run, proposer, model0, model1, search,
+            search with { RolloutK = contK, RolloutTemp = temp }, SrbPositive(options, "n_worlds", 2),
+            max, SrbPositive(options, "challenger_pool", 6));
+    }
+
+    // A matching pending-choice flag alone could replay a different discovery.
+    private static string FairReplayKey(Game game, int seat)
+    {
+        string key = StrictPlanKey(game, seat);
+        var choice = Seat(game, seat).Choice;
+        return choice == null ? key : key + "|" + string.Join(",", choice.Choices.Select(id => AutoCardId(game.IdEntityDic[id])));
+    }
+
+    private static FairPlan FairDescribePlan(FairSample sample, FairProposal proposal, BotAction rootMove,
+        AutoAction action, int seat, int worlds)
+    {
+        BotAction[] moves = proposal.Lane?.Path.ToArray() ?? [rootMove];
+        if (moves.Length == 0 || !rootMove.Equals(moves[0]))
+            throw new InvalidDataException("Plan does not start with the selected root action.");
+
+        var game = sample.Game.CloneExact(history: true);
+        var trace = sample.Trace.ForkReplay();
+        int cursor = trace.Log(seat).Count;
+        var indices = new int[moves.Length];
+        var after = new string[moves.Length];
+        int applied = 0;
+        bool stochastic = false;
+        for (int i = 0; i < moves.Length; i++)
+        {
+            if (game.State == State.COMPLETE || game.CurrentPlayer.PlayerId != seat) break;
+            var legal = Legal(game, i);
+            int index = legal.FindIndex(moves[i].Matches);
+            if (index < 0 || legal[index].Controller.PlayerId != seat) break;
+            indices[i] = index;
+            ComboApply(game, trace, legal, legal[index]);
+            // Match FairBotState.ApplyCore before the next choice. An unredacted Watfin
+            // pick can grant a bonus and shift the entity IDs of subsequent summons.
+            DiscoverRealRules.RedactSuspiciousOffers(game);
+            trace.BeforeDecision(game);
+            after[i] = FairReplayKey(game, seat);
+            applied++;
+            if (proposal.Lane != null && after[i] != proposal.Lane.ProposalAfter[i])
+            {
+                stochastic = true;
+                break;
+            }
+        }
+        if (applied == 0) throw new InvalidDataException("First action was not legal in the proposal world.");
+        if (applied < moves.Length)
+        {
+            stochastic = true;
+            moves = moves[..applied];
+            after = after[..applied];
+            indices = indices[..applied];
+        }
+        var endpoint = SrbEncode(game, trace, seat).State;
+        return new FairPlan(moves, after, new FairCandidate(proposal.Rank, proposal.ProposalProb, proposal.InclusionProb,
+            action, indices, endpoint, trace.Log(seat).Since(cursor), stochastic, new double[worlds]));
+    }
+
+    private static FairLabel LabelFairRoot(FairObservation root, FairSettings cfg, string mode,
+        AutoStoneAsyncBatcher batcher = null, RolloutProfile profile = null)
+    {
+        int seat = root.Seat, proposalSeed = Salt(root.Seed, seat, root.Step, -1);
+        var sample = root.Sample(proposalSeed);
+        var game = sample.Game;
+        var ctrl = Seat(game, seat);
+        var facts = sample.View.Facts;
+        var tasks = AutoFilterActions(Legal(game, root.Step), facts, ctrl.Choice != null);
+        if (tasks.Length < 2 || tasks[0].Controller.PlayerId != seat) return null;
+        GumbelSearchSnapshot snapshot = null;
+        var policy = new AutoStoneSeatPolicy(cfg.Proposer, proposalSeed, seat, root.Own, 0, 0, cfg.Search,
+            sample.Trace, 0, 4) { ObserveGumbel = s => snapshot = s };
+        // Proposals bypass Choose, unlike continuation decisions.
+        using var turnCache = cfg.Search.NnDedup ? sample.Trace.BeginTurnCache(cfg.Proposer, game.Turn, seat) : default;
+        var (value, logits) = policy.EvaluateRoot(game, ctrl, facts, tasks, out var state, out var actions);
+        var result = policy.ChooseGumbelSearch(game, tasks, value, logits, false, false,
+            rootSample: state, proposalRoot: sample.View);
+        bool siblings = mode == "siblings";
+        var rng = new Random(Salt(proposalSeed, seat, 17));
+        var proposals = siblings ? FairSiblingPlans(snapshot, result, cfg.MaxCandidates, rng)
+            : FairFirstActions(snapshot, result, cfg.ChallengerPool, rng);
+        if (proposals.Length < 2) return null;
+        var plans = proposals.Select(p => FairDescribePlan(sample, p, snapshot.Moves[p.RootIndex],
+            actions[p.RootIndex], seat, cfg.Worlds)).ToArray();
+        var candidates = plans.Select(plan => plan.Candidate).ToArray();
+
+        var seeds = new int[cfg.Worlds];
+        var digests = new string[cfg.Worlds];
+        int count = checked(cfg.Worlds * plans.Length);
+        var outcomes = cfg.Search.ShardFormat == "bin" ? new FairOutcome[count] : null;
+        var diverged = new bool[count];
+        var worlds = new (FairSample Sample, int Used)[cfg.Worlds];
+        bool fastPath = FairBotState.FastPath;
+        if (batcher == null)
+            for (int index = 0; index < count; ++index) Continue(index);
+        else batcher.RunContinuations(count, Continue);
+
+        for (int index = 0; index < count; ++index)
+            if (diverged[index])
+            {
+                int i = index % plans.Length;
+                candidates[i] = candidates[i] with { Stochastic = true };
+            }
+        var metadata = outcomes == null ? null : new FairMetadata(game.Turn, ctrl.Hero.Card.Id, ctrl.Opponent.Hero.Card.Id,
+            value, candidates, proposals.Select(p => logits[p.RootIndex]).ToArray(),
+            proposals.Select(p => p.ProposalProb).ToArray(), outcomes);
+        var label = new FairLabel(root.Seed, seat, root.Step, mode, state, sample.Trace.Log(seat).All(),
+            proposalSeed, sample.Digest(), seeds, digests, Metadata: metadata);
+        return siblings ? label with { Candidates = candidates } : label with
+        {
+            A0Action = candidates[0].FirstAction, A1Action = candidates[1].FirstAction,
+            A1Prob = candidates[1].InclusionProb, InclusionProb = candidates[1].InclusionProb,
+            Outcomes0 = candidates[0].Outcomes, Outcomes1 = candidates[1].Outcomes
+        };
+
+        void Continue(int index)
+        {
+            using var path = new FastPathScope(fastPath);
+            using var timing = batcher == null ? null : profile?.StartGame();
+            var (w, i) = Math.DivRem(index, plans.Length);
+            Game branch;
+            AutoMatchTrace trace;
+            // Sample once per CRN world. Only the template and fork are shared;
+            // release a world as soon as all its independent clones have started.
+            lock (worlds)
+            {
+                ref var slot = ref worlds[w];
+                if (slot.Sample == null)
+                {
+                    seeds[w] = Salt(root.Seed, seat, root.Step, w);
+                    slot.Sample = root.Sample(seeds[w]);
+                    digests[w] = slot.Sample.Digest();
+                }
+                // Every branch needs a fresh packet sink, including the last
+                // consumer. Sampling hidden entities populated the source sink.
+                branch = slot.Sample.Game.CloneExact(history: true);
+                trace = slot.Sample.Trace.ForkReplay();
+                if (++slot.Used == plans.Length) slot.Sample = null;
+            }
+            var plan = plans[i];
+            for (int j = 0; j < plan.Moves.Length; j++)
+            {
+                var legal = Legal(branch, j);
+                var task = legal.FirstOrDefault(plan.Moves[j].Matches);
+                if (task == null && j == 0) throw new InvalidDataException("First action was not legal in a paired world.");
+                if (task != null) ComboApply(branch, trace, legal, task);
+                if (task == null || FairReplayKey(branch, seat) != plan.After[j])
+                {
+                    diverged[index] = true;
+                    break;
+                }
+                if (branch.State == State.COMPLETE || branch.CurrentPlayer.PlayerId != seat) break;
+                trace.BeforeDecision(branch);
+            }
+            // Keep every outcome at its original world index. On divergence
+            // the continuation policy takes over at the next decision.
+            var rollout = SrbPlayFullRollout(cfg.Run, branch, trace, seeds[w], seat, null, null, null, null,
+                cfg.Model0, cfg.Continuation, null, fairWorld: true, secondModel: cfg.Model1);
+            if (!rollout.Terminal) throw new InvalidOperationException("Incomplete fair continuation.");
+            candidates[i].Outcomes[w] = rollout.Outcome;
+            if (outcomes != null)
+                outcomes[index] = new(rollout.Turns - game.Turn, Seat(rollout.End, seat).Hero.Health,
+                    Seat(rollout.End, 3 - seat).Hero.Health, rollout.Terminal);
+        }
+    }
+
+    // Play up to a public decision boundary. Apply the live move only after the
+    // caller has finished using that boundary. All candidate filtering is downstream of Project.
+    private static IEnumerable<(Game Game, AutoMatchTrace Trace, int Step)> FairBoundaries(
+        FairSettings cfg, ImportedDeck own, ImportedDeck opponent, int seed, int seat, int minTurn, int stepIndex = -1)
+    {
+        var game = CreateGame(own, opponent, seat, seed, cfg.Run.Meta);
+        var trace = ComboTrace(cfg.Run, seed, seat, own, opponent);
+        var self = cfg.Continuation with { RolloutK = 1, RolloutTemp = 0 };
+        var policies = new AutoStoneSeatPolicy[3];
+        policies[seat] = new(cfg.Proposer, seed, seat, own, 0, 0, self, trace, 0, 4);
+        policies[3 - seat] = new(cfg.Proposer, seed, 3 - seat, opponent, 0, 0, self, trace, 0, 4);
+        // An explicit step still addresses that exact decision. Random mode stores
+        // every active decision as an offset in one replay prefix, not a game clone.
+        var prefix = cfg.Search.SampleTurn == "random" && stepIndex < 0 ? new List<int>() : null;
+        var eligible = prefix == null ? null : new List<(int Step, int Turn, string Key)>();
+        int last = -1;
+        for (int step = 0; game.State != State.COMPLETE; step++)
+        {
+            trace.BeforeDecision(game);
+            bool active = game.Step == Step.MAIN_ACTION && game.CurrentPlayer.PlayerId == seat;
+            if (prefix == null && active &&
+                (stepIndex >= 0 ? step == stepIndex : game.Turn >= minTurn && game.Turn != last))
+            {
+                last = game.Turn;
+                yield return (game, trace, step);
+            }
+            if (stepIndex == step) yield break;
+            var legal = Legal(game, step);
+            if (eligible != null && active && game.Turn >= minTurn && legal[0].Controller.PlayerId == seat && legal.Count > 1)
+                eligible.Add((step, game.Turn, ComboStateKey(game, seat)));
+            var task = policies[legal[0].Controller.PlayerId].Choose(game, legal, false);
+            prefix?.Add(legal.IndexOf(task));
+            ComboApply(game, trace, legal, task);
+        }
+        if (eligible == null) yield break;
+        // Draw without replacement so a private refusal or a root with fewer
+        // than two distinct proposals can fall through to another eligible root.
+        var rng = new Random(Salt(seed, seat, 9001));
+        while (eligible.Count > 0)
+        {
+            int index = rng.Next(eligible.Count);
+            var (step, turn, key) = eligible[index];
+            eligible[index] = eligible[^1];
+            eligible.RemoveAt(eligible.Count - 1);
+            var replay = SrbReplayRoot(new SrbRootRecord($"fair/{seed}/{seat}/{step}", seed, seat, turn,
+                SrbBucket(turn), step, own.Label, opponent.Label, key, prefix.Take(step).ToArray(), []), cfg.Run);
+            yield return (replay.Game, replay.Trace, step);
+        }
+    }
+
+    public static int AutoStoneFairLabel(string[] args)
+    {
+        using var guard = V5PathGuard.Forbid();
+        var options = SamplingOptions(args);
+        options.TryAdd("first", "6880000");
+        var run = new AutoRun(options, seeds: 1);
+        using var batcher = AutoBatch(options, run.Workers, out var ipc);
+        string mode = options.GetValueOrDefault("label_mode", "siblings");
+        if (mode is not ("siblings" or "first_action")) throw new ArgumentException("Expected label_mode=siblings or first_action.");
+        int minTurn = SrbPositive(options, "min_turn", 1), perGame = SrbPositive(options, "max_per_game", 1);
+        int seat = V7Int(options, "seat", 0), stepIndex = V7Int(options, "step_index", -1);
+        if (seat is < 0 or > 2 || stepIndex < -1) throw new ArgumentException("Invalid seat or step_index.");
+        string path = V7Required(options, "out");
+        bool fixture = SrbFlag(options, "fixture", false);
+        bool slimWire = SrbFlag(options, "slim_wire", false);
+        using var proposer = fixture ? null : new AutoStoneGpuClient(V7Required(options, "propose_model"), slimWire, batcher, ipc);
+        using var cont0 = fixture ? null : new AutoStoneGpuClient(V7Required(options, "cont_model0"), slimWire, batcher, ipc);
+        using var cont1 = fixture || !options.ContainsKey("cont_model1") ? null :
+            new AutoStoneGpuClient(V7Required(options, "cont_model1"), slimWire, batcher, ipc);
+        IAutoStoneEvaluator mock = fixture ? new SrbMockEvaluator() : null;
+        var cfg = FairParameters(options, run, proposer ?? mock, cont0 ?? mock, cont1 ?? cont0 ?? mock);
+        var profile = cfg.Search.ProfilePhases ? new RolloutProfile() : null;
+        int written = 0, skippedFairView = 0, errors = 0;
+        using var shard = cfg.Search.ShardFormat == "bin"
+            ? new AutoShard(path, 2, options, cfg.Search, proposer, cont0, cont1) : null;
+        using var output = shard == null ? V7Output(path) : null;
+        var rows = new List<FairLabel>[run.Games];
+        bool fastPath = SrbFlag(options, "fasterstone_fastpath", false);
+        if (batcher != null) batcher.Run(run.Games, PlayGame, Publish, checked(cfg.Worlds * cfg.MaxCandidates));
+        else for (int start = 0; start < run.Games; start += run.Workers)
+        {
+            int end = start + Math.Min(run.Workers, run.Games - start);
+            Parallel.For(start, end, PlayGame);
+            for (int i = start; i < end; i++) Publish(i);
+        }
+
+        void PlayGame(int i)
+        {
+            using var pathMode = new FastPathScope(fastPath);
+            int seed = run.Seeds.At(i / 2), actor = i % 2 + 1;
+            rows[i] = [];
+            if (seat != 0 && seat != actor) return;
+            try
+            {
+                using var timing = profile?.StartGame();
+                var (own, enemy) = run.DeckPair(seed);
+                foreach (var (game, trace, step) in FairBoundaries(cfg, own, enemy, seed, actor, minTurn, stepIndex))
+                {
+                    try
+                    {
+                        // Only publish a root once every candidate finished every paired world.
+                        var root = FairObservation.Project(game, trace, own, seed, actor, step);
+                        var label = LabelFairRoot(root, cfg, mode, batcher, profile);
+                        if (label == null) continue;
+                        rows[i].Add(label);
+                        if (cfg.Search.SampleTurn == "random" || rows[i].Count == perGame) break;
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        Report(error, step);
+                    }
+                }
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Report(error, null);
+            }
+
+            void Report(Exception error, int? step)
+            {
+                string where = $"Fair label seed {seed}, seat {actor}" + (step.HasValue ? $", step {step}" : "");
+                if (FairHistory.IsPrivate(error))
+                {
+                    if (Interlocked.Increment(ref skippedFairView) == 1)
+                        Console.Error.WriteLine($"{where}: skipped_fair_view: {FairHistory.PrivateCause(error)}");
+                    return;
+                }
+                Interlocked.Increment(ref errors);
+                Console.Error.WriteLine($"{where}: {error}");
+            }
+        }
+
+        void Publish(int i)
+        {
+            foreach (var label in rows[i])
+            {
+                if (shard != null) shard.Add(label);
+                else output.WriteLine(JsonSerializer.Serialize(label, FairJson));
+                written++;
+            }
+            rows[i] = null;
+        }
+        if (written > 0 && errors == 0 && V5PathGuard.Hits == 0) shard?.Finish(skippedFairView);
+        profile?.Report();
+        Console.WriteLine(JsonSerializer.Serialize(new { label_mode = mode, roots = written, n_worlds = cfg.Worlds,
+            fixture, skipped_fair_view = skippedFairView, errors, v5_hits = V5PathGuard.Hits }));
+        return written > 0 && errors == 0 && V5PathGuard.Hits == 0 ? 0 : 1;
+    }
+
+    private static Game FairAdversary(Game source, int seat, ImportedDeck replacement)
+    {
+        var game = source.CloneExact(history: true);
+        var own = Seat(game, seat);
+        var enemy = own.Opponent;
+        game.Reseed(unchecked((int)game.Seed + 1531));
+        Shuffle(own);
+        Shuffle(enemy);
+        // Replace before Swap, which would otherwise combine adjacent assemble pieces.
+        int at = 0;
+        foreach (var card in enemy.HandZone.ToArray())
+        {
+            var next = replacement.Main.Skip(at++).Concat(replacement.Main)
+                .First(c => !c.ChooseOne && c.Id != card.Card.Id);
+            Replace(card, next.Id);
+        }
+        enemy.HandZone.Swap(enemy.HandZone[0], enemy.HandZone[enemy.HandZone.Count - 1]);
+        enemy.DeckCards.Clear();
+        enemy.DeckCards.AddRange(replacement.Main);
+        at = 0;
+        foreach (var card in enemy.DeckZone.ToArray())
+            Replace(card, replacement.Main[at++ % replacement.Main.Length].Id);
+
+        // Allocate fresh secret ids without changing the public count.
+        foreach (var secret in enemy.SecretZone.Where(c => c.IsSecret).ToArray())
+        {
+            string id = secret.Card.Id == "EX1_295" ? "EX1_287" : "EX1_295";
+            secret.ActivatedTrigger?.Remove();
+            enemy.SecretZone.Remove(secret);
+            game.IdEntityDic[secret.Id] = new Unknown(enemy, new Dictionary<GameTag, int>
+            {
+                [GameTag.CONTROLLER] = enemy.PlayerId, [GameTag.ZONE] = (int)Zone.REMOVEDFROMGAME
+            }, secret.Id);
+            AddFairTestSecret(enemy, id);
+        }
+        game.PowerHistory.Full.Clear();
+        game.PowerHistory.Full.AddRange(source.PowerHistory.Full);
+        return game;
+
+        void Replace(IPlayable old, string id)
+        {
+            old.ActivatedTrigger?.Remove();
+            old.OngoingEffect?.Remove();
+            ReplaceUnknown(null, game, enemy, old, id);
+        }
+
+        static void Shuffle(Controller player)
+        {
+            int top = player.DeckZone.TopCard.Id;
+            do player.DeckZone.Shuffle(); while (player.DeckZone.TopCard.Id == top);
+        }
+    }
+
+    private static void AddFairTestSecret(Controller player, string id)
+    {
+        var secret = Entity.FromCard(player, Cards.FromId(id), zone: player.SecretZone);
+        secret.Card.Power.Trigger.Activate(secret);
+    }
+
+    private static (FairSample Sample, ImportedDeck Own, int Step) FairVerifyOpening(FairSettings cfg)
+    {
+        int seed = cfg.Run.First;
+        var (own, enemy) = cfg.Run.DeckPair(seed);
+        var opening = cfg with { Search = cfg.Search with { SampleTurn = "first" } };
+        var (live, trace, step) = FairBoundaries(opening, own, enemy, seed, seat: 1, minTurn: 1).First();
+        return (FairObservation.Project(live, trace, own, seed, 1, step).Sample(seed), own, step);
+    }
+
+    private static void VerifyFairProposalReplay(FairSettings cfg)
+    {
+        var (sample, own, step) = FairVerifyOpening(cfg);
+        var game = sample.Game;
+        game.CurrentPlayer.BaseMana = 2;
+        var watfin = Add(game.CurrentPlayer, "JAIL_EVENT_100", Zone.HAND);
+        sample.Trace.BeforeDecision(game);
+        var legal = Legal(game, step);
+        var play = legal.First(t => t.Source == watfin);
+        var action = DescribeAutoAction(play, []);
+        GumbelSearchSnapshot snapshot = null;
+        var policy = new AutoStoneSeatPolicy(cfg.Proposer, cfg.Run.First, 1, own, 0, 0,
+            cfg.Search with { RolloutK = 3 }, sample.Trace, 0, 4) { ObserveGumbel = s => snapshot = s };
+        policy.ChooseGumbelSearch(game, [play], 0, [0], false, false, proposalRoot: sample.View);
+        var root = snapshot.Moves.Single();
+        var lanes = snapshot.AllRollouts.Select(r => r.Lane).ToArray();
+        Require(lanes.Select(l => l.Path[1]).Distinct().Count() == 3, "Expected all three Watfin picks.");
+        foreach (var lane in lanes)
+        {
+            var plan = FairDescribePlan(sample, new FairProposal(0, 1, 1, 1, lane), root, action, 1, cfg.Worlds);
+            Require(!plan.Candidate.Stochastic && plan.Moves.SequenceEqual(lane.Path) &&
+                plan.After[^1] == FairReplayKey(lane.State.FingerprintGame, 1) &&
+                !JsonSerializer.Serialize(plan.Candidate, FairJson).Contains("JAIL_EVENT_100t"),
+                "Watfin replay must match the fair lane without revealing the suspicious offer.");
+        }
+
+        var proposal = new FairProposal(0, 1, 1, 1, lanes[0]);
+        var choice = lanes[0].Path[1];
+        var pass = BotAction.From(legal.Single(t => t.PlayerTaskType == PlayerTaskType.END_TURN));
+        Reject(proposal, pass);
+        Reject(proposal with { Lane = null }, choice);
+
+        // The choice entity IDs can still match when a different set of cards was offered.
+        var changed = game.CloneExact(history: true);
+        changed.Reseed(cfg.Run.First + 1);
+        CheckPrefix(sample with { Game = changed, View = sample.View.WithSampledWorld(changed) });
+        lanes[0].Path[1] = root; // Already played, so the next move is illegal.
+        CheckPrefix(sample);
+
+        void CheckPrefix(FairSample world)
+        {
+            var plan = FairDescribePlan(world, proposal, root, action, 1, cfg.Worlds);
+            var first = FairDescribePlan(world, proposal with { Lane = null }, root, action, 1, cfg.Worlds);
+            Require(plan.Moves.SequenceEqual(first.Moves) && plan.After.SequenceEqual(first.After) &&
+                JsonSerializer.Serialize(plan.Candidate, FairJson) ==
+                JsonSerializer.Serialize(first.Candidate with { Stochastic = true }, FairJson),
+                "Divergent replay must keep only the applied prefix, its endpoint and its events.");
+        }
+
+        void Reject(FairProposal p, BotAction expected)
+        {
+            try { FairDescribePlan(sample, p, expected, action, 1, cfg.Worlds); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidOperationException("Accepted an illegal or mismatched proposal root.");
+        }
+    }
+
+    private static void VerifyTaughtMark(FairSettings cfg)
+    {
+        const string mark = "CORE_CS2_009";
+        var (sample, _, step) = FairVerifyOpening(cfg);
+        var player = sample.Game.CurrentPlayer;
+        player.BaseMana = 10;
+
+        // The first Treant has no target when played. Its own body cannot become the locked target.
+        var first = PlayTreant(null);
+        Require(player.GraveyardZone.Any(card => card.Card.Id == mark) && !first.HasTaunt &&
+            first.AttackDamage == first.Card.ATK && first.Health == first.Card.Health,
+            "Targetless Mark of the Wild must retire without buffing the new Treant.");
+        PlayTreant(first);
+        Require(first.HasTaunt && first.AttackDamage == first.Card.ATK + 2 && first.Health == first.Card.Health + 3,
+            "Taught Core Mark of the Wild must give its chosen minion +2/+3 and Taunt.");
+
+        Minion PlayTreant(Minion target)
+        {
+            var treant = (Minion)Add(player, "MEND_046t", Zone.HAND);
+            var spell = PayloadRules.StoreCard(treant, 1, Cards.FromId(mark),
+                PayloadPolicy.Copy | PayloadPolicy.Silence | PayloadPolicy.ShowOwner);
+            treant[GameTag.TAG_SCRIPT_DATA_NUM_1] = spell.Id;
+            sample.Trace.BeforeDecision(sample.Game);
+            var legal = Legal(sample.Game, step++);
+            var play = legal.OfType<PlayCardTask>().First(t => t.Source == treant && t.Target == target);
+            ComboApply(sample.Game, sample.Trace, legal, play);
+            return treant;
+        }
+    }
+
+    public static int AutoStoneFairLabelVerify(string[] args)
+    {
+        using var guard = V5PathGuard.Forbid();
+        var options = V7Options(args);
+        options.TryAdd("first", "6880000");
+        options.TryAdd("rollout_k", "4");
+        int cases = SrbPositive(options, "cases", 32);
+        var run = new AutoRun(options, seeds: 1);
+        if (cases < 32 || run.First < 6880000 || (long)run.First + cases > 7000000)
+            throw new ArgumentException("Fair label verification requires >= 32 dev cases in [6880000, 7000000).");
+        var mock = new SrbMockEvaluator();
+        var cfg = FairParameters(options, run, mock, mock, mock);
+        VerifyTaughtMark(cfg);
+        VerifyFairProposalReplay(cfg);
+        int identical = 0, errors = 0, branches = 0, stochastic = 0;
+        // Compare serial proposals and outcomes with a parallel run on mutated
+        // hidden state. Oversubscribe the root workers to exercise parent joins.
+        using var batcher = new AutoStoneAsyncBatcher(Math.Min(cases, run.Workers + 1), run.Workers, 8, 0, 1);
+        batcher.Run(cases, i =>
+        {
+            int seed = run.First + i, seat = i % 2 + 1;
+            var (own, opponent) = run.DeckPair(seed);
+            try
+            {
+                // A short game can end before the target turn. Keep the same seed and
+                // seat and check an earlier decision only when no later root qualifies.
+                int targetTurn = 4 + i % 5;
+                foreach (var (live, trace, step) in FairBoundaries(cfg, own, opponent, seed, seat, targetTurn)
+                    .Concat(FairBoundaries(cfg, own, opponent, seed, seat, 1).TakeWhile(p => p.Game.Turn < targetTurn)))
+                {
+                    var game = live.CloneExact(history: true);
+                    var enemy = Seat(game, 3 - seat);
+                    if (enemy.HandZone.Count < 2 || enemy.DeckZone.Count < 2 || Seat(game, seat).DeckZone.Count < 2) continue;
+                    if (!enemy.SecretZone.Any(c => c.IsSecret)) AddFairTestSecret(enemy, "EX1_287");
+                    var root = FairObservation.Project(game, trace, own, seed, seat, step);
+                    var baseline = LabelFairRoot(root, cfg, "siblings");
+                    if (baseline == null) continue;
+                    var changed = FairAdversary(game, seat, own);
+                    var changedEnemy = Seat(changed, 3 - seat);
+                    var secrets = enemy.SecretZone.Where(c => c.IsSecret).ToArray();
+                    var altered = changedEnemy.SecretZone.Where(c => c.IsSecret).ToArray();
+                    if (enemy.HandZone.Count != changedEnemy.HandZone.Count ||
+                        enemy.DeckZone.Count != changedEnemy.DeckZone.Count || secrets.Length == 0 || secrets.Length != altered.Length ||
+                        secrets.Zip(altered).Any(pair => pair.First.Id == pair.Second.Id || pair.First.Card.Id == pair.Second.Card.Id))
+                        throw new InvalidOperationException("Secret/hidden id mutation failed.");
+                    var adversary = FairObservation.Project(changed, trace, own, seed, seat, step);
+                    Compare(baseline, LabelFairRoot(adversary, cfg, "siblings", batcher));
+                    Compare(LabelFairRoot(root, cfg, "first_action"), LabelFairRoot(adversary, cfg, "first_action", batcher));
+                    Interlocked.Add(ref branches, (baseline.Candidates.Length + 2) * cfg.Worlds);
+                    Interlocked.Add(ref stochastic, baseline.Candidates.Count(c => c.Stochastic));
+                    Interlocked.Increment(ref identical);
+                    return;
+                }
+                throw new InvalidOperationException("No paired decision in fixture.");
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Console.Error.WriteLine($"Fair label seed {seed}, seat {seat}: {error}");
+                Interlocked.Increment(ref errors);
+            }
+        }, maxContinuations: checked(cfg.Worlds * cfg.MaxCandidates));
+        bool passed = identical == cases && errors == 0 && V5PathGuard.Hits == 0;
+        Console.WriteLine(JsonSerializer.Serialize(new { cases, siblings_identical = identical, first_action_identical = identical,
+            paired_outcomes = branches, stochastic, errors, v5_hits = V5PathGuard.Hits, passed }));
+        return passed ? 0 : 1;
+
+        static void Compare(FairLabel expected, FairLabel actual)
+        {
+            if (expected == null || actual == null || expected.WorldDigests.Append(expected.ProposalDigest).Distinct().Count()
+                != expected.WorldSeeds.Length + 1)
+                throw new InvalidOperationException("Missing label or repeated fair world.");
+            // Compare complete wire bytes, including features, moves, histories and all terminal outcomes.
+            if (!JsonSerializer.SerializeToUtf8Bytes(expected, FairJson).AsSpan()
+                    .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(actual, FairJson)))
+                throw new InvalidOperationException($"Hidden mutation changed {expected.LabelMode} at step {expected.StepIndex}.");
+        }
+    }
+
     private static SrbPosition SrbReplayRoot(SrbRootRecord root, AutoRun run)
     {
-        SrbSeedRange(root.Seed, 1);
         if (root.Seat is < 1 or > 2 || root.StepIndex != root.PrefixLegalIndices.Length)
             throw new InvalidDataException($"Invalid replay prefix for {root.RootId}.");
-        var (primary, opponent) = V7DeckPair(run.Decks, root.Seed);
+        var (primary, opponent) = run.DeckPair(root.Seed);
         if (primary.Label != root.Primary) primary = run.Decks.Single(d => d.Label == root.Primary);
         if (opponent.Label != root.Opponent) opponent = run.Decks.Single(d => d.Label == root.Opponent);
         var game = CreateGame(primary, opponent, root.Seat, root.Seed, run.Meta);
@@ -473,12 +1087,15 @@ internal static partial class TurnValueExperiment
         return endpoint;
     }
 
-    private static FairBotState SrbFair(Game game, int seat, int seed, OwnDeckLedger ledger) =>
-        FairBotState.Create(game, seat, seed, DeckStyle.Control, new FairOptions
+    private static FairOptions SrbFairOptions(OwnDeckLedger ledger, bool maskHand = false) =>
+        new()
         {
             TrackOwnDeck = true, Observations = ledger, RemoveOpponentSecrets = true, MaterializeOwnDeckTriggers = true,
-            ShowOwnCarriedCards = true, ShowPublicCaptures = true
-        });
+            ShowOwnCarriedCards = true, ShowPublicCaptures = true, MaskOpponentHand = maskHand
+        };
+
+    private static FairBotState SrbFair(Game game, int seat, int seed, OwnDeckLedger ledger) =>
+        FairBotState.Create(game, seat, seed, DeckStyle.Control, SrbFairOptions(ledger));
 
     private static (Game Game, AutoMatchTrace Trace) SrbTruncatedFairWorld(SrbEndpoint endpoint, ImportedDeck ownDeck,
         int seat, int seed, BrainOptions brain)
@@ -568,7 +1185,6 @@ internal static partial class TurnValueExperiment
         options.TryAdd("q_agg", "world2max");
         options.TryAdd("plan_reuse", "1");
         var run = new AutoRun(options, seeds: 300);
-        SrbSeedRange(run.First, run.Games / 2);
         var (shard, shards) = SrbShard(options);
         int target = SrbPositive(options, "target_roots", 300), maxPerGame = SrbPositive(options, "max_per_game", 3);
         int maxCandidates = V7Int(options, "max_candidates", 8);
@@ -596,7 +1212,7 @@ internal static partial class TurnValueExperiment
             Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = run.Workers }, i =>
             {
                 int pair = pairs[start + i];
-                try { results[i] = SampleGame(run.First + pair / 2, pair % 2 + 1); }
+                try { results[i] = SampleGame(run.Seeds.At(pair / 2), pair % 2 + 1); }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {
                     Console.Error.WriteLine($"SRB sample game {pair}: {error.GetType().Name}: {error.Message}");
@@ -618,7 +1234,7 @@ internal static partial class TurnValueExperiment
 
         List<SrbRootRecord> SampleGame(int seed, int primarySeat)
         {
-            var (primary, opponent) = V7DeckPair(run.Decks, seed);
+            var (primary, opponent) = run.DeckPair(seed);
             var game = CreateGame(primary, opponent, primarySeat, seed, run.Meta);
             var trace = ComboTrace(run, seed, primarySeat, primary, opponent);
             ImportedDeck[] decks = [null, primarySeat == 1 ? primary : opponent, primarySeat == 2 ? primary : opponent];
@@ -727,7 +1343,6 @@ internal static partial class TurnValueExperiment
         options.TryAdd("lethal_k", "64");
         var run = new AutoRun(options, seeds: 400);
         int seeds = run.Games / 2;
-        SrbSeedRange(run.First, seeds);
         var (shard, shards) = SrbShard(options);
         int target = SrbPositive(options, "target_roots", 250);
         string pickMode = options.GetValueOrDefault("pick_mode", "first");
@@ -768,7 +1383,7 @@ internal static partial class TurnValueExperiment
             Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = run.Workers }, i =>
             {
                 int idx = indices[games + i];
-                int seed = run.First + idx;
+                int seed = run.Seeds.At(idx);
                 try
                 {
                     results[i] = CompareGame(seed, idx % 2 + 1);
@@ -810,7 +1425,7 @@ internal static partial class TurnValueExperiment
 
         List<SrbRootRecord> CompareGame(int seed, int seat)
         {
-            var (primary, opponent) = V7DeckPair(run.Decks, seed);
+            var (primary, opponent) = run.DeckPair(seed);
             var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
             var game = CreateGame(primary, opponent, seat, seed, run.Meta);
             var trace = ComboTrace(run, seed, seat, primary, opponent);
@@ -966,6 +1581,7 @@ internal static partial class TurnValueExperiment
             : rows.Select((line, index) => (Root: ReadRoot(line), Index: index))
                 .Where(row => include(row.Root)).Take(limit).Where(row => row.Index % shards == shard)
                 .Select(row => row.Root).ToArray();
+        foreach (var root in roots) ValidateDevSeedRange(root.Seed, 1, options);
         var output = new object[roots.Length];
         var timer = Stopwatch.StartNew();
         int errors = 0;
@@ -1016,13 +1632,16 @@ internal static partial class TurnValueExperiment
         public bool HasAlternative;
     }
 
-    private static (double Outcome, int Turns, int Steps, bool Terminal) SrbPlayFullRollout(AutoRun run, Game game,
+    private static (double Outcome, int Turns, int Steps, bool Terminal, Game End) SrbPlayFullRollout(AutoRun run, Game game,
         AutoMatchTrace trace, int seed, int seat, ImportedDeck deck1, ImportedDeck deck2, MetaPlaySettings p1,
-        MetaPlaySettings p2, IAutoStoneEvaluator model, AutoSearchOptions search, AutoV63Context v63, bool fairWorld)
+        MetaPlaySettings p2, IAutoStoneEvaluator model, AutoSearchOptions search, AutoV63Context v63, bool fairWorld,
+        IAutoStoneEvaluator secondModel = null)
     {
         var checkpoint = fairWorld ? game.CloneExact(history: true) : null;
         var checkpointTrace = fairWorld ? trace.ForkReplay() : null;
         var decisions = fairWorld ? new List<SrbFairDecision>() : null;
+        HashSet<int> unavailablePlays = null;
+        int actingSeat = 0;
         int externalSeat = (p1 == null) == (p2 == null) ? 0 : p1 == null ? 1 : 2;
         bool allowSearchFallback = fairWorld && (p1?.UniEns != null || p2?.UniEns != null) &&
             p1?.MetaEns == null && p1?.TfEns == null && p2?.MetaEns == null && p2?.TfEns == null;
@@ -1030,14 +1649,23 @@ internal static partial class TurnValueExperiment
         for (int retries = 0; ; retries++)
         {
             AutoStoneSeatPolicy Policy(int actor, ImportedDeck deck) =>
-                new(model, seed, actor, deck, search.RolloutTemp, 0, search, trace, 0, 4, v63);
+                new(actor == 2 ? secondModel ?? model : model, seed, actor, deck, search.RolloutTemp, 0, search, trace,
+                    0, 4, v63, sampledHand: secondModel != null && actor != seat);
 
             AutoStoneSeatPolicy[] policies = [null, p1 == null ? Policy(1, deck1) : null, p2 == null ? Policy(2, deck2) : null];
             int steps = 0;
             try
             {
                 SrbPlayMatch(run, game, trace, seed, deck1, deck2, p1, p2, externalSeat,
-                    (live, actor, legal) => policies[actor].Choose(live, legal, false),
+                    (live, actor, legal) =>
+                    {
+                        actingSeat = actor;
+                        if (unavailablePlays != null && actor != seat &&
+                            (steps == decisions.Count || decisions[steps].Applied == null))
+                            legal.RemoveAll(move => move.PlayerTaskType == PlayerTaskType.PLAY_CARD &&
+                                unavailablePlays.Contains(BotAction.TaskSource(move)));
+                        return policies[actor].Choose(live, legal, false);
+                    },
                     (live, legal, task) =>
                     {
                         if (decisions != null)
@@ -1052,8 +1680,10 @@ internal static partial class TurnValueExperiment
                                 {
                                     available = legal.Where(move => !decision.Blocked.Contains(BotAction.From(move))).ToList();
                                     if (decision.Blocked.Contains(BotAction.From(task)))
-                                        task = available.FirstOrDefault(move => move.PlayerTaskType == PlayerTaskType.END_TURN)
-                                            ?? SrbFastMove(live, available);
+                                        task = secondModel != null
+                                            ? policies[task.Controller.PlayerId].Choose(live, available, false)
+                                            : available.FirstOrDefault(move => move.PlayerTaskType == PlayerTaskType.END_TURN)
+                                                ?? SrbFastMove(live, available);
                                 }
                                 decision.Applied = BotAction.From(task);
                                 decision.HasAlternative = available.Count > 1;
@@ -1062,7 +1692,7 @@ internal static partial class TurnValueExperiment
                         ComboApply(live, trace, legal, task);
                         steps++;
                     }, allowSearchFallback: allowSearchFallback);
-                return (SrbOutcome(Winner(game), seat), game.Turn, steps, game.State == State.COMPLETE);
+                return (SrbOutcome(Winner(game), seat), game.Turn, steps, game.State == State.COMPLETE, game);
             }
             catch (Exception error) when (fairWorld && FairHistory.IsPrivate(error))
             {
@@ -1072,6 +1702,12 @@ internal static partial class TurnValueExperiment
                 while (backtrack >= 0 && !decisions[backtrack].HasAlternative) backtrack--;
                 if (backtrack < 0 || retries >= 32) throw;
                 var decision = decisions[backtrack];
+                // The sampled opponent never acquires private pre-root residence history.
+                // Retrying other targets, positions or turns for that entity cannot recover it.
+                if (secondModel != null && actingSeat != seat && backtrack == steps &&
+                    decision.Applied is { Type: PlayerTaskType.PLAY_CARD, Source: > 0 } play &&
+                    FairHistory.PrivateCause(error).StartsWith("Private historical residence", StringComparison.Ordinal))
+                    (unavailablePlays ??= []).Add(play.Source);
                 (decision.Blocked ??= []).Add(decision.Applied);
                 decision.Applied = null;
                 decisions.RemoveRange(backtrack + 1, decisions.Count - backtrack - 1);
@@ -1084,6 +1720,8 @@ internal static partial class TurnValueExperiment
     public static int AutoStoneSrbRollout(string[] args)
     {
         var options = V7Options(args);
+        bool fastPath = SrbFlag(options, "fasterstone_fastpath", false);
+        if (fastPath) options["allow_locked_test_seeds"] = "0";
         options.TryAdd("workers", "16");
         options.TryAdd("rollout_temp", "1");
         var run = new AutoRun(options, seeds: 1);
@@ -1114,6 +1752,7 @@ internal static partial class TurnValueExperiment
         bool ownV63 = ownMode == "v63fast";
         bool oppSelf = oppMode == "self";
         bool usesV5 = ownV5 || oppMode is "v5" or "v5fast";
+        if (fastPath && usesV5) throw new ArgumentException("Fast sampling requires a v5-free policy.");
         bool useNeural = ownMode == "neural" || (oppSelf && !ownV63);
         using var v5Guard = usesV5 ? null : V5PathGuard.Forbid();
         long v5HitsBefore = V5PathGuard.Hits;
@@ -1157,6 +1796,7 @@ internal static partial class TurnValueExperiment
         var wallTimer = Stopwatch.StartNew();
         int status = SrbProcess(options, run, root =>
         {
+            using var pathMode = new FastPathScope(fastPath);
             var position = SrbReplayRoot(root, run);
             var p1 = root.Seat == 1 ? ownSettings : oppSettings;
             var p2 = root.Seat == 2 ? ownSettings : oppSettings;
@@ -1278,6 +1918,7 @@ internal static partial class TurnValueExperiment
             .Select(line => JsonSerializer.Deserialize<SrbRootRecord>(line, AutoJson)
                 ?? throw new InvalidDataException("Expected an SRB root record.")).ToArray();
         var run = new AutoRun(options, seeds: 1);
+        foreach (var root in roots) ValidateDevSeedRange(root.Seed, 1, options);
         var search = scoreV63 ? SrbCpuOptions(options) : default;
         var v63 = scoreV63 ? AutoV63Context.Create(search, run.Brain) : null;
         var results = new (AutoGame Game, long Rollouts)[roots.Length];

@@ -60,6 +60,39 @@ class AutoStoneBridgeTests(unittest.TestCase):
                         self.assertEqual(0, bridge.main())
                         self.assertEqual(expected + extra, relay.call_args.args[0])
 
+    def test_v7_uses_mixed_server_and_only_relays_advice(self):
+        spec = importlib.util.spec_from_file_location("autostone_advisor_bridge", EXP / "autostone_advisor_bridge.py")
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        runtime, mixed, manifest = MagicMock(), MagicMock(), MagicMock()
+        mixed.MixedAutoServer.return_value.__enter__.return_value.server_address = ("127.0.0.1", 12345)
+        manifest.V7_BASELINE = {"eot_only_value": True}
+        with TemporaryDirectory() as tmp:
+            ckpt, dll = (Path(tmp).resolve() / name for name in ("base.pt", "worker.dll"))
+            ckpt.touch()
+            dll.touch()
+            manifest.frozen_v7_slot.return_value = ckpt, {
+                "v62_policy_ensemble0": str(ckpt), "v62_value_ensemble0": str(ckpt),
+                "v62_aux_autonet_turn00": True,
+            }
+            with (
+                patch.dict(sys.modules, {"autostone_gpu_server": runtime, "v62.gpu_server": mixed,
+                                         "v62.v7_manifest": manifest}),
+                patch.object(bridge, "resolve_dotnet", return_value="dotnet"),
+                patch.object(bridge.signal, "signal"),
+                patch.object(bridge, "enable_windows_child_cleanup"),
+                patch.object(bridge, "Thread"),
+                patch.object(bridge, "relay", return_value=0) as relay,
+            ):
+                self.assertEqual(0, bridge.main(["--v7", "--worker", str(dll), "--device", "cpu"]))
+            args = mixed.MixedWorker.call_args.args[0]
+            self.assertTrue(args.v62_eot_only_value and args.v62_aux_autonet_turn00)
+            mixed.MixedWorker.return_value.add_v62.assert_called_once_with(0, ckpt, args)
+            command = relay.call_args.args[0]
+            self.assertEqual("autostone-advisor-serve", command[2])
+            self.assertIn("eot_eval=neural", command)
+            runtime.InferenceWorker.assert_not_called()
+
     def synthetic_checkpoint(self):
         import torch
 

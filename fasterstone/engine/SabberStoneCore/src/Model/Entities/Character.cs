@@ -99,7 +99,9 @@ namespace SabberStoneCore.Model.Entities
 	/// </summary>
 	public abstract partial class Character : Playable, ICharacter
 	{
-		public GameEventBus Events { get; } = new GameEventBus();
+		// Most search characters never acquire a local subscription. Keep the
+		// same serialized backing field and populate it on access or snapshot.
+		public GameEventBus Events { get => field ??= new GameEventBus(); }
 
 		public event TriggerManager.TriggerHandler PreDamageTrigger
 		{
@@ -135,7 +137,7 @@ namespace SabberStoneCore.Model.Entities
 		protected Character(in Controller controller, in Card card, in IDictionary<GameTag, int> tags, in int id)
 			: base(in controller, in card, in tags, in id)
 		{
-
+			if (!Game.FastSimulation) _ = Events;
 		}
 
 		/// <summary>
@@ -145,6 +147,7 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="character">The source <see cref="T:SabberStoneCore.Model.Entities.Character`1" />.</param>
 		protected Character(in Controller controller, in Character character) : base(in controller, character)
 		{
+			if (!Game.FastSimulation) _ = Events;
 			character.CopyInternalAttributes(this);
 		}
 

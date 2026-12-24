@@ -356,8 +356,12 @@ internal static class SnapshotProof
             if (pending == "dead") busy.DeadMinions.Add(minion);
             if (pending == "summoned") busy.SummonedMinions.Add(minion);
             if (pending == "reborn") ((IList)Field(busy, "_rebornMinions")).Add(minion);
-            if (pending == "weapon") typeof(Game).GetField("ClearWeapons", BindingFlags.Instance | BindingFlags.NonPublic)
-                .SetValue(busy, new List<int> { busy.Player1.Hero.Id });
+            if (pending == "weapon")
+            {
+                var weapon = (Weapon)Entity.FromCard(busy.Player1, Cards.FromId("CS2_106"));
+                busy.Player1.Hero.AddWeapon(weapon);
+                weapon.ToBeDestroyed = true;
+            }
             Reject(() => busy.SaveSnapshot(), pending + " work");
         }
         var direct = Fixture("CS2_231");

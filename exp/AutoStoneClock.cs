@@ -236,7 +236,8 @@ internal static partial class TurnValueExperiment
 
         int? ProbeLethal(Game live)
         {
-            var result = LethalSolver.Find(FairBotState.FromSampledWorld(live, active, DeckStyle.Control), lethalCap);
+            // Lazy search branches freeze their parent. Keep the rollout game writable.
+            var result = LethalSolver.Find(FairBotState.FromSampledWorld(live.CloneExact(history: true), active, DeckStyle.Control), lethalCap);
             if (result.Outcome != LethalOutcome.Found) return null;
             if (result.Line.LastOrDefault()?.Type != PlayerTaskType.END_TURN) return activeTurns;
 

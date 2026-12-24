@@ -310,10 +310,10 @@ internal static partial class TurnValueExperiment
         options.TryAdd("first", "6960000");
         options.TryAdd("workers", "12");
         options.TryAdd("unistone", "runs/v63-unistone-g4/unistone-s0.json");
-        int first = V7Int(options, "first", 6960000), seeds = V7Int(options, "seeds", 120);
-        long end = (long)first + seeds;
-        if (first < 0 || first >= 7000000 || seeds < 1 || end > 7000000 || first < 6810400 && end > 6800000)
-            throw new ArgumentException("Mining seeds must be below 7000000 and disjoint from 6800000..6810399.");
+        var run = new AutoRun(options, seeds: 120);
+        if (run.Seeds.Explicit?.Any(s => s is >= 6800000 and < 6810400)
+            ?? (run.First < 6810400 && (long)run.First + run.Games / 2 > 6800000))
+            throw new ArgumentException("Mining seeds must be disjoint from 6800000..6810399.");
         int maxCases = V7Int(options, "max_cases", 120), worlds = V7Int(options, "worlds", 24);
         int minWorlds = V7Int(options, "min_worlds", 16);
         double minDiff = V7Double(options, "min_diff", 0.08), maxP = V7Double(options, "max_p", 0.25);
@@ -325,7 +325,6 @@ internal static partial class TurnValueExperiment
         string outPath = options.GetValueOrDefault("out", "aoe-timing-v1.jsonl");
         string reportPath = options.GetValueOrDefault("report", "aoe-timing-v1-report.json");
         AoeDistinctPaths(outPath, reportPath);
-        var run = new AutoRun(options, seeds: 120);
         var beam = AutoExpertSettings(options, run.Brain);
         var decks = AoeDeckLookup(run);
         var harvested = new List<AoePosition>[run.Games];
@@ -391,7 +390,7 @@ internal static partial class TurnValueExperiment
         int harvestErrors = harvested.Count(rows => rows == null), labelErrors = positions.Length - labeled.Length;
         AoeSummary(reportPath, new
         {
-            first, seeds, games = run.Games - harvestErrors, harvested = positions.Length,
+            first = run.First, seeds = run.Games / 2, games = run.Games - harvestErrors, harvested = positions.Length,
             labeled_hold = labeled.Count(item => item.Label == "hold"),
             labeled_cast = labeled.Count(item => item.Label == "cast"),
             ambiguous = labeled.Count(item => item.Label == "ambiguous"),
@@ -598,6 +597,7 @@ internal static partial class TurnValueExperiment
         var cases = File.ReadLines(inputPath).Where(line => !string.IsNullOrWhiteSpace(line))
             .Select(line => JsonSerializer.Deserialize<AoePosition>(line, AutoJson)
                 ?? throw new InvalidDataException("Null AOE case.")).ToArray();
+        foreach (var item in cases) ValidateDevSeedRange(item.Seed, 1, options);
         if (cases.Any(item => item.Label is not ("hold" or "cast") || item.HoldWr is not (>= 0 and <= 1) ||
             item.CastWr is not (>= 0 and <= 1)))
             throw new InvalidDataException("Expected labeled AOE cases with valid holdWr and castWr.");

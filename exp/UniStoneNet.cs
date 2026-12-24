@@ -692,6 +692,36 @@ internal static partial class TurnValueExperiment
 
         private UniStoneEnsemble(UniStoneNet[] nets) => this.nets = nets;
 
+        internal static UniStoneEnsemble ForPlanVerification()
+        {
+            static float[] Ones(int length) => Enumerable.Repeat(1f, length).ToArray();
+            var net = new UniStoneNet
+            {
+                EmbDim = 1, DModel = 2, NHeads = 1, FfnDim = 2, FastH1 = 2, FastH2 = 2, PolicyHidden = 2,
+                Vocab = new() { ["<UNK>"] = 0 }, CardEmb = [0],
+                DenseMean = new float[91], DenseStd = Ones(91),
+                HandAttrW = new float[9], HandAttrB = [0], BoardAttrW = new float[14], BoardAttrB = [0],
+                EffectAttrW = new float[7], EffectAttrB = [0],
+                FastLnGamma = Ones(86), FastLnBeta = new float[86],
+                FastFc1W = new float[172], FastFc1B = [0.2f, -0.1f],
+                FastFc2W = [0.25f, 0, 0, 0.25f], FastFc2B = [0, 0], FastValW = [0.1f, -0.1f], FastValB = 0.2f,
+                OppReplyW = [0, 0], OppReplyB = 0.1f,
+                ClsProjW = new float[186], ClsProjB = [0.1f, -0.1f],
+                TokProjW = [0, 0], TokProjB = [0, 0], ZoneEmb = new float[12],
+                Blocks = [new()
+                {
+                    Ln1Gamma = Ones(2), Ln1Beta = [0, 0], QkvW = new float[12], QkvB = new float[6],
+                    OutW = new float[4], OutB = [0, 0], Ln2Gamma = Ones(2), Ln2Beta = [0, 0],
+                    Ffn1W = new float[4], Ffn1B = [0, 0], Ffn2W = new float[4], Ffn2B = [0, 0]
+                }],
+                LnOutGamma = Ones(2), LnOutBeta = [0, 0], DeepValW = [0.1f, -0.1f], DeepValB = 0.2f,
+                PolActW = new float[32], PolActB = [0, 0], PolHead1W = new float[8], PolHead1B = [0, 0],
+                PolHead2W = [0, 0]
+            };
+            net.Validate("v63 plan verification fixture");
+            return new UniStoneEnsemble([net]);
+        }
+
         public static UniStoneEnsemble Load(string spec)
         {
             var paths = spec.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

@@ -474,17 +474,23 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="skipPrePhase">Doesn't check validity of the options generated from this when it is processed.</param>
 		/// <returns></returns>
 		public List<PlayerTask> Options(bool skipPrePhase = true) => Options(skipPrePhase, null, 0);
+		internal List<PlayerTask> OptionsInto(List<PlayerTask> destination) => Options(true, null, 0, destination: destination);
 
 		internal List<PlayerTask> OptionsForAction(PlayerTaskType type, int sourceId) => Options(true, type, sourceId);
+		internal List<PlayerTask> OptionsForAction(PlayerTaskType type, int sourceId, List<PlayerTask> destination) =>
+			Options(true, type, sourceId, destination: destination);
 		internal List<PlayerTask> OptionsForAction(PlayerTaskType type, int sourceId, int targetId, int chooseOne, int position) =>
 			Options(true, type, sourceId, (targetId, chooseOne, position));
 
 		private List<PlayerTask> Options(bool skipPrePhase, PlayerTaskType? type, int sourceId,
-			(int Target, int ChooseOne, int Position)? match = null)
+			(int Target, int ChooseOne, int Position)? match = null, List<PlayerTask> destination = null)
 		{
+			var buffer = destination as OptionBuffer;
+			buffer?.Begin();
+			destination?.Clear();
 			// No options for the opponent player.
 			if (this != Game.CurrentPlayer)
-				return new List<PlayerTask>(0);
+				return destination ?? new List<PlayerTask>(0);
 
 			//	ChooseTasks
 			if (Choice != null)
@@ -493,11 +499,15 @@ namespace SabberStoneCore.Model.Entities
 				{
 					case ChoiceType.TARGET:
 					case ChoiceType.GENERAL:
-						return Choice.Choices.Select(p => (PlayerTask)ChooseTask.Pick(this, p)).ToList();
+						destination ??= new List<PlayerTask>(Choice.Choices.Count);
+						foreach (var pick in Choice.Choices) destination.Add(ChooseTask.Pick(this, pick));
+						return destination;
 
 					case ChoiceType.MULLIGAN:
 						IEnumerable<IEnumerable<int>> choices = Util.GetPowerSet(Choice.Choices);
-						return choices.Select(p => (PlayerTask) ChooseTask.Mulligan(this, p.ToList())).ToList();
+						destination ??= new List<PlayerTask>();
+						foreach (var picks in choices) destination.Add(ChooseTask.Mulligan(this, picks.ToList()));
+						return destination;
 
 					default:
 						throw new NotImplementedException();
@@ -506,11 +516,12 @@ namespace SabberStoneCore.Model.Entities
 
 			// no options till mulligan is done for both players
 			if (Game.Step != Step.MAIN_ACTION)
-				return new List<PlayerTask>(0);
+				return destination ?? new List<PlayerTask>(0);
 
 			//	EndTurnTask
-			var allOptions = new List<PlayerTask>(type.HasValue ? 1 : 20);
-			if (!type.HasValue || type == PlayerTaskType.END_TURN) allOptions.Add(EndTurnTask.Any(this));
+			var allOptions = destination ?? new List<PlayerTask>(type.HasValue ? 1 : 20);
+			if (!type.HasValue || type == PlayerTaskType.END_TURN)
+				allOptions.Add(buffer?.Rent(PlayerTaskType.END_TURN, this) ?? EndTurnTask.Any(this));
 			if (type == PlayerTaskType.END_TURN) return allOptions;
 
 			#region PlayCardTasks
@@ -603,10 +614,10 @@ namespace SabberStoneCore.Model.Entities
 
 				for (int i = 0; i < attackTargets.Length; i++)
 					if ((!mustAttackTaunt || attackTargets[i].HasTaunt) && Matches(attackTargets[i], 0, -1))
-						allOptions.Add(MinionAttackTask.Any(this, minion, attackTargets[i], skipPrePhase));
+						AddAttack(minion, attackTargets[i]);
 
 				if (isOpHeroValidAttackTarget && !(minion.CantAttackHeroes || minion.AttackableByRush) && Matches(Opponent.Hero, 0, -1))
-					allOptions.Add(MinionAttackTask.Any(this, minion, Opponent.Hero, skipPrePhase));
+					AddAttack(minion, Opponent.Hero);
 			}
 			#endregion
 
@@ -619,10 +630,10 @@ namespace SabberStoneCore.Model.Entities
 
 				for (int i = 0; i < attackTargets.Length; i++)
 					if ((!mustAttackTaunt || attackTargets[i].HasTaunt) && Matches(attackTargets[i], 0, -1))
-						allOptions.Add(HeroAttackTask.Any(this, attackTargets[i], skipPrePhase));
+						AddAttack(null, attackTargets[i]);
 
 				if (isOpHeroValidAttackTarget && !hero.CantAttackHeroes && Matches(Opponent.Hero, 0, -1))
-					allOptions.Add(HeroAttackTask.Any(this, Opponent.Hero, skipPrePhase));
+					AddAttack(null, Opponent.Hero);
 			}
 			#endregion
 
@@ -654,16 +665,28 @@ namespace SabberStoneCore.Model.Entities
 			bool Matches(IEntity target, int chooseOne, int position) => !match.HasValue ||
 				match.Value == (target?.Id ?? 0, chooseOne, position);
 
+			void AddAttack(Minion minion, ICharacter target)
+			{
+				if (buffer != null)
+					allOptions.Add(buffer.Rent(minion == null ? PlayerTaskType.HERO_ATTACK : PlayerTaskType.MINION_ATTACK,
+						this, minion, target, skip: skipPrePhase));
+				else allOptions.Add(minion == null ? HeroAttackTask.Any(this, target, skipPrePhase)
+					: MinionAttackTask.Any(this, minion, target, skipPrePhase));
+			}
+
 			void AddPower(ICharacter target, int chooseOne, int powerId)
 			{
-				if (Matches(target, chooseOne, -1))
-					allOptions.Add(HeroPowerTask.Any(this, target, chooseOne, true, powerId));
+				if (!Matches(target, chooseOne, -1)) return;
+				if (buffer != null && powerId == 0)
+					allOptions.Add(buffer.Rent(PlayerTaskType.HERO_POWER, this, null, target, chooseOne, true));
+				else allOptions.Add(HeroPowerTask.Any(this, target, chooseOne, true, powerId));
 			}
 
 			void AddPlay(IPlayable source, IPlayable target, int position, int chooseOne, bool skip)
 			{
 				if (Matches(target, chooseOne, position))
-					allOptions.Add(PlayCardTask.Any(this, source, target, position, chooseOne, skip));
+					allOptions.Add(buffer?.Rent(PlayerTaskType.PLAY_CARD, this, source, target, chooseOne, skip, position)
+						?? PlayCardTask.Any(this, source, target, position, chooseOne, skip));
 			}
 
 			void GetPlayCardTasks(in IPlayable playable, in IPlayable chooseOnePlayable = null, int subOption = -1)
@@ -783,8 +806,68 @@ namespace SabberStoneCore.Model.Entities
 					return default;
 
 				Character[] targets;
+				int length;
+				if (buffer != null)
+				{
+					var targeting = card.TargetingType;
+					if (targeting == TargetingType.None) return null;
+					if (targeting is not (TargetingType.All or TargetingType.Heroes or TargetingType.AllMinions
+						or TargetingType.FriendlyCharacters or TargetingType.EnemyCharacters
+						or TargetingType.FriendlyMinions or TargetingType.EnemyMinions))
+						throw new ArgumentOutOfRangeException();
+					targets = buffer.Targets;
+					buffer.UsedTargets = true;
+					length = 0;
+					// Preserve Options' target order: own hero, enemy hero, enemy board, own board.
+					if (targeting is TargetingType.All or TargetingType.FriendlyCharacters or TargetingType.Heroes)
+						targets[length++] = Hero;
+					if (targeting is (TargetingType.All or TargetingType.EnemyCharacters or TargetingType.Heroes) &&
+						!Opponent.Hero.HasStealth && !Opponent.Hero.IsImmune)
+						targets[length++] = Opponent.Hero;
+					if (targeting is TargetingType.All or TargetingType.AllMinions or TargetingType.EnemyCharacters or TargetingType.EnemyMinions)
+						foreach (var enemy in GetEnemyMinions()) targets[length++] = enemy;
+					if (targeting is TargetingType.All or TargetingType.AllMinions or TargetingType.FriendlyCharacters or TargetingType.FriendlyMinions)
+					{
+						var friendly = BoardZone.GetSpan();
+						for (int i = 0; i < friendly.Length; i++)
+							if (!friendly[i].Untouchable) targets[length++] = friendly[i];
+					}
+				}
+				else
+				{
+					targets = StandardTargets(card.TargetingType);
+					if (targets == null) return null;
+					length = targets.Length;
+				}
 
-				switch (card.TargetingType)
+				bool spellTarget = card.Type == CardType.SPELL || card.Type == CardType.HERO_POWER;
+				bool fire = card.Type == CardType.SPELL && card[GameTag.SPELL_SCHOOL] == 2;
+				var predicate = card.TargetingPredicate;
+				if (!spellTarget && predicate != null && card.TargetingAvailabilityPredicate?.Invoke(this, card) == false)
+					return default;
+				Character[] filtered = buffer == null ? null : targets;
+				for (int i = 0; i < length; i++)
+				{
+					var target = targets[i];
+					if ((fire && target.Controller != this && Actions.CombatRules.PreventsFire(card.Type, 2, target)) ||
+					    (predicate != null && !predicate(target)) || (spellTarget && target.CantBeTargetedBySpells))
+					{
+						if (filtered == null)
+						{
+							filtered = new Character[targets.Length];
+							Array.Copy(targets, filtered, count);
+						}
+						continue;
+					}
+					if (filtered != null) filtered[count] = target;
+					count++;
+				}
+				return filtered ?? targets;
+			}
+
+			Character[] StandardTargets(TargetingType type)
+			{
+				switch (type)
 				{
 					case TargetingType.None:
 						return default;
@@ -805,8 +888,7 @@ namespace SabberStoneCore.Model.Entities
 								Array.Copy(GetAllMinions(), 0, allTargets, 2, allMinions.Length);
 							}
 						}
-						targets = allTargets;
-						break;
+						return allTargets;
 					case TargetingType.FriendlyCharacters:
 						if (allFriendly == null)
 						{
@@ -814,8 +896,7 @@ namespace SabberStoneCore.Model.Entities
 							allFriendly[0] = Hero;
 							Array.Copy(friendlyMinions, 0, allFriendly, 1, friendlyMinions.Length);
 						}
-						targets = allFriendly;
-						break;
+						return allFriendly;
 					case TargetingType.EnemyCharacters:
 						if (allEnemies == null)
 						{
@@ -828,49 +909,20 @@ namespace SabberStoneCore.Model.Entities
 							else
 								allEnemies = GetEnemyMinions();
 						}
-						targets = allEnemies;
-						break;
+						return allEnemies;
 					case TargetingType.AllMinions:
-						targets = GetAllMinions();
-						break;
+						return GetAllMinions();
 					case TargetingType.FriendlyMinions:
-						targets = GetFriendlyMinions();
-						break;
+						return GetFriendlyMinions();
 					case TargetingType.EnemyMinions:
-						targets = GetEnemyMinions();
-						break;
+						return GetEnemyMinions();
 					case TargetingType.Heroes:
-						targets = !Opponent.Hero.HasStealth && !Opponent.Hero.IsImmune
+						return !Opponent.Hero.HasStealth && !Opponent.Hero.IsImmune
 							? new[] { Hero, Opponent.Hero }
 							: new[] { Hero };
-						break;
 					default:
 						throw new ArgumentOutOfRangeException();
 				}
-
-				bool spellTarget = card.Type == CardType.SPELL || card.Type == CardType.HERO_POWER;
-				bool fire = card.Type == CardType.SPELL && card[GameTag.SPELL_SCHOOL] == 2;
-				var predicate = card.TargetingPredicate;
-				if (!spellTarget && predicate != null && card.TargetingAvailabilityPredicate?.Invoke(this, card) == false)
-					return default;
-				Character[] filtered = null;
-				for (int i = 0; i < targets.Length; i++)
-				{
-					var target = targets[i];
-					if ((fire && target.Controller != this && Actions.CombatRules.PreventsFire(card.Type, 2, target)) ||
-					    (predicate != null && !predicate(target)) || (spellTarget && target.CantBeTargetedBySpells))
-					{
-						if (filtered == null)
-						{
-							filtered = new Character[targets.Length];
-							Array.Copy(targets, filtered, count);
-						}
-						continue;
-					}
-					if (filtered != null) filtered[count] = target;
-					count++;
-				}
-				return filtered ?? targets;
 
 				Minion[] GetFriendlyMinions()
 				{
@@ -911,7 +963,7 @@ namespace SabberStoneCore.Model.Entities
 				int count = 0;
 				for (int i = 0; i < enemies.Length; i++)
 					if (Targetable(enemies[i])) count++;
-				enemyMinions = count == 0 ? Array.Empty<Minion>() : new Minion[count];
+				enemyMinions = count == 0 ? Array.Empty<Minion>() : buffer?.Enemies(count) ?? new Minion[count];
 				for (int i = 0, j = 0; i < enemies.Length; i++)
 					if (Targetable(enemies[i])) enemyMinions[j++] = enemies[i];
 				return enemyMinions;

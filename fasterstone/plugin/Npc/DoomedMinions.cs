@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Linq;
 using SabberStoneCore.Model.Entities;
 
 // doomed-minions: a minion that carries a delayed self-destroy (Nightmare, Corruption, Power Overwhelming, ...).
@@ -23,7 +22,12 @@ internal static class DoomedMinions
     internal static bool Dooms(SabberStoneCore.Triggers.Trigger trigger, bool onTarget)
     {
         var multi = trigger as SabberStoneCore.Triggers.MultiTrigger;
-        if (multi != null) return multi.Any(t => Dooms(t, onTarget));
+        if (multi != null)
+        {
+            for (int i = 0; i < multi.Count; ++i)
+                if (Dooms(multi[i], onTarget)) return true;
+            return false;
+        }
         if (trigger == null || trigger.Type != SabberStoneCore.Enums.TriggerType.TURN_START && trigger.Type != SabberStoneCore.Enums.TriggerType.TURN_END
             || trigger.Condition != null || trigger.OwnerCondition != null) return false;
         var destroy = trigger.SingleTask as SabberStoneCore.Tasks.SimpleTasks.DestroyTask;

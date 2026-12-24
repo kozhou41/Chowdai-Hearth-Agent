@@ -31,12 +31,18 @@ internal static partial class TurnValueExperiment
         trace.AfterTask(game);
     }
 
+    private static void SetComboBeamDefault(Dictionary<string, string> options)
+    {
+        const string model = "runs/v63-unistone-g4/unistone-s0.json";
+        options.TryAdd("unistone", File.Exists(V7Path(model)) ? model : "none");
+    }
+
     public static int AutoStoneComboProbe(string[] args)
     {
         var options = V7Options(args);
         options.TryAdd("first", "6950000");
         options.TryAdd("workers", "12");
-        options.TryAdd("unistone", "runs/v63-unistone-g4/unistone-s0.json");
+        SetComboBeamDefault(options);
         var run = new AutoRun(options, seeds: 30);
         int target = V7Int(options, "target_states", 120);
         int k = V7Int(options, "probe_k", 64);
@@ -58,8 +64,8 @@ internal static partial class TurnValueExperiment
             Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = run.Workers }, i =>
             {
                 int pair = first + i;
-                int seed = run.First + pair / 2, seat = pair % 2 + 1;
-                var (primary, opponent) = V7DeckPair(run.Decks, seed);
+                int seed = run.Seeds.At(pair / 2), seat = pair % 2 + 1;
+                var (primary, opponent) = run.DeckPair(seed);
                 try { collected[i] = ProbeGame(seed, seat, primary, opponent); }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {
@@ -169,16 +175,20 @@ internal static partial class TurnValueExperiment
         return afterTarget != null && afterBeam != null && afterTarget.Evaluate() < afterBeam.Evaluate();
     }
 
-    private static ComboCase[] ReadComboCases(Dictionary<string, string> options) =>
-        File.ReadLines(V7Path(V7Required(options, "in"))).Where(line => !string.IsNullOrWhiteSpace(line))
+    private static ComboCase[] ReadComboCases(Dictionary<string, string> options)
+    {
+        var cases = File.ReadLines(V7Path(V7Required(options, "in"))).Where(line => !string.IsNullOrWhiteSpace(line))
             .Select(line => JsonSerializer.Deserialize<ComboCase>(line, AutoJson) ?? throw new InvalidDataException("Null combo case.")).ToArray();
+        foreach (var item in cases) ValidateDevSeedRange(item.Seed, 1, options);
+        return cases;
+    }
 
     private static (Game Game, AutoMatchTrace Trace, List<PlayerTask> Current, ImportedDeck Primary, ImportedDeck Opponent)
         ReplayComboCase(ComboCase item, AutoRun run, Dictionary<string, ImportedDeck[]> decks)
     {
         if (item.Seat is < 1 or > 2 || item.StepIndex != item.PrefixLegalIndices.Length)
             throw new InvalidDataException("Invalid combo seat or replay length.");
-        var (primary, opponent) = V7DeckPair(run.Decks, item.Seed);
+        var (primary, opponent) = run.DeckPair(item.Seed);
         if (primary.Label != item.Primary) primary = decks[item.Primary].Single();
         if (opponent.Label != item.Opponent) opponent = decks[item.Opponent].Single();
         var game = CreateGame(primary, opponent, item.Seat, item.Seed, run.Meta);
@@ -576,7 +586,7 @@ internal static partial class TurnValueExperiment
         var timer = Stopwatch.StartNew();
         var options = V7Options(args);
         options.TryAdd("workers", "16");
-        options.TryAdd("unistone", "runs/v63-unistone-g4/unistone-s0.json");
+        SetComboBeamDefault(options);
         string outPath = V7Required(options, "out");
         string reportPath = options.GetValueOrDefault("report");
         int worlds = V7Int(options, "worlds", 20);

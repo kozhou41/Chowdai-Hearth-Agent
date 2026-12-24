@@ -1,4 +1,5 @@
 import contextlib
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -8,14 +9,426 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 
+import eval_autostone as evaluator
+import eval_combo_bench as combo
+import run_exit_campaign as campaign
 import train_autostone as trainer
 
 
 def write_games(path, games):
     path.write_text("".join(json.dumps(game) + "\n" for game in games), encoding="utf-8")
+
+
+class RuntimeOptionsTest(unittest.TestCase):
+    def test_training_defaults_are_local_to_each_mode(self):
+        for mode, options in (("bc", ["--expert-dirs", "."]),
+                              ("value-ft", ["--init", "a.pt", "--data-dirs", "."]),
+                              ("exit", ["--init", "a.pt"]), ("grpo", ["--init", "a.pt"]),
+                              ("delta-ft", ["--init", "a.pt", "--data", "."])):
+            with self.subTest(mode=mode):
+                target = "train_online" if mode in ("exit", "grpo") else "train_" + mode.replace("-", "_")
+                argv = ["train_autostone.py", mode, "--out", ".", *options]
+                with patch.object(sys, "argv", argv), patch.object(trainer, target) as train:
+                    trainer.main()
+                args = train.call_args.args[0]
+                self.assertEqual((args.seed, args.batch_games), (42, 8) if mode == "delta-ft" else (17, 2))
+
+    def test_seed_firewall_precedes_worker_and_training(self):
+        with tempfile.TemporaryDirectory() as out:
+            train = ["exit", "--init", __file__, "--out", out]
+            run = ["--init", __file__, "--out", out, "--dotnet", __file__, "--worker", __file__]
+            for module, options in (
+                (trainer, [*train, "--first", "6999997", "--iterations", "1", "--start-iter", "2", "--rollout-seeds", "2"]),
+                (trainer, [*train, "--seed", "7000000"]),
+                (evaluator, ["--ckpt", __file__, "--out", out, "--first", "-1"]),
+                (campaign, [*run, "--first-eval-seed", "6999999"]),
+                (campaign, [*run, "--first-rollout-seed", "6998000"]),
+            ):
+                with self.subTest(options=options), patch.object(sys, "argv", [module.__file__, *options]):
+                    with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                        module.main()
+                    self.assertIn("--allow-locked-test-seeds", stderr.getvalue())
+
+    def test_seed_boundaries_and_worker_opt_in(self):
+        evaluator.validate_dev_seed_range(6999999, 1)
+        for start, count in ((-1, 1), (6999999, 2), (7000000, 1)):
+            with self.assertRaisesRegex(ValueError, "7000000"):
+                evaluator.validate_dev_seed_range(start, count)
+        argv = ["train_autostone.py", "exit", "--out", ".", "--init", "a.pt", "--first", "7000000",
+                "--allow-locked-test-seeds", "--deck-schedule", "balanced"]
+        with patch.object(sys, "argv", argv), patch.object(trainer, "train_online") as train:
+            trainer.main()
+        command = trainer.worker_command(train.call_args.args[0], "autostone-rollout")
+        self.assertIn("allow_locked_test_seeds=1", command)
+        self.assertIn("deck_schedule=balanced", command)
+
+    def test_campaign_uses_dev_seeds_and_forwards_opt_in(self):
+        for extra, expected in (([], 6100000), (["--first-rollout-seed", "7000000", "--allow-locked-test-seeds",
+                                                "--deck-schedule", "balanced"], 7000000)):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as out:
+                argv = [campaign.__file__, "--init", __file__, "--out", out, "--dotnet", __file__, "--worker", __file__,
+                        "--rounds", "1", *extra]
+                with (patch.object(sys, "argv", argv), patch.object(campaign, "DEFAULT_CORPUS", Path(out) / "absent"),
+                      patch.object(campaign, "train_round", return_value=(Path(out) / "a.pt", {})) as train,
+                      patch.object(campaign, "write_report"), contextlib.redirect_stdout(io.StringIO())):
+                    campaign.main()
+                args, _, _, _, runtime = train.call_args.args
+                self.assertEqual(args.first_rollout_seed, expected)
+                self.assertEqual("--allow-locked-test-seeds" in runtime, bool(extra))
+                self.assertEqual("--deck-schedule" in runtime, bool(extra))
+
+    def test_offline_seed_firewall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout-mini.jsonl"
+            write_games(path, [dict(Seed=7000000, Winner=1, Seat=1, EotSamples=[{}])])
+            for read in (lambda: list(trainer.read_games([path])), lambda: trainer.index_value_games([path], 10),
+                         lambda: trainer.index_offline_games([(path.parent, None)]), lambda: evaluator.read_results(path)):
+                with self.assertRaisesRegex(ValueError, "7000000"):
+                    read()
+            self.assertEqual(next(trainer.read_games([path], allow_locked_test_seeds=True))["Seed"], 7000000)
+
+    def test_worker_defaults_and_combo_without_unistone(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(evaluator, "EXP", Path(directory)):
+            release = Path(directory) / "bin/Release/net10.0/Experiment.dll"
+            self.assertEqual(evaluator.default_worker("snap-v8-3"), release)
+            snapshot = Path(directory) / "bin/snap-v8-3/Experiment.dll"
+            snapshot.parent.mkdir(parents=True)
+            snapshot.touch()
+            self.assertEqual(evaluator.default_worker("snap-v8-3"), snapshot)
+            for mode in (["--probe", "--ckpt", "a.pt", "--unistone", "none"], ["--verify"]):
+                with (self.subTest(mode=mode), patch.object(sys, "argv", [combo.__file__, *mode]),
+                      patch.object(combo, "EXP", Path(directory)), patch.object(combo, "DEFAULT_WORKER", release),
+                      patch.object(trainer, "gpu_server", return_value=contextlib.nullcontext(1234)),
+                      patch.object(trainer, "run_worker", return_value={}) as worker,
+                      contextlib.redirect_stdout(io.StringIO())):
+                    combo.main()
+                    command = worker.call_args.args[0]
+                    self.assertEqual(command[1], str(release.resolve()))
+                    self.assertIn("unistone=none", command)
+
+
+
+def test_encode_state_maps_only_legacy_second_half():
+    state = dict(OwnDeck=[], OppPlayed=[], Dense128=[], Turn=1,
+                 Tokens=[dict(CardId="BODY", Zone=3, Slot=0, Attrs=[], CompIds=["DONOR"] * 3,
+                              CompRoles=[2, 8, 9])])
+    for vocab, expected in ((8, [2, 2, 9]), (9, [2, 8, 9])):
+        cfg = replace(trainer.AutoConfig(), comp_role_vocab=vocab)
+        row = trainer.encode_state(dict(State=state), {"BODY": 1, "DONOR": 2}, config=cfg)
+        assert list(row["tok_comp_roles"][0][:3]) == expected
+    assert state["Tokens"][0]["CompRoles"] == [2, 8, 9]
+
+
+def test_bc_protected_seed_filter_and_complete_shards(tmp_path, monkeypatch):
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    write_games(shards / "v7_sp_9800000_s0.jsonl", [dict(Seed=s, Winner=1) for s in
+                (5400999, 9700000, 9719999, 20, 21)])
+    write_games(shards / "v7_sp_9800010_s0.partial.jsonl", [dict(Seed=9800010, Winner=1)])
+    received = []
+    monkeypatch.setattr(sys, "argv", ["train_autostone.py", "bc", "--expert-dirs", str(tmp_path),
+                                     "--out", str(tmp_path / "out"), "--device", "cpu"])
+    monkeypatch.setattr(trainer, "train_bc", received.append)
+    trainer.main()
+    a, = received
+    assert (a.card_delta_lr_mult, a.card_delta_wd, a.sot_vf_weight) == (1., None, 0.)
+    assert (a.init_ckpt, a.search_q_kl_weight, a.root_v_distill_weight, a.search_q_tau) == (None, 0., 0., .033)
+    assert [g["Seed"] for g in trainer.read_games(a.expert_dirs, forbid=trainer.seed_ranges(a.forbid_seeds))] == [
+        20, 21]
+
+
+@pytest.mark.parametrize("option", ["search-q-kl-weight", "root-v-distill-weight", "search-q-tau"])
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "-inf", "0"])
+def test_bc_distillation_cli_validation(tmp_path, monkeypatch, capsys, option, value):
+    received = []
+    monkeypatch.setattr(trainer, "train_bc", received.append)
+    monkeypatch.setattr(sys, "argv", ["train_autostone.py", "bc", "--expert-dirs", str(tmp_path),
+                                     "--out", str(tmp_path / "out"), f"--{option}={value}"])
+    if value == "0" and option != "search-q-tau":
+        trainer.main()
+        assert getattr(received[0], option.replace("-", "_")) == 0.
+    else:
+        with pytest.raises(SystemExit) as exc:
+            trainer.main()
+        assert exc.value.code == 2
+        assert f"--{option} must be finite and" in capsys.readouterr().err
+        assert not received
+
+
+@pytest.mark.parametrize("relative", ["R5-3722/base.pt", "model-R5_3722.pt", "R2-TrAiN/base.pt"])
+def test_bc_refuses_protected_init_paths(tmp_path, monkeypatch, capsys, relative):
+    path = tmp_path / relative
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A protected path reached the checkpoint loader or CLI training dispatch")
+
+    monkeypatch.setattr(trainer, "load_checkpoint", unexpected)
+    with pytest.raises(ValueError, match="Refusing --init-ckpt"):
+        trainer.train_bc(SimpleNamespace(init_ckpt=path, device="cpu"))
+    monkeypatch.setattr(trainer, "train_bc", unexpected)
+    monkeypatch.setattr(sys, "argv", ["train_autostone.py", "bc", "--expert-dirs", str(tmp_path),
+                                     "--out", str(tmp_path / "out"), "--init-ckpt", str(path)])
+    with pytest.raises(SystemExit) as exc:
+        trainer.main()
+    assert exc.value.code == 2
+    assert "Refusing --init-ckpt" in capsys.readouterr().err
+
+
+def bc_sample(value=0., step=0., seat=1, **search):
+    dense = [0.] * 128
+    dense[0], dense[107] = value, step
+    state = dict(OwnDeck=[], OppPlayed=[], Tokens=[], Dense128=dense, Turn=1)
+    actions = [dict(ActionType=action, SourceTokenIdx=-1, TargetTokenIdx=-1, Position=0, ChooseOne=0,
+                    SourceCardId="FIRST", **dict.fromkeys(trainer.ACTION_FLAGS, 0))
+               for action in (trainer.END_TURN, 0)]
+    return dict(State=state, Seat=seat, Turn=1, Actions=actions, ChosenIdx=0, **search)
+
+
+def bc_game(seed, steps):
+    return dict(Seed=seed, Winner=1, Turns=1, EventsSeat1=[], EventsSeat2=[], Steps=steps,
+                EotSamples=[bc_sample(-2.)], Turn0Samples=[bc_sample(-4.)])
+
+
+@pytest.mark.parametrize("distill", [False, True])
+def test_bc_warm_start_reuses_real_checkpoint(tmp_path, monkeypatch, distill):
+    config = trainer.AutoConfig(sem_dim=6, emb_dim=8, d_model=16, n_heads=2, ffn_dim=24, history_layers=1,
+                                state_layers=1, policy_hidden=8, value_hidden=12, dropout=0., value_dropout=0.,
+                                use_omniscient_critic=False, history_mode="none", mask_eot_dead_features=True,
+                                eot_mask_version=3, comp_role_vocab=9)
+    vocab = {"FIRST": 2, "SECOND": 1}
+    semantic = torch.arange(18, dtype=torch.float32).reshape(3, 6) / 10
+    model = trainer.AutoStoneNet(3, config, semantic)
+    with torch.no_grad():
+        model.dense_mean.fill_(.75)
+        model.dense_std.fill_(1.25)
+        model.card_delta.weight[2].fill_(.375)
+        model.value_head[-1].bias.fill_(-.5)
+    init = tmp_path / "initial.pt"
+    trainer.save_checkpoint(init, model, vocab)
+    shard = tmp_path / "games.jsonl"
+    write_games(shard, [bc_game(21, [bc_sample(SearchQ=[-1., 1.], SearchVisits=[4, 2], RootValueLogit=0.),
+                                    bc_sample(SearchVisits=[1, 5]), bc_sample(RootValueLogit=1.5)]),
+                        bc_game(20, [bc_sample()])])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Warm start must not construct a scratch configuration or fit normalization")
+
+    for name in ("load_semantic", "bc_config", "set_dense_stats"):
+        monkeypatch.setattr(trainer, name, unexpected)
+    encode = trainer.encode_trajectory
+
+    def checked_encode(game, effective_vocab, args, offsets=None, privileged=False, config=None):
+        assert args.init_ckpt == init and isinstance(args.init_ckpt, Path)
+        assert (effective_vocab, config, privileged) == (vocab, model.config, False)
+        encoded = encode(game, effective_vocab, args, offsets, privileged, config)
+        assert encoded[1][0][0]["act_ids"][0, 0] == vocab["FIRST"]
+        return encoded
+
+    monkeypatch.setattr(trainer, "encode_trajectory", checked_encode)
+
+    def leave_weights_unchanged(model, optimizer, loss):
+        optimizer.step()  # No gradients are populated, so weights stay unchanged.
+        return loss.detach().item()
+
+    monkeypatch.setattr(trainer, "optimize", leave_weights_unchanged)
+    out = tmp_path / "out"
+    argv = ["train_autostone.py", "bc", "--expert-dirs", str(shard), "--out", str(out), "--init-ckpt", str(init),
+            "--device", "cpu", "--epochs", "1", "--embeddings", str(tmp_path / "missing-embeddings.json"),
+            "--config", str(tmp_path / "missing-config.json"), "--omniscient-critic", "--eot-mask-version", "2"]
+    if distill:
+        argv += ["--search-q-kl-weight", ".7", "--root-v-distill-weight", ".8", "--search-q-tau", ".25"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with (patch.object(trainer, "search_q_visited_kl", wraps=trainer.search_q_visited_kl) as search_loss,
+          patch.object(trainer, "root_value_distill_loss", wraps=trainer.root_value_distill_loss) as root_loss):
+        trainer.main()
+    assert search_loss.call_count == root_loss.call_count == int(distill)
+    if distill:
+        _, mask, q, visits, tau = search_loss.call_args.args
+        assert mask.tolist() == [[True, True]]
+        assert q.tolist() == [[-1., 1.]] and visits.tolist() == [[4, 2]] and tau == .25
+        _, rows, root, present = root_loss.call_args.args
+        assert rows.tolist() == [0, 1, 2]
+        assert root.tolist() == [0., 0., 1.5] and present.tolist() == [True, False, True]
+
+    loaded, loaded_vocab = trainer.load_checkpoint(out / "best.pt", "cpu")
+    assert loaded_vocab == vocab and loaded.config == config
+    assert torch.count_nonzero(loaded.sem_emb) > 0
+    loaded_state = loaded.state_dict()
+    for name, expected in model.state_dict().items():
+        torch.testing.assert_close(loaded_state[name], expected, atol=0, rtol=0)
+
+
+def test_pack_root_value_presence_is_independent_of_search_q():
+    game = bc_game(21, [bc_sample(RootValueLogit=0.), bc_sample(SearchVisits=[1, 2]),
+                        bc_sample(SearchQ=[-1., .5], SearchVisits=[2, 1], RootValueLogit=-.75), bc_sample()])
+    game["Steps"].append(dict(bc_sample(RootValueLogit=3.), Actions=bc_sample()["Actions"][:1]))
+    args = SimpleNamespace(in_turn_vf_weight=.25, turn0_weight=1.5)
+    _, targets = trainer.trajectory_batch([game], {}, "cpu", args)
+    assert targets["policy_rows"].tolist() == [0, 1, 2, 3]
+    assert targets["has_root_v"].dtype == torch.bool
+    assert targets["has_root_v"].tolist() == [True, False, True, False]
+    assert targets["root_v_logit"].tolist() == [0., 0., -.75, 0.]
+    assert targets["has_search_q"].tolist() == [False, False, True, False]
+    assert targets["search_q"][1].tolist() == [0., 0.] and targets["search_visits"][1].tolist() == [1, 2]
+
+
+def test_search_q_visited_kl_exact_match_and_mismatch():
+    q = torch.tensor([[-1., 0., 1.], [.9, -.4, .3]], dtype=torch.float64)
+    visits = torch.tensor([[3, 0, 4], [1, 3, 1]])
+    mask = torch.ones_like(visits, dtype=torch.bool)
+    visited = visits > 0
+    tau = .33
+    teacher_logits = q.sigmoid() / tau
+    match = (teacher_logits + torch.tensor([[3.], [-2.]])).requires_grad_()
+    matching_loss = trainer.search_q_visited_kl(match, mask, q, visits, tau)
+    torch.testing.assert_close(matching_loss, torch.zeros_like(matching_loss), atol=1e-12, rtol=0)
+    matching_loss.backward()
+    torch.testing.assert_close(match.grad, torch.zeros_like(match), atol=1e-12, rtol=0)
+
+    student = torch.tensor([[.2, 10., -.7], [.1, -.4, 1.]], dtype=torch.float64, requires_grad=True)
+    actual = trainer.search_q_visited_kl(student, mask, q, visits, tau)
+    expected_losses, expected_grad = [], torch.zeros_like(student)
+    for row in range(len(student)):
+        select = visited[row]
+        target = teacher_logits[row, select].softmax(0)
+        prediction = student.detach()[row, select].log_softmax(0)
+        expected_losses.append(F.kl_div(prediction, target, reduction="sum"))
+        expected_grad[row, select] = (prediction.exp() - target) / len(student)
+    torch.testing.assert_close(actual, torch.stack(expected_losses).mean(), atol=1e-12, rtol=0)
+    assert actual > 0
+    actual.backward()
+    torch.testing.assert_close(student.grad, expected_grad, atol=1e-12, rtol=0)
+
+
+def test_search_q_visited_kl_excludes_unvisited_illegal_and_invalid_rows():
+    nan, inf = float("nan"), float("inf")
+    logits = torch.tensor([[.5, nan, inf, -.25], [nan, inf, 1., 2.], [0., 1., 2., 3.],
+                           [0., 1., 2., 3.], [0., 1., 2., 3.], [nan, nan, nan, nan]], requires_grad=True)
+    mask = torch.tensor([[True, True, False, True]] + [[True] * 4] * 5)
+    q = torch.tensor([[-.4, nan, inf, .7], [.2, nan, inf, -inf], [.5, nan, 0., 0.],
+                      [.5, inf, 0., 0.], [.5, -inf, 0., 0.], [nan, nan, nan, nan]])
+    visits = torch.tensor([[2, 0, 3, 1], [1, 0, 0, 0]] + [[2, 1, 0, 0]] * 3 + [[0] * 4])
+    actual = trainer.search_q_visited_kl(logits, mask, q, visits, .25)
+    teacher = (q[0, [0, 3]].sigmoid() / .25).softmax(0)
+    logp = logits.detach()[0, [0, 3]].log_softmax(0)
+    torch.testing.assert_close(actual, F.kl_div(logp, teacher, reduction="sum"))
+    actual.backward()
+    expected_grad = torch.zeros_like(logits)
+    expected_grad[0, [0, 3]] = logp.exp() - teacher
+    torch.testing.assert_close(logits.grad, expected_grad)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_search_q_visited_kl_graph_connected_zero(empty):
+    logits = torch.empty((0, 2)) if empty else torch.tensor([[float("nan"), float("inf")]])
+    logits.requires_grad_()
+    loss = trainer.search_q_visited_kl(logits, torch.ones_like(logits, dtype=torch.bool),
+                                       torch.full_like(logits, float("nan")), torch.ones_like(logits), .033)
+    assert loss.item() == 0.
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+
+
+def test_root_value_distill_exact_bce_and_skips_missing_and_invalid_teachers():
+    nan, inf = float("nan"), float("inf")
+    logits = torch.tensor([.4, nan, inf, -inf, -.7, nan, -inf], requires_grad=True)
+    policy_rows = torch.tensor([4, 0, 5, 2, 3, 6])
+    root = torch.tensor([0., -2., -100., nan, inf, -inf])
+    has_root = torch.tensor([True, True, False, True, True, True])
+    actual = trainer.root_value_distill_loss(logits, policy_rows, root, has_root)
+    selected = policy_rows[:2]
+    target = root[:2].sigmoid()
+    torch.testing.assert_close(actual, F.binary_cross_entropy_with_logits(logits.detach()[selected], target))
+    actual.backward()
+    expected_grad = torch.zeros_like(logits)
+    expected_grad[selected] = (logits.detach()[selected].sigmoid() - target) / len(selected)
+    torch.testing.assert_close(logits.grad, expected_grad)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_root_value_distill_graph_connected_zero(empty):
+    logits = torch.tensor([float("nan"), float("inf")], requires_grad=True)
+    rows = torch.tensor([], dtype=torch.long) if empty else torch.tensor([0, 1])
+    root = torch.tensor([0., float("nan")])[:len(rows)]
+    has_root = torch.tensor([False, True])[:len(rows)]
+    loss = trainer.root_value_distill_loss(logits, rows, root, has_root)
+    assert loss.item() == 0.
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+
+
+def test_bc_wide_config_and_card_delta_schedule(tmp_path):
+    path = tmp_path / "config.json"
+    settings = dict(sem_dim=512, emb_dim=48, d_model=384, n_heads=6, ffn_dim=64, history_layers=1,
+                    state_layers=1, n_plan_tokens=3, policy_hidden=32, value_hidden=48, comp_role_vocab=9,
+                    mask_eot_dead_features=True, eot_mask_version=3, use_omniscient_critic=False)
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    config = trainer.bc_config(SimpleNamespace(config=path, omniscient_critic=None), 512)
+    assert all(getattr(config, key) == value for key, value in settings.items())
+    model = trainer.AutoStoneNet(3, config)
+    for decay in (None, .07):
+        args = SimpleNamespace(lr=.001, wd=.02, epochs=4, card_delta_lr_mult=2.5, card_delta_wd=decay)
+        optimizer = trainer.bc_optimizer(model, args)
+        scheduler = trainer.bc_epoch_scheduler(optimizer, args.epochs)
+        groups = optimizer.param_groups
+        assert groups[2]["params"][0] is model.card_delta.weight and len(groups[2]["params"]) == 1
+        assert sum(len(g["params"]) for g in groups) == len(list(model.parameters()))
+        assert groups[2]["weight_decay"] == (args.wd if decay is None else decay)
+        for _ in range(args.epochs + 1):
+            lr, _, delta_lr = scheduler.get_last_lr()
+            assert abs(delta_lr / lr - args.card_delta_lr_mult) < 1e-9
+            optimizer.step()
+            scheduler.step()
+
+
+def test_bc_sot_bce_only_selects_rounded_zero_steps():
+    dense = torch.zeros(4, 128)
+    dense[:, 107] = torch.tensor([.04, .06, 0., 0.])
+    logits = torch.tensor([-.5, .25, .5, 1.], requires_grad=True)
+    labels = torch.ones(4)
+    bce = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
+    loss = trainer.sot_value_loss(bce, dense, torch.tensor([0, 0, 1, 2]))
+    torch.testing.assert_close(loss, bce[0])
+    loss.backward()
+    assert logits.grad[0] != 0 and not logits.grad[1:].any()
+    assert trainer.sot_value_loss(bce, dense, torch.ones(4, dtype=torch.long)) == 0
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_validate_bc_sot_aggregates_only_start_steps_with_adjusted_logits(empty):
+    class Model(torch.nn.Module):
+        config = trainer.AutoConfig()
+
+        def forward_game_trajectory(self, batch, *history):
+            mask = batch["act_mask"]
+            return dict(value_logit=batch["dense"][:, 0],
+                        policy_logits=torch.zeros_like(mask, dtype=torch.float32).masked_fill(~mask, -torch.inf))
+
+    games = [bc_game(20, [bc_sample(-2., .04), bc_sample(10., .06, 2), bc_sample(0.)]),
+             bc_game(40, [bc_sample(2., .01, 2), bc_sample(-10., .06)])]
+    if empty:
+        for game in games:
+            for step in game["Steps"]:
+                step["State"]["Dense128"][107] = .06
+    args = SimpleNamespace(device="cpu", bf16=False, batch_games=1, in_turn_vf_weight=.25,
+                           turn0_weight=1.5, label_smoothing=.02, soft_kl_weight=.5, sot_vf_weight=12.)
+    encoded = [trainer.encode_trajectory(game, {}, args, lambda game, seat, sample: 3. if seat == 1 else -3.)
+               for game in games]
+    metrics = trainer.validate_bc(Model(), encoded, args)
+    if empty:
+        assert metrics["val_sot_vf"] is None and metrics["val_sot_auc"] == .5
+    else:
+        expected = F.binary_cross_entropy_with_logits(torch.tensor([1., 3., -1.]), torch.tensor([1., 1., 0.]))
+        assert metrics["val_sot_vf"] == pytest.approx(expected.item())
+        assert metrics["val_sot_auc"] == 1.
+    eot_bce = F.binary_cross_entropy_with_logits(torch.tensor([1.]), torch.ones(1)).item()
+    assert metrics["val_ce"] == pytest.approx(torch.log(torch.tensor(2.)).item())
+    assert metrics["val_eot_vf"] == pytest.approx(eot_bce)
+    assert metrics["joint_score"] == metrics["val_ce"] + 1.5 * metrics["val_eot_vf"]
 
 
 class DeltaFineTuningTest(unittest.TestCase):

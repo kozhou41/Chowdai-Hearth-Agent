@@ -361,6 +361,7 @@ namespace SabberStoneCore.Kettle
 		private readonly bool _enabled = true;
 		[NonSerialized] private readonly bool _suppressPackets;
 		internal bool CapturesPackets => !_suppressPackets;
+		internal bool RecordsEntries => _enabled;
 		internal static readonly PowerHistory Suppressed = new PowerHistory(false, null, true);
 
         private sealed class BlockFrame

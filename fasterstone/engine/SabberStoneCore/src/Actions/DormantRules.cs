@@ -90,6 +90,21 @@ namespace SabberStoneCore.Actions
             card[PendingTurns] = 0; card[PendingCondition] = 0;
         }
 
+        public static void MarkAwake(Minion minion)
+        {
+            if (minion == null) return;
+            ClearPending(minion);
+            RemoveHelpers(minion);
+            minion[Mode] = 1;
+            minion[Remaining] = 0;
+            minion[Condition] = 0;
+            minion[EntryTurn] = 0;
+            minion[LastTick] = 0;
+            minion[GameTag.DORMANT] = 0;
+            minion[GameTag.DORMANT_VISUAL] = 0;
+            minion[GameTag.UNTOUCHABLE] = 0;
+        }
+
         public static bool Initialize(Minion minion)
         {
             if (minion.Zone != minion.Controller.BoardZone) return false;

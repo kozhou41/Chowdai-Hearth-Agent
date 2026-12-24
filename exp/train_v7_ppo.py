@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from eval_autostone import check_seed_args
 from train_meta_net import BOARD_V5_FIELDS, HAND_V5_FIELDS, effect_attributes
 from train_unistone import (
     ACTION_TYPES, BOARD_V63_FIELDS, SOURCE_ZONES, TARGET_ZONES, PreLNBlock, iter_games,
@@ -671,6 +672,10 @@ def run_worker(args, latest, job, opponent=None):
         command.extend((f"opp_unistone={args.opp_v6_unistone}", f"opp_budget={args.opp_v6_budget}"))
     if args.decks:
         command.append(f"decks={args.decks}")
+    if args.allow_locked_test_seeds:
+        command.append("allow_locked_test_seeds=1")
+    if args.deck_schedule != "legacy":
+        command.append(f"deck_schedule={args.deck_schedule}")
     try:
         result = subprocess.run(command, cwd=Path(__file__).resolve().parent, capture_output=True,
                                 encoding="utf-8", errors="replace", check=False)
@@ -1008,7 +1013,9 @@ def parse_args(argv=None):
     ppo.add_argument("--dotnet", default="dotnet")
     ppo.add_argument("--dll", type=Path)
     ppo.add_argument("--decks", type=Path, help="Optional deck list for rollout workers")
-    ppo.add_argument("--first-seed", type=int, default=8_000_000)
+    ppo.add_argument("--first-seed", type=int, default=6_000_000)
+    ppo.add_argument("--allow-locked-test-seeds", action="store_true")
+    ppo.add_argument("--deck-schedule", choices=("legacy", "balanced"), default="legacy")
     ppo.add_argument("--iters", type=int, default=10)
     ppo.add_argument("--procs", type=int, default=4)
     ppo.add_argument("--seeds-per-iter", type=int, default=64)
@@ -1079,8 +1086,7 @@ def parse_args(argv=None):
             parser.error("--bc-aux-weight requires --bc-aux-dirs")
         if not (0 < args.clip_eps < 1 and 0 <= args.gamma <= 1 and 0 <= args.gae_lambda <= 1):
             parser.error("PPO requires 0 < clip-eps < 1 and gamma and gae-lambda in [0, 1]")
-        if args.first_seed < 0 or args.first_seed + args.iters * args.seeds_per_iter > 2**31:
-            parser.error("PPO seed ranges must fit nonnegative 32-bit signed integers")
+        check_seed_args(parser, args, (args.first_seed, args.iters * args.seeds_per_iter))
         args.dll = args.dll.resolve()
         if not args.dll.is_file():
             parser.error(f"Missing worker DLL: {args.dll}")

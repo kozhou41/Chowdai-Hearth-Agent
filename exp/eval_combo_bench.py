@@ -4,7 +4,9 @@ import argparse
 import json
 from pathlib import Path
 
-from eval_autostone import EXP, add_runtime_options, add_search_options, search_options
+from eval_autostone import EXP, add_runtime_options, add_search_options, check_seed_args, default_worker, search_options
+
+DEFAULT_WORKER = default_worker("snap-v8-4")
 
 
 def main():
@@ -31,7 +33,7 @@ def main():
     parser.add_argument("--keep-lethal", type=int, choices=(0, 1), default=1)
     parser.add_argument("--verify-lethal", type=int, choices=(0, 1), default=0)
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--unistone", type=Path)
+    parser.add_argument("--unistone", type=Path, help="Model path, or none for heuristic probe/verify beams.")
     parser.add_argument("--mcts-sims", type=int, help="Override the v63 ISMCTS simulation budget.")
     add_runtime_options(parser)
     parser.set_defaults(worker=None)
@@ -44,8 +46,9 @@ def main():
     if args.mcts_sims is not None and (not args.eval_v63 or args.mcts_sims < 1):
         parser.error("--mcts-sims requires --eval-v63 and a positive simulation budget")
     if args.worker is None:
-        snap = "snap-v8-7" if args.eval_v63 else "snap-v8-4"
-        args.worker = EXP / "bin" / snap / "Experiment.dll"
+        args.worker = default_worker("snap-v8-7") if args.eval_v63 else DEFAULT_WORKER
+    if args.probe:
+        check_seed_args(parser, args, (args.first, args.seeds))
     from train_autostone import run_worker, worker_command
 
     if args.eval_v63:
@@ -61,6 +64,13 @@ def main():
         print(json.dumps(summary, allow_nan=False))
         return
 
+    beam = {}
+    if args.probe or args.verify:
+        if args.unistone is not None:
+            beam["unistone"] = "none" if str(args.unistone).lower() == "none" else args.unistone.resolve()
+        elif not (EXP / "runs/v63-unistone-g4/unistone-s0.json").is_file():
+            beam["unistone"] = "none"
+
     if args.verify:
         options = dict(worlds=args.worlds, min_diff=args.min_diff, max_p=args.max_p,
                        keep_lethal=args.keep_lethal, verify_lethal=args.verify_lethal,
@@ -71,9 +81,7 @@ def main():
             options["min_worlds"] = args.min_worlds
         if args.report is not None:
             options["report"] = args.report.resolve()
-        if args.unistone is not None:
-            options["unistone"] = args.unistone.resolve()
-        summary = run_worker(worker_command(args, "autostone-combo-verify", **options), timeout=args.timeout)
+        summary = run_worker(worker_command(args, "autostone-combo-verify", **options, **beam), timeout=args.timeout)
         print(json.dumps(summary, allow_nan=False))
         return
 
@@ -86,9 +94,7 @@ def main():
                            probe_k=args.probe_k, out=(args.out or args.corpus).resolve(), model=model)
             if args.max_per_game != 3:
                 options["max_per_game"] = args.max_per_game
-            if args.unistone is not None:
-                options["unistone"] = args.unistone.resolve()
-            summary = run_worker(worker_command(args, "autostone-combo-probe", **options), timeout=args.timeout)
+            summary = run_worker(worker_command(args, "autostone-combo-probe", **options, **beam), timeout=args.timeout)
         else:
             options = dict(search_options(args), workers=args.workers or 16, model=model)
             options["in"] = args.corpus.resolve()

@@ -221,7 +221,8 @@ internal static partial class TurnValueExperiment
             {
                 string role = roles[i] switch
                 {
-                    CompModular => "Modular", CompAssembleHalf => "AssembleHalf", CompOldGodAbility => "OldGodAbility",
+                    CompModular => "Modular", CompAssembleFirstHalf => "AssembleFirstHalf",
+                    CompAssembleSecondHalf => "AssembleSecondHalf", CompOldGodAbility => "OldGodAbility",
                     CompStoredSpell when isOwn => "StoredSpell", CompHeldMinion when isOwn || onBoard => "HeldMinion", _ => null
                 };
                 if (role != null) AddComponent(role, ids[i]);
@@ -426,6 +427,7 @@ internal static partial class TurnValueExperiment
         string input = SrbRenderPaths(options, outputRequired: false);
         var run = new AutoRun(options, seeds: 1);
         var roots = SrbRenderVerifyRoots(input, cases, maxCandidates);
+        foreach (var root in roots) ValidateDevSeedRange(root.Seed, 1, options);
         int startIdentical = 0, endChecked = 0, endIdentical = 0, errors = 0;
 
         if (roots.Count != cases)

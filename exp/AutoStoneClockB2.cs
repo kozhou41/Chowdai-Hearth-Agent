@@ -65,8 +65,7 @@ internal static partial class TurnValueExperiment
                     throw new ArgumentException("Clock outputs cannot be written to a snapshot directory.");
 
         var run = new AutoRun(options, seeds: 8);
-        SrbSeedRange(run.First, run.Games / 2);
-        if (Enumerable.Range(run.First, run.Games / 2).Any(seed => run.DeckPair(seed).Primary.Label != ClockEgg))
+        if (Enumerable.Range(0, run.Games / 2).Any(i => run.DeckPair(run.Seeds.At(i)).Primary.Label != ClockEgg))
             throw new ArgumentException("Clock labeling requires primary_deck=Egg Warrior (the label is " + ClockEgg + ").");
         var search = AutoSearch(new()
         {

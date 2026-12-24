@@ -19,6 +19,7 @@ using SabberStoneCore.Model;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Kettle;
 using SabberStoneCore.Model.Entities;
+using SabberStoneCore.Model.Events;
 
 namespace SabberStoneCore.Actions
 {
@@ -37,6 +38,26 @@ namespace SabberStoneCore.Actions
 
         public static IPlayable DrawCard(Controller controller, Card card) => DrawCardBlock(controller, card);
         public static IPlayable Draw(Controller controller, IPlayable cardToDraw = null) => ResolveDraw(controller, cardToDraw);
+
+        internal static void DrawRepeated(Controller controller, int count)
+        {
+            var game = controller.Game;
+            for (int remaining = count; remaining > 0; remaining--)
+            {
+                // As in DrawAndCaptureTask, lethal damage can precede the end-of-action death check.
+                var hero = controller.Hero;
+                if (game.State != State.RUNNING || hero.IsDead || controller.Opponent.Hero.IsDead) break;
+
+                // With no packets or pre-damage reactions, prevented fatigue changes only the counter.
+                if (controller.DeckZone.IsEmpty && hero.IsImmune && game.PowerHistory?.RecordsEntries != true
+                    && !hero.Events.HasSubscribers<PreDamageEvent>())
+                {
+                    hero.Fatigue = DamageArithmetic.Add(hero.Fatigue, remaining);
+                    break;
+                }
+                Draw(controller);
+            }
+        }
 
         public static Func<Controller, Card, IPlayable> DrawCardBlock => (controller, card) =>
         {
@@ -153,7 +174,7 @@ namespace SabberStoneCore.Actions
         private static bool PreDrawPhase(Controller controller, bool emptySource = false)
         {
             if (!emptySource && !controller.DeckZone.IsEmpty) return true;
-            int fatigueDamage = controller.Hero.Fatigue == 0 ? 1 : controller.Hero.Fatigue + 1;
+            int fatigueDamage = DamageArithmetic.Add(controller.Hero.Fatigue, 1);
             if (controller.Game.EmitPowerHistory)
                 controller.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.FATIGUE, controller.Hero.Id, "", -1, 0));
             // Advance on the draw attempt, including prevented or redirected damage.

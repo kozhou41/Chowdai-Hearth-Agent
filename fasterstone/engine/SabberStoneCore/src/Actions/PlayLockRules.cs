@@ -14,9 +14,16 @@ namespace SabberStoneCore.Actions
         private const GameTag Restriction = (GameTag)32550, Remaining = (GameTag)32551,
             LastBoundary = (GameTag)32552;
         public static bool IsPrivateTag(GameTag tag) => (int)tag >= 32550 && (int)tag <= 32552;
-        private static bool Has(IEntity target, GameTag tag) => target.AppliedEnchantments?.Any(e => e[Restriction] == (int)tag) == true;
+        private static bool Has(IEntity target, GameTag tag)
+        {
+            if (target.AppliedEnchantments is { } effects)
+                foreach (var effect in effects)
+                    if (effect[Restriction] == (int)tag) return true;
+            return false;
+        }
         public static bool BlocksPlay(IPlayable target) => target.Zone == target.Controller.HandZone
-            && (Has(target, GameTag.CANT_PLAY) || CardSets.Client.Sets.ArrivalRules.BlocksPlay(target));
+            && (Has(target, GameTag.CANT_PLAY) || target.Controller.AppliedEnchantments is { Count: > 0 }
+                && CardSets.Client.Sets.ArrivalRules.BlocksPlay(target));
         public static bool IsSleeping(IEntity target) => target.Zone == target.Controller.BoardZone && Has(target, GameTag.CANT_ATTACK);
 
         public static Enchantment LockHand(IPlayable target, IPlayable source, string enchantmentId, int ownerEnds = 1)

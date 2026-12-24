@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练概览 · StoneLab</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Cpath fill='%23ff681c' d='M1 8 15 1l14 7-14 7zM1 11l12.5 6.3V29L1 22.5zM29 11v6l-12.5 6v-5.7zM29 20v3l-12.5 6v-3z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script defer src="lucide.min.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<header>
+<strong><svg width="29" height="30" viewBox="0 0 30 30" fill="#ff681c"><path d="M1 8 15 1l14 7-14 7zM1 11l12.5 6.3V29L1 22.5zM29 11v6l-12.5 6v-5.7zM29 20v3l-12.5 6v-3z"/></svg>StoneLab</strong>
+<nav>实验工作台 <i data-lucide="chevron-right"></i> v6.2.3 <i data-lucide="chevron-right"></i> RL 训练</nav>
+<span id="live">连接中</span><time></time>
+<button id="pause" title="暂停刷新"><i data-lucide="pause"></i></button>
+<button id="refresh" title="立即刷新"><i data-lucide="refresh-cw"></i></button>
+</header>
+<div class="workspace">
+<aside>
+<div class="row"><h2><i data-lucide="flask&#45;conical"></i>实验对比</h2><small id="count"></small></div>
+<label class="search"><i data-lucide="search"></i><input type="search" placeholder="搜索实验" id="filter"></label>
+<div id="runs"></div>
+</aside>
+<main>
+<div class="row title"><h1>训练概览</h1><div id="legend"></div></div>
+<div id="progress" role="region" aria-label="实验进度"></div>
+<section id="charts">
+<article><div class="row"><h2>Loss</h2><select id="loss" aria-label="损失指标">
+<option value="loss">总损失</option><option value="steps">步级损失</option><option value="pg">PG</option><option value="value_loss">加权 Value（推导）</option><option value="approx_kl">近似 KL</option><option value="ref_kl">参考 KL</option><option value="entropy">熵</option><option value="clip_frac">裁剪比例</option>
+<option value="eot_auc">EOT Value AUC</option>
+<option value="turn0_auc">Turn0 Value AUC</option>
+<option value="adv_mae_pp">Adv MAE (pp)</option>
+<option value="adv_spread_pp">Adv Spread (pp)</option>
+<option value="ref_adv_mse">Ref Adv MSE</option>
+<option value="gate_trigger_frac">搜索触发率</option>
+<option value="gate_random_frac">随机保底搜索率</option></select></div></article>
+<article><div class="row"><h2>训练胜率</h2><small>Legacy</small></div></article>
+<article><div class="row"><h2>验证胜率</h2><select id="evalTrack" aria-label="验证口径"><option value="auto">主验证</option><option value="search">带搜索</option><option value="pure">纯策略</option></select></div></article>
+</section>
+<section class="details">
+<div class="row"><h2><i data-lucide="layers"></i>卡组表现 <small id="total"></small></h2>
+<button id="csv"><i data-lucide="download"></i>导出 CSV</button></div>
+<div class="filters">
+<label>训练源<select id="source"></select></label>
+<label>训练轮<select id="train"></select></label>
+<label>验证轮<select id="eval"></select></label>
+<label>先后手<select id="seat"><option value="">全部</option><option value="1">先手</option><option value="2">后手</option></select></label>
+<label class="search"><i data-lucide="search"></i><input type="search" placeholder="搜索卡组" id="query"></label>
+</div>
+<div id="summary"></div>
+<div class="scroll"><table><thead><tr></tr></thead><tbody></tbody></table></div>
+</section>
+</main></div>
+<div id="tip" hidden></div>
+<dialog id="history" aria-labelledby="deckName">
+<div class="row"><h2 id="deckName"></h2><form method="dialog"><button aria-label="关闭" title="关闭"><i data-lucide="x"></i></button></form></div>
+<small id="context"></small>
+<div class="trend"><b>轮次</b><b>训练本轮</b><b>训练累计</b><b>验证本轮</b><b>验证累计</b></div>
+<div id="roundList"></div>
+</dialog>
+</body></html>
