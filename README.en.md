@@ -8,6 +8,35 @@ HearthPilot studies Hearthstone 37.2.2 Standard decisions in an offline simulato
 >
 > **Demo Video**: [Watch on Bilibili (BV1DnCiz2EYU)](https://www.bilibili.com/video/BV1DnCiz2EYU/)
 
+## Evaluation Results
+
+<p align="center">
+  <img alt="HearthPilot Elo Ladder (GoldenPilot → v7 Champion)" src="docs/images/elo-ladder-en.svg" />
+</p>
+
+| Matchup | Evaluation scope | Win rate |
+| --- | --- | --- |
+| **v5 vs original GoldenPilot** (SoloStone's built-in heuristic search bot, without a neural network) | Patch 37.0.2, 1,000 paired games. Each of 5 primary Standard decks played 200 seat-swapped games against the 51-deck pool. | **57.39%** vs **51.06%** for the heuristic `GoldenPilot` baseline on the same 5 decks, a net gain of **+6.33 pp** (~**+44 Elo**). |
+| **v6 vs v5** (`v6` neural search vs `v5 medium`) | 2,040 paired games across all 51 Standard decks, with 40 seat-swapped games per deck. | **61.67%** (`1,258/2,040`), **61.76%** on valid games, Seat 1 **67.75%** / Seat 2 **55.59%** (**+82.6 Elo** vs `v5`). |
+| **v6.1 vs frozen v6-3722** | Patch 37.2.2, C'Thun Druid vs the 51-deck Standard pool.<br>1,600 fresh paired games (`r11b` + bounded prior `λ=0.002`).<br>400 paired games (`hearthpilot-r12a-eotv3-mild-18k`, `λ=0.002`). | **1,600 games**: **56.38%** (`902/1,600`), Seat 1 **58.88%** / Seat 2 **53.88%**.<br>**400 games**: **60.25%** (`241/400`), Seat 1 **64.50%** / Seat 2 **56.00%**. The reference checkpoint `hearthpilot-r12-eotv3-18k` scored **58.00%** (`232/400`). |
+| **v7 (`S8`) vs frozen v6-3722** (heterogeneous `V62 + AutoStoneNet` ensemble) | Patch 37.2.2, all 18 Legend decks, virgin blind panel `9600000..9600305` (306 seeds × 4-way cross-mirror = **1,224 games**, 0 errors, `include_privileged=0`, vs frozen `r5-3722 K16 M12`). | **62.09%** (`760/1,224`, 95% CI `[59.68%, 64.50%]`, **+85.7 Elo** vs `v6` / ~**+168 Elo** vs `v5` / ~**+213 Elo** vs `GoldenPilot`). Mirror pairs **195W / 47L / 370T (4.15:1)**, **18/18 decks net positive**, missed free damage (MFD) **0.01% vs 1.12%**. |
+
+In a focused single-deck Egg Warrior evaluation, `v6 vs v5` reached **81.25%** (`325/400`).
+
+### `v7` Research Progress (`S8` Champion)
+
+**`v7` (`S8` Champion) checkpoints are published on GitHub Releases (`V7`).** Download `hearthpilot-v7-s8-checkpoints.zip` and `SHA256SUMS.txt`, verify the SHA-256 digests, and extract at the repository root (`checkpoints/v7/...`) to run directly with the synced `v7` C# search/feature stack, [`exp/v62/`](exp/v62/), [`exp/v62_value_lab/`](exp/v62_value_lab/), and frozen evaluation manifest [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json).
+
+All milestones below were evaluated on the [18-deck Legend catalog](exp/standard-decks-legend18.json) via 4-way cross-mirror matches against frozen `r5-3722 (K16 M12)` (`include_privileged=0`, 0 errors):
+
+| Milestone | Architecture & Search | Panel | Win rate vs frozen `v6-3722` | ΔElo vs `v6` | Cumulative Elo vs `GoldenPilot` |
+| --- | --- | --- | ---: | ---: | ---: |
+| `v6.2.3 R1` | Text Transformer (`K16 M12`) | `7120` + `7200` (2,448g) | 54.13% | +28.8 | +156 |
+| `v6.2.3 VP3` | Shared-trunk Multi-World Value (`K16 M12`) | `7120` (1,224g) | 55.64% | +39.4 | +166 |
+| `S4` | CardID Multi-World ensemble + `K48` safe ETC | `7120` (1,224g) | 56.86% | +48.0 | +175 |
+| `S5` | Hybrid `V62 + AutoStoneNet v3` policy/value | `7120` (1,224g) | 59.89% | +69.7 | +197 |
+| **`v7 (S8)`** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3` policy/EOT/Turn0) + `K48 M20 EV10×16`** | **Virgin blind `9600` (1,224g)** | **62.09%** `[59.68, 64.50]` | **+85.7** | **+213** |
+
 ## Architecture
 
 ~~~mermaid
@@ -124,21 +153,6 @@ python exp/eval_autostone.py --analyze-only data/paired.jsonl
 
 To measure the bounded prior, add `ev_rerank_top=4 gumbel_scale=0 eot_eval=neural` to the duel in both arms. In the second arm, add `ev_prior_lambda=.002 opp_ev_prior_lambda=0` and change the output to `out=data/paired-prior.jsonl`. Compare the two arms with `python exp/eval_autostone.py --analyze-only data/paired-prior.jsonl --baseline data/paired.jsonl`.
 
-## Evaluation Results
-
-<p align="center">
-  <img alt="HearthPilot Elo Ladder (GoldenPilot → v7 Champion)" src="docs/images/elo-ladder-en.svg" />
-</p>
-
-| Matchup | Evaluation scope | Win rate |
-| --- | --- | --- |
-| **v5 vs original GoldenPilot** (SoloStone's built-in heuristic search bot, without a neural network) | Patch 37.0.2, 1,000 paired games. Each of 5 primary Standard decks played 200 seat-swapped games against the 51-deck pool. | **57.39%** vs **51.06%** for the heuristic `GoldenPilot` baseline on the same 5 decks, a net gain of **+6.33 pp** (~**+44 Elo**). |
-| **v6 vs v5** (`v6` neural search vs `v5 medium`) | 2,040 paired games across all 51 Standard decks, with 40 seat-swapped games per deck. | **61.67%** (`1,258/2,040`), **61.76%** on valid games, Seat 1 **67.75%** / Seat 2 **55.59%** (**+82.6 Elo** vs `v5`). |
-| **v6.1 vs frozen v6-3722** | Patch 37.2.2, C'Thun Druid vs the 51-deck Standard pool.<br>1,600 fresh paired games (`r11b` + bounded prior `λ=0.002`).<br>400 paired games (`hearthpilot-r12a-eotv3-mild-18k`, `λ=0.002`). | **1,600 games**: **56.38%** (`902/1,600`), Seat 1 **58.88%** / Seat 2 **53.88%**.<br>**400 games**: **60.25%** (`241/400`), Seat 1 **64.50%** / Seat 2 **56.00%**. The reference checkpoint `hearthpilot-r12-eotv3-18k` scored **58.00%** (`232/400`). |
-| **v7 (`S8`) vs frozen v6-3722** (heterogeneous `V62 + AutoStoneNet` ensemble) | Patch 37.2.2, all 18 Legend decks, virgin blind panel `9600000..9600305` (306 seeds × 4-way cross-mirror = **1,224 games**, 0 errors, `include_privileged=0`, vs frozen `r5-3722 K16 M12`). | **62.09%** (`760/1,224`, 95% CI `[59.68%, 64.50%]`, **+85.7 Elo** vs `v6` / ~**+168 Elo** vs `v5` / ~**+213 Elo** vs `GoldenPilot`). Mirror pairs **195W / 47L / 370T (4.15:1)**, **18/18 decks net positive**, missed free damage (MFD) **0.01% vs 1.12%**. |
-
-In a focused single-deck Egg Warrior evaluation, `v6 vs v5` reached **81.25%** (`325/400`).
-
 ## Recent Updates
 
 - Merged the `v7` (`S8` Champion) research and engine stack: Multi-World Value Lab ([`exp/v62_value_lab/`](exp/v62_value_lab/)), heterogeneous `V62 + AutoStoneNet` policy/EOT/SOT/Turn0 routing with checkpoint deduplication (`exp/v62/gpu_server.py`, `exp/v62/goal60_eval.py`, `exp/v62/v7_baseline.json`), safe `CompleteEndTurn` completion and full opponent search isolation, zero-leak fair own-perspective 2-ply search (`reply_mode=ev_reply_own_sot` / `ev_reply_crn`), Assemble (4-option choices + split `comp_role_vocab=9` first/second half roles) / Dark Gift (`DARK_GIFT_ENTITY`) / Bashana Treant (`MEND_046`) offline feature & read-only advisor fixes, and `# Deck ID` deduplication in `client/menu_tracker.py`.
@@ -147,58 +161,6 @@ In a focused single-deck Egg Warrior evaluation, `v6 vs v5` reached **81.25%** (
 - Fixed #3: once `EndCurrentTaskList` settles, ready Discover, Choose and Mulligan requests can bypass an open `BLOCK_START`. Added a regression test.
 - Fixed #8: prevents stale pre-Rewind bracketed `cardId` values in `DebugPrintEntityChoices()` from overwriting updated entity card IDs. Added regression tests.
 - #1 (mulligan prior / Firestone): `Turn0Samples` already models Seat 1 (4 cards) and Seat 2 (5 cards), with `mull_draws=16` during search. Fixed-policy B2 vs R1 ablations suggest protecting the `Turn0` head during policy updates helps (~+0.74 to +1.06 pp).
-
-## `v7` Research Progress (`S8` Champion)
-
-**`v7` (`S8` Champion) checkpoints are published on GitHub Releases (`V7`).** Download `hearthpilot-v7-s8-checkpoints.zip` and `SHA256SUMS.txt`, verify the SHA-256 digests, and extract at the repository root (`checkpoints/v7/...`) to run directly with the synced `v7` C# search/feature stack, [`exp/v62/`](exp/v62/), [`exp/v62_value_lab/`](exp/v62_value_lab/), and frozen evaluation manifest [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json).
-
-All milestones below were evaluated on the [18-deck Legend catalog](exp/standard-decks-legend18.json) via 4-way cross-mirror matches against frozen `r5-3722 (K16 M12)` (`include_privileged=0`, 0 errors):
-
-| Milestone | Architecture & Search | Panel | Win rate vs frozen `v6-3722` | ΔElo vs `v6` | Cumulative Elo vs `GoldenPilot` |
-| --- | --- | --- | ---: | ---: | ---: |
-| `v6.2.3 R1` | Text Transformer (`K16 M12`) | `7120` + `7200` (2,448g) | 54.13% | +28.8 | +156 |
-| `v6.2.3 VP3` | Shared-trunk Multi-World Value (`K16 M12`) | `7120` (1,224g) | 55.64% | +39.4 | +166 |
-| `S4` | CardID Multi-World ensemble + `K48` safe ETC | `7120` (1,224g) | 56.86% | +48.0 | +175 |
-| `S5` | Hybrid `V62 + AutoStoneNet v3` policy/value | `7120` (1,224g) | 59.89% | +69.7 | +197 |
-| **`v7 (S8)`** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3` policy/EOT/Turn0) + `K48 M20 EV10×16`** | **Virgin blind `9600` (1,224g)** | **62.09%** `[59.68, 64.50]` | **+85.7** | **+213** |
-
-## `v6.2.3` Research Progress
-
-**Checkpoints are not yet on GitHub Releases.** Only the [Python research code](exp/v62/) and [18-deck Legend catalog](exp/standard-decks-legend18.json) are synced in this repository.
-
-Each panel covers all 18 decks over 306 seeds, with four cross-mirror games per seed against `r5-3722` (1,224 games per arm). K16 and PURE columns compare like with like. Both sides use `K16 M12, λ=0.0` for search unless noted.
-
-### `7120000..7120305`
-
-| Arm | K16 | PURE |
-|---|---|---|
-| `A1_r1` (R1_pol + R1_val, max_events=128) | **54.33%** [52.06, 56.60] (S1=60.78%, S2=47.88%, p=1.68e-4) | **57.31%** |
-| `armB2` (max_events=64) | **51.47%** | **58.74%** [56.43, 61.05] (p=9.31e-14) |
-
-The R1/B2 2×2 policy × value swaps suggest strong synergy in the matched `A1_r1` (54.33% vs `r1p_b2V` 52.29%, `b2p_r1V` 51.23%; `r1p_chV` 52.37%).
-
-| Other K16 arms | λ | Win rate |
-|---|---:|---:|
-| A0 | 0.002 | 53.51% |
-| A5_soup_r1_r2 | 0.002 | 53.59% |
-| A7_mgold_ce | 0.0 | 53.68% |
-| A8_mgold_sm | 0.0 | 51.14% |
-| A2 (S=21) | 0.002 | 52.37% |
-| A3b (S=45) | 0.0 | 52.21% |
-| A1_r2_ts2 | 0.0 | 51.39% |
-
-One-sided search: R1 K16 vs r5 PURE **72.39%** (+15.07 pp over PURE); R1 PURE vs r5 K16 **33.91%** (r5 gains +23.41 pp, up to +29.71 pp on control archetypes).
-
-### `7200000..7200305`
-
-| Arm | K16 | PURE |
-|---|---|---|
-| `A1_r1` | **53.92%** [51.42, 56.42] (S1=60.62%, S2=47.22%, p=2.00e-3) | **56.45%** |
-| `arm1_cq` (`completed_q` ExIt, fresh EOTs, value_dropout=0.30) | **53.19%** [50.71, 55.66] | **57.64%** [55.32, 59.95] (+1.19 pp) |
-
-Despite record offline EOT BCE/AUC, the policy barely moved (`eval_ref_kl=0.00307`).
-
-Across both panels (612 seeds, 2,448 games), **A1_r1 won 54.13% at K16**. Ongoing work covers cross-model component attribution (policy / EOT / Turn0), deployment-matched collection with `passive_anchor.py` (`record=0, plan_reuse=1`), and unshackled `completed_q` ExIt.
 
 ## Repository
 
