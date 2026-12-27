@@ -37,6 +37,19 @@ All milestones below were evaluated on the [18-deck Legend catalog](exp/standard
 | `S5` | Hybrid `V62 + AutoStoneNet v3` policy/value | `7120` (1,224g) | 59.89% | +69.7 | +197 |
 | **`v7 (S8)`** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3` policy/EOT/Turn0) + `K48 M20 EV10×16`** | **Virgin blind `9600` (1,224g)** | **62.09%** `[59.68, 64.50]` | **+85.7** | **+213** |
 
+### Live Legend Ladder Calibration (Post-v7)
+
+From 2026-12-24 to 2026-12-27, we recorded 118 Standard Legend games on patch 37.2.2. We excluded 12 games (including one win) for client, log, or sync anomalies or multi-turn stalls, applying the same criteria to wins and losses. This left **106 clean games**.
+
+| Version and configuration | Ladder anchor | Clean games | Record and win rate | Implied opponent Elo |
+| --- | ---: | ---: | --- | --- |
+| `v7 (S8)` (`K48 M20 EV10×16`) | +213 Elo | **102** | **56W-46L (54.9%)**, 95% CI [45.2%, 64.2%] | **+179 Elo**, 95% CI [+112, +246] |
+| `v8` dev preview (`B6`) | ~+261 Elo | **4** | **2W-2L (50.0%)** | Too few games for standalone calibration |
+
+The `v7` sample comprised 98 Fabled Warrior games (53W-45L, 54.1%) and 4 C'Thun Druid games (3W-1L). Relative to `GoldenPilot = 0 Elo`, the combined maximum likelihood estimate of average opponent strength (N=106) was **+182 Elo (95% CI [+115, +248])**.
+
+After accounting for client animations, turn timer pressure, and deck differences relative to the ladder meta (~10–25 Elo in total), we estimate average opponent strength in this Legend bracket at **~+155 to +170 Elo**. That puts it roughly between **`v6.2.3 R1` and `S4`**, below the offline `v7` rating of +213 Elo.
+
 ## Architecture
 
 ~~~mermaid

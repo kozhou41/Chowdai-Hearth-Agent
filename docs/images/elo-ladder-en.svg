@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
   <title id="title">HearthPilot Elo Ladder</title>
-  <desc id="desc">Elo relative to GoldenPilot: GoldenPilot 0, v5 +44, v6 +127, v6.2.3 R1 +156, v6.2.3 VP3 +166, S4 +175, S5 +197, and v7 (S8) +213. Approximate 95% confidence intervals: v6 112 to 143, S5 179 to 215, and v7 195 to 231.</desc>
+  <desc id="desc">Elo relative to GoldenPilot: GoldenPilot 0, v5 +44, v6 +127, v6.2.3 R1 +156, v6.2.3 VP3 +166, S4 +175, S5 +197, and v7 (S8) +213. Approximate 95% confidence intervals: v6 112 to 143, S5 179 to 215, and v7 195 to 231. The green dashed line estimates average Legend opponent strength from 106 clean post-v7 games: +182 Elo (95% CI +115 to +248), or roughly +155 to +170 Elo after adjustment.</desc>
   <rect width="1200" height="620" fill="#141619"/>
 
   <g font-family="Segoe UI, Arial, sans-serif">
@@ -16,6 +16,18 @@
       <path d="M95 158H1140 M95 223H1140 M95 288H1140 M95 353H1140 M95 418H1140"/>
       <path d="M95 483H1140" stroke="#373C43"/>
     </g>
+
+    <g fill="#6FD4A8">
+      <!-- Keep the +166 value legible where the reference line crosses it. -->
+      <clipPath id="legend-line">
+        <path d="M95 244H650V249H95Z M699 244H1140V249H699Z"/>
+      </clipPath>
+      <path d="M95 246.4H1140" stroke="#6FD4A8" stroke-width="1.5" stroke-dasharray="6 5" stroke-opacity="0.82" clip-path="url(#legend-line)"/>
+      <path d="M104 333.5V160.6 M100 333.5H108 M100 160.6H108" stroke="#6FD4A8" stroke-width="1.4" stroke-opacity="0.55"/>
+      <circle cx="104" cy="246.4" r="3.5" fill="#6FD4A8"/>
+      <text x="116" y="236" text-anchor="start" fill="#6FD4A8" font-size="14" font-weight="600">Live Legend Est. ≈ +182 Elo (95% CI +115–+248, N=106)</text>
+    </g>
+
     <g fill="#9CA4AF" font-size="14" text-anchor="end">
       <text x="80" y="163">250</text>
       <text x="80" y="228">200</text>
@@ -65,6 +77,6 @@
       <text x="1082" y="522" fill="#F1C777" font-weight="600">v7 (S8)</text>
     </g>
 
-    <text x="60" y="579" fill="#9CA4AF" font-size="14">95% confidence intervals shown for v6, S5 and v7.</text>
+    <text x="60" y="579" fill="#9CA4AF" font-size="14">Baseline: GoldenPilot (0 Elo) · 95% CIs shown for v6, S5, v7 · Green dashed line: live Legend estimate from 106 clean post-v7 games (~+155–+170 adjusted).</text>
   </g>
 </svg>
