@@ -14,41 +14,16 @@ HearthPilot studies Hearthstone 37.2.2 Standard decisions in an offline simulato
   <img alt="HearthPilot Elo Ladder (GoldenPilot → v7 Champion)" src="docs/images/elo-ladder-en.svg" />
 </p>
 
-| Matchup | Evaluation scope | Win rate |
-| --- | --- | --- |
-| **v5 vs original GoldenPilot** (SoloStone's built-in heuristic search bot, without a neural network) | Patch 37.0.2, 1,000 paired games. Each of 5 primary Standard decks played 200 seat-swapped games against the 51-deck pool. | **57.39%** vs **51.06%** for the heuristic `GoldenPilot` baseline on the same 5 decks, a net gain of **+6.33 pp** (~**+44 Elo**). |
-| **v6 vs v5** (`v6` neural search vs `v5 medium`) | 2,040 paired games across all 51 Standard decks, with 40 seat-swapped games per deck. | **61.67%** (`1,258/2,040`), **61.76%** on valid games, Seat 1 **67.75%** / Seat 2 **55.59%** (**+82.6 Elo** vs `v5`). |
-| **v6.1 vs frozen v6-3722** | Patch 37.2.2, C'Thun Druid vs the 51-deck Standard pool.<br>1,600 fresh paired games (`r11b` + bounded prior `λ=0.002`).<br>400 paired games (`hearthpilot-r12a-eotv3-mild-18k`, `λ=0.002`). | **1,600 games**: **56.38%** (`902/1,600`), Seat 1 **58.88%** / Seat 2 **53.88%**.<br>**400 games**: **60.25%** (`241/400`), Seat 1 **64.50%** / Seat 2 **56.00%**. The reference checkpoint `hearthpilot-r12-eotv3-18k` scored **58.00%** (`232/400`). |
-| **v7 (`S8`) vs frozen v6-3722** (heterogeneous `V62 + AutoStoneNet` ensemble) | Patch 37.2.2, all 18 Legend decks, virgin blind panel `9600000..9600305` (306 seeds × 4-way cross-mirror = **1,224 games**, 0 errors, `include_privileged=0`, vs frozen `r5-3722 K16 M12`). | **62.09%** (`760/1,224`, 95% CI `[59.68%, 64.50%]`, **+85.7 Elo** vs `v6` / ~**+168 Elo** vs `v5` / ~**+213 Elo** vs `GoldenPilot`). Mirror pairs **195W / 47L / 370T (4.15:1)**, **18/18 decks net positive**, missed free damage (MFD) **0.01% vs 1.12%**. |
+Offline paired-seed progression anchored at heuristic `GoldenPilot` (`0 Elo`), using seat-swapped matched seeds (`include_privileged=0`, 0 errors):
 
-In a focused single-deck Egg Warrior evaluation, `v6 vs v5` reached **81.25%** (`325/400`).
+| Version | Baseline & Panel | Architecture & Search | Win rate | Cumulative Elo |
+| --- | --- | --- | ---: | ---: |
+| `v5` | vs `GoldenPilot` (37.0.2, 5 decks × 51 pool, 1,000g) | First neural search model | 57.39% (+6.33 pp) | +44 |
+| `v6` | vs `v5` (51 Standard decks, 2,040g) | Neural search + ExIt (Egg Warrior: 81.25%) | 61.67% | +127 |
+| **`v7 (S8)`** | **vs frozen `v6-3722` ([18 Legend decks](exp/standard-decks-legend18.json), virgin blind `9600`, 1,224g)** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3`) + `K48 M20 EV10×16`** | **62.09%** `[59.68, 64.50]` | **+213** |
 
-### `v7` Research Progress (`S8` Champion)
-
-**`v7` (`S8` Champion) checkpoints are published on GitHub Releases (`V7`).** Download `hearthpilot-v7-s8-checkpoints.zip` and `SHA256SUMS.txt`, verify the SHA-256 digests, and extract at the repository root (`checkpoints/v7/...`) to run directly with the synced `v7` C# search/feature stack, [`exp/v62/`](exp/v62/), [`exp/v62_value_lab/`](exp/v62_value_lab/), and frozen evaluation manifest [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json).
-
-All milestones below were evaluated on the [18-deck Legend catalog](exp/standard-decks-legend18.json) via 4-way cross-mirror matches against frozen `r5-3722 (K16 M12)` (`include_privileged=0`, 0 errors):
-
-| Milestone | Architecture & Search | Panel | Win rate vs frozen `v6-3722` | ΔElo vs `v6` | Cumulative Elo vs `GoldenPilot` |
-| --- | --- | --- | ---: | ---: | ---: |
-| `v6.2.3 R1` | Text Transformer (`K16 M12`) | `7120` + `7200` (2,448g) | 54.13% | +28.8 | +156 |
-| `v6.2.3 VP3` | Shared-trunk Multi-World Value (`K16 M12`) | `7120` (1,224g) | 55.64% | +39.4 | +166 |
-| `S4` | CardID Multi-World ensemble + `K48` safe ETC | `7120` (1,224g) | 56.86% | +48.0 | +175 |
-| `S5` | Hybrid `V62 + AutoStoneNet v3` policy/value | `7120` (1,224g) | 59.89% | +69.7 | +197 |
-| **`v7 (S8)`** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3` policy/EOT/Turn0) + `K48 M20 EV10×16`** | **Virgin blind `9600` (1,224g)** | **62.09%** `[59.68, 64.50]` | **+85.7** | **+213** |
-
-### Live Legend Ladder Calibration (Post-v7)
-
-From 2026-12-24 to 2026-12-27, we recorded 118 Standard Legend games on patch 37.2.2. We excluded 12 games (including one win) for client, log, or sync anomalies or multi-turn stalls, applying the same criteria to wins and losses. This left **106 clean games**.
-
-| Version and configuration | Ladder anchor | Clean games | Record and win rate | Implied opponent Elo |
-| --- | ---: | ---: | --- | --- |
-| `v7 (S8)` (`K48 M20 EV10×16`) | +213 Elo | **102** | **56W-46L (54.9%)**, 95% CI [45.2%, 64.2%] | **+179 Elo**, 95% CI [+112, +246] |
-| `v8` dev preview (`B6`) | ~+261 Elo | **4** | **2W-2L (50.0%)** | Too few games for standalone calibration |
-
-The `v7` sample comprised 98 Fabled Warrior games (53W-45L, 54.1%) and 4 C'Thun Druid games (3W-1L). Relative to `GoldenPilot = 0 Elo`, the combined maximum likelihood estimate of average opponent strength (N=106) was **+182 Elo (95% CI [+115, +248])**.
-
-After accounting for client animations, turn timer pressure, and deck differences relative to the ladder meta (~10–25 Elo in total), we estimate average opponent strength in this Legend bracket at **~+155 to +170 Elo**. That puts it roughly between **`v6.2.3 R1` and `S4`**, below the offline `v7` rating of +213 Elo.
+- **`v7` blind details & weights**: **+85.7 Elo** over `v6`, mirror pairs **195W / 47L / 370T (4.15:1)**, **18/18 decks net positive**, missed free damage (MFD) **0.01% vs 1.12%**. Full checkpoints are published on GitHub Releases (`V7`); verify SHA-256 and extract to `checkpoints/v7/` to run directly with [`exp/v62/`](exp/v62/), [`exp/v62_value_lab/`](exp/v62_value_lab/), and [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json).
+- **Live Legend Ladder Calibration (2026-12-24 – 12-27, Patch 37.2.2)**: Across 118 recorded games, excluding 12 client/log/sync anomaly or stall games (including 1 win) leaves **106 clean games** — `v7` **56W–46L (54.9%, CI `[45.2%, 64.2%]`)** in 102 games, plus `v8` dev preview (`B6`) 2W–2L in 4 games. The combined MLE implies an average opponent rating of **+182 Elo (95% CI `[+115, +248]`)**, or roughly **+155 to +170 Elo** after accounting for animations, turn timer, and meta differences (~10–25 Elo) — above `v6` and below `v7`.
 
 ## Architecture
 
