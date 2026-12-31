@@ -52,7 +52,7 @@ namespace SabberStoneCore.Actions
         public static bool IsAbility(string cardId) => AbilityIndex(cardId) >= 0;
 
         public static bool TrySimulateLiveAbility(Game game, Controller controller, string abilityCardId,
-            IPlayable target = null, int multiplier = 1)
+            IPlayable target = null, int multiplier = 1, IEntity source = null, bool onBoard = false)
         {
             int index = AbilityIndex(abilityCardId);
             if (index < 0) return false;
@@ -60,7 +60,7 @@ namespace SabberStoneCore.Actions
             var ability = Entity.FromCard(controller, Cards.FromId(Catalog[index]));
             ability[GameTag.ZONE] = (int)Zone.PLAY;
             controller[Ledger] |= 1 << index;
-            Resolve(game, controller, controller.Hero, ability, target, multiplier, onBoard: false);
+            Resolve(game, controller, source ?? controller.Hero, ability, target, multiplier, onBoard: onBoard);
             return true;
         }
 

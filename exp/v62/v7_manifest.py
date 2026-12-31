@@ -8,6 +8,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 V7_BASELINE = json.loads(Path(__file__).with_name("v7_baseline.json").read_bytes())
+V71_BASELINE = json.loads(Path(__file__).with_name("v71_baseline.json").read_bytes())
 
 
 def resolve_v7_path(value, work_root=None):
@@ -29,12 +30,19 @@ def sha256_file(path):
 
 
 def frozen_v7_slot(slot=0):
-    baseline = V7_BASELINE
+    return _frozen_slot(V7_BASELINE, "v7", slot)
+
+
+def frozen_v71_slot(slot=0):
+    return _frozen_slot(V71_BASELINE, "v7.1", slot)
+
+
+def _frozen_slot(baseline, version, slot):
     paths = {}
     for name, entry in baseline["checkpoints"].items():
         path = resolve_v7_path(entry["path"])
         if sha256_file(path) != entry["sha256"]:
-            raise ValueError(f"Frozen v7 checkpoint SHA256 mismatch: {path}")
+            raise ValueError(f"Frozen {version} checkpoint SHA256 mismatch: {path}")
         paths[name] = path
 
     def members(key):
@@ -53,4 +61,7 @@ def frozen_v7_slot(slot=0):
         v62_aux_autonet_policy_alpha=baseline["aux_autonet_policy_alpha"],
         policy_logit_scale=baseline["policy_logit_scale"],
     )
+    if "aux_autonet_turn0_alpha" in baseline:
+        options.update(v62_aux_autonet_turn0_alpha=baseline["aux_autonet_turn0_alpha"],
+                       v62_aux_autonet_turn0_ckpt=members("aux_autonet"))
     return paths[baseline["ckpt"]], {f"{name}{slot}": value for name, value in options.items()}

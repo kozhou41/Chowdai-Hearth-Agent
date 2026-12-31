@@ -476,7 +476,7 @@ public sealed class FairPlayer
         PlayerId = player.PlayerId; Mana = player.RemainingMana; BaseMana = player.BaseMana;
         int maxRes = player[GameTag.MAXRESOURCES];
         MaxMana = maxRes > 0 ? maxRes : 10;
-        Fatigue = player[GameTag.FATIGUE];
+        Fatigue = player.Hero.Fatigue;
         Corpses = player[GameTag.CORPSES];
 #if ENGINE_SOURCE
         CoinReplacement = player[SabberStoneCore.Actions.PayloadRules.CoinReplacement];

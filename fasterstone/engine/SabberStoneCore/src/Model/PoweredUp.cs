@@ -24,6 +24,9 @@ namespace SabberStoneCore.Model
             Conditions.Add(card.Id, condition);
         }
 
+        internal static bool MatchesClause(string header, IPlayable source) =>
+            header != null && Conditions.TryGetValue(header, out var condition) && condition(source);
+
         public static bool HasCondition(Card card) => Conditions.ContainsKey(card.Id)
             || card[GameTag.OUTCAST] == 1 || card[KindredTag] == 1
             || card.Id == "CATA_470t1" && GeneratedDefinitionRules.Parts(card).Any(HasCondition);

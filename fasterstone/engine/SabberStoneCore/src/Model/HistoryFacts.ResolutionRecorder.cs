@@ -25,7 +25,8 @@ namespace SabberStoneCore.Model
         }
         internal Cleanup Fatigue()
         { bool previous=_fatigue;_fatigue=true;return new Cleanup(this, Cleanup.Fatigue, previous: previous ? 1 : 0); }
-        internal long DamageResolved(IPlayable source,ICharacter victim,int preHealth,int armorDamage,int healthDamage,bool combat)
+        internal bool PendingFatigue => _fatigue;
+        internal long DamageResolved(IPlayable source,ICharacter victim,int preHealth,int armorDamage,int healthDamage,bool combat,bool fatigue)
         {
             armorDamage=Math.Max(0,armorDamage);healthDamage=Math.Max(0,healthDamage);
             if(armorDamage+healthDamage==0) return 0;
@@ -33,7 +34,7 @@ namespace SabberStoneCore.Model
             if(source is Spell)
                 for(var cast=_cast;cast!=null;cast=cast.Previous)
                     if(cast.Entity.Id==source.Id) {castId=cast.Id;break;}
-            bool fatigue=_fatigue;if(fatigue)_fatigue=false;
+            if(fatigue)_fatigue=false;
             var cause=fatigue?HistoryDamageCause.Fatigue:combat?HistoryDamageCause.Combat:
                 source.Card.Type==CardType.HERO_POWER?HistoryDamageCause.HeroPower:HistoryDamageCause.SpellOrEffect;
             long attackId=combat?(_attack?.CombatAttackId??0):0;

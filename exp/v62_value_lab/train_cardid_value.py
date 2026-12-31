@@ -6,12 +6,16 @@ import json
 import math
 from pathlib import Path
 import random
+import sys
 from time import perf_counter
 
 import torch
 import torch.nn.functional as F
 
-from exp.v62.encoder_v2 import catalog
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from exp.train_autostone import NZOTH_PAYOFFS, OWN_CARD_ZONES, PORTAL_PROGRESS, PROGRESS_TOKEN_NAMES
+from exp.v62.encoder_v2 import DIMS_V3, catalog
 from exp.v62.gpu_server import V622Model, load_v62
 from .common import FROZEN, batches, global_metrics, predict, value_logits
 from .train_eot_value import _load_global, _load_mw
@@ -44,11 +48,13 @@ def parse_args(argv=None):
             stage1_epochs=2, stage2_epochs=6, card_id_lr=2e-4, backbone_lr=2.5e-5,
             stage2_lr_mult=.5, card_id_wd=.05, backbone_wd=.02, mw_soft_weight=.25,
             mw_huber_weight=4., mw_logit_bce_weight=1.5, mw_logit_temp=.5,
+            progress_sample_weight=1.,
             batch_size=128, mw_batch_size=64, max_batch_tokens=28000, grad_accum=2,
             seed=2026).items():
         p.add_argument("--"+name.replace("_", "-"), type=type(default), default=default)
     a = p.parse_args(argv)
     if (min(a.stage1_epochs, a.stage2_epochs) < 0 or not a.stage1_epochs+a.stage2_epochs or
+            a.progress_sample_weight < 1 or
             min(a.batch_size, a.mw_batch_size, a.max_batch_tokens, a.grad_accum) < 1 or
             any(not math.isfinite(v) or v < 0 for v in vars(a).values() if isinstance(v, float)) or
             min(a.card_id_lr, a.backbone_lr, a.stage2_lr_mult, a.mw_logit_temp) <= 0 or
@@ -106,6 +112,75 @@ def check_seeds(train, validation, forbidden):
     if any(lo <= s <= hi for s in train_seeds for lo, hi in forbidden):
         raise ValueError("Forbidden seed remains in training data")
     return dict(train_seeds=len(train_seeds), validation_seeds=len(val_seeds), seed_overlap=0)
+
+
+def _progress_signature(step, progress_ids, payoff_ids, portal_ids, nzoth_pool_id):
+    # Components and history are not current entities or proof of ownership.
+    deck = step.card_gid[step.numeric["deck"][0]]
+    portals = sorted(card for card in deck if card in portal_ids)
+    payoff = not payoff_ids.isdisjoint(deck)
+    tokens = []
+    positions, entities = step.numeric["entity"]
+    for pos, attrs in zip(positions, entities):
+        card = step.card_gid[pos]
+        categorical = len(attrs) == DIMS_V3["entity"]
+        zone = attrs[:9].argmax() if categorical else round(attrs[0] * 8)
+        offset = 11 if categorical else 3
+        payoff |= card in payoff_ids and zone in OWN_CARD_ZONES
+        quest = zone in (6, 7) and attrs[offset + 2] > .5 and card != nzoth_pool_id
+        if card in progress_ids or quest:
+            tokens.append((card, zone, round(float(attrs[offset + 2]), 2), round(float(attrs[offset + 8]), 3)))
+    return sorted(tokens), portals, payoff
+
+
+def progress_step(step, progress_ids, payoff_ids=frozenset(), portal_ids=frozenset(), nzoth_pool_id=-1):
+    dense = step.numeric["dense"][1][0]
+    if (dense[[108, 109, 112, 113]] > 0).any():
+        return True
+    tokens, portals, payoff = _progress_signature(step, progress_ids, payoff_ids, portal_ids, nzoth_pool_id)
+    return bool(tokens or portals or (payoff and len(dense) > 114 and dense[114] > 0))
+
+
+def progress_divergent_pair(a, b, progress_ids, payoff_ids=frozenset(), portal_ids=frozenset(), nzoth_pool_id=-1):
+    da, db = (step.numeric["dense"][1][0] for step in (a, b))
+    if (abs(da[108:114] - db[108:114]) > 1e-5).any():
+        return True
+    ta, pa, own_a = _progress_signature(a, progress_ids, payoff_ids, portal_ids, nzoth_pool_id)
+    tb, pb, own_b = _progress_signature(b, progress_ids, payoff_ids, portal_ids, nzoth_pool_id)
+    return ta != tb or pa != pb or bool((own_a or own_b) and min(len(da), len(db)) > 114
+                                       and abs(da[114] - db[114]) > 1e-5)
+
+
+def progress_weights(train, mw, tok, multiplier, meta=None):
+    if multiplier == 1:
+        return None, 1.
+    ids = catalog(tok).ids
+    progress_ids = {ids[name] for name in PROGRESS_TOKEN_NAMES if name in ids}
+    payoff_ids = {ids[name] for name in NZOTH_PAYOFFS if name in ids}
+
+    portal_ids = {ids[name] for name in (*PORTAL_PROGRESS, "TIME_020") if name in ids}
+    signals = progress_ids, payoff_ids, portal_ids, ids.get("GLOBAL_NZOTH_DR_POOL", -1)
+
+    weights = torch.ones(len(train["steps"]), dtype=torch.float32)
+    active = torch.tensor([progress_step(step, *signals) for step in train["steps"]], dtype=torch.bool)
+    weights[active] = multiplier
+    paired = torch.tensor([progress_divergent_pair(a, b, *signals)
+                           for a, b in zip(mw["steps_a"], mw["steps_b"])], dtype=torch.bool)
+    mw["weights"] = mw["weights"].clone()
+    mw["weights"][paired] *= multiplier
+    summary = dict(progress_sample_weight=multiplier, progress_active_rows=int(active.sum()),
+                   progress_divergent_pairs=int(paired.sum()))
+    print(json.dumps(summary), flush=True)
+    if meta is not None:
+        meta.update(summary)
+    return weights, float(weights.mean())
+
+
+def global_loss(logits, targets, weights=None, mean_weight=1.):
+    if weights is None:
+        return F.binary_cross_entropy_with_logits(logits, targets)
+    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    return (bce * weights).sum() / (len(logits) * mean_weight)
 
 
 def multiworld_loss(va, vb, pa, pb, weights, args):
@@ -197,6 +272,8 @@ def main(argv=None):
     del parts
     if not train["steps"]:
         raise ValueError("No global training rows remain after seed filtering")
+    progress_meta = {}
+    row_weights, mean_weight = progress_weights(train, mw, tok, a.progress_sample_weight, progress_meta)
     original = {k: v.clone() for k, v in model.state_dict().items() if k.startswith(FROZEN)}
     model.to(device).build_card_cache(tok, allow_train=True)
     delta = model.card_id_delta.weight
@@ -208,7 +285,7 @@ def main(argv=None):
     a.out_dir.mkdir(parents=True, exist_ok=True)
     meta = {k: str(v) if isinstance(v, Path) else list(map(str, v)) if isinstance(v, list) else v
             for k, v in vars(a).items()}
-    meta.update(seed_audit, global_train_rows=len(train["steps"]), mw_train_rows=len(mw["steps_a"]))
+    meta.update(seed_audit, global_train_rows=len(train["steps"]), mw_train_rows=len(mw["steps_a"]), **progress_meta)
     tokenizer_path = json.dumps(dict(merges=list(tok.ranks), cards=tok.card_tokens))
     metrics_path = a.out_dir / "metrics.jsonl"
     metrics_path.write_text("", encoding="utf-8")
@@ -221,7 +298,8 @@ def main(argv=None):
     def loss_fn(paired, ix):
         if not paired:
             v = logits([train["steps"][i] for i in ix])
-            return F.binary_cross_entropy_with_logits(v, train["y"][ix].to(device))
+            w = row_weights[ix].to(device) if row_weights is not None else None
+            return global_loss(v, train["y"][ix].to(device), w, mean_weight)
         # Both endpoints fit the joint padded-token budget in epoch_jobs.
         steps = [mw[key][i] for key in ("steps_a", "steps_b") for i in ix]
         va, vb = logits(steps).split(len(ix))

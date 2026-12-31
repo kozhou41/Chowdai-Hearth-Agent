@@ -85,8 +85,8 @@ internal static class B16OldGodCardsProof
         Console.WriteLine("B16 N'Zoth bucket=" + count);
     }
     private static void Unpinned_Yshaarj(Game g, Controller p, string id) {
-        // Twenty-one Mana paid on minions; the Old God's own nine reaches thirty.
-        foreach(string prior in new[] { "CS2_222","CS2_222","CS2_200","CS2_168" }) { Play(g,p,prior); StandardSetsProof.ParkBoard(p); }
+        // Five six-Mana Ogres meet the threshold before Y'Shaarj is played.
+        for (int i = 0; i < 5; i++) { Play(g,p,"CS2_200"); StandardSetsProof.ParkBoard(p); }
         p.UsedMana = 0; var god = (Minion)Play(g,p,id);
         Core2026Proof.Check(god.IsImmune && !p.Hero.IsImmune,"Battlecry immunity attaches to body, not hero");
         var left = Summon(p,"CS2_182"); var right = Summon(p,"CS2_200"); right.Damage = 2;

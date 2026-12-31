@@ -1,4 +1,5 @@
 using SabberStoneCore.Actions;
+using SabberStoneCore.Conditions;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
@@ -17,9 +18,10 @@ namespace SabberStoneCore.CardSets.Client.Sets
             card.ExcludeFromLegacyRandomPools = true;
             card.Power = new Power { Trigger = new Trigger(TriggerType.DEATH) {
                 TriggerSource = TriggerSource.OP_MINIONS,
+                OwnerCondition = new SelfCondition(owner => owner.Game.CurrentPlayer == owner.Controller),
                 OrderDeathByPlay = true,
                 SingleTask = new CustomTask((g,c,s,t,stack) => {
-                    if (g.CurrentPlayer != c || !(s is Minion m) || m.Zone != c.BoardZone || m.IsDead) return;
+                    if (!(s is Minion m) || m.Zone != c.BoardZone || m.IsDead) return;
                     Generic.AddEnchantmentBlock(g, Cards.FromId("BE_996e"), m, m);
                     BonusEffects.GiveRandom(m,m,1);
                 })

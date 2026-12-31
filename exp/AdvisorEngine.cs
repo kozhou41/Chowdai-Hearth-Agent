@@ -18,7 +18,7 @@ using SabberStoneCore.Tasks;
 using SabberStoneCore.Tasks.SimpleTasks;
 
 // Live ladder advisor backend (stdin/stdout JSON-lines daemon).
-// Reconstructs an executable SabberStoneCore.Model.Game from an external JSON game-state snapshot,
+// Reconstructs an executable SabberStoneCore.Model.Game from a live Hearthstone Power.log snapshot,
 // wraps it in FairBotState, and runs GoldenPilot + our trained card-aware Reranker (LightGBM or Card-Embedding MLP).
 internal static partial class TurnValueExperiment
 {
@@ -119,6 +119,7 @@ internal static partial class TurnValueExperiment
         public int AttacksThisTurn { get; set; }
         public int NumTurnsInPlay { get; set; } = 1;
         public bool PlayedByOpponentLastTurn { get; set; }
+        public bool? Spellburst { get; set; }
         public bool Stealth { get; set; }
         public bool Immune { get; set; }
         public bool Silenced { get; set; }
@@ -151,6 +152,7 @@ internal static partial class TurnValueExperiment
         public string CardId { get; set; }
         public int ScriptData1 { get; set; }
         public int ScriptData2 { get; set; }
+        public string[] PayloadCards { get; set; } = [];
     }
 
     internal sealed class LiveSecretDto
@@ -194,6 +196,7 @@ internal static partial class TurnValueExperiment
     {
         public string ChoiceLayout { get; set; } = "";
         public LiveHandCardDto AssembleTarget { get; set; }
+        internal AdvisorRequest Copy() => (AdvisorRequest)MemberwiseClone();
         public RewindContextDto RewindContext { get; set; }
         public string Type { get; set; } = "advise"; // "advise" | "mulligan" | "choose" | "ping"
         public string DeckName { get; set; } = "防战";
@@ -204,6 +207,7 @@ internal static partial class TurnValueExperiment
         public LiveMulliganCardDto[] Offered { get; set; } = [];
         // Discover / Choice fields
         public string ChoiceSource { get; set; }
+        public int ChoiceSourceEntityId { get; set; }
         public string ChoiceType { get; set; } = "";
         public string ChoiceEffect { get; set; } = "";
         public LiveHandCardDto[] ChoiceOptions { get; set; } = [];
@@ -236,6 +240,8 @@ internal static partial class TurnValueExperiment
         public int EnemyDrSummons { get; set; }
         public int[] EnemySpellSchools { get; set; } = [];
         public string[] OwnPlayedCards { get; set; } = [];
+        public string[] OwnPlayedRafaams { get; set; } = [];
+        public string[] EnemyPlayedRafaams { get; set; } = [];
         public string[] OwnLastTurnPlayedCards { get; set; } = [];
         public string[] OpponentLastTurnOtherPlayedCards { get; set; } = [];
         public int OwnSeteshTurns { get; set; }
@@ -249,10 +255,12 @@ internal static partial class TurnValueExperiment
         public LiveBoardEntityDto[] OwnBoard { get; set; } = [];
         public LiveBoardEntityDto[] EnemyBoard { get; set; } = [];
         public LiveActiveEnchantmentDto[] OwnActiveEnchantments { get; set; } = [];
+        public LiveActiveEnchantmentDto[] EnemyActiveEnchantments { get; set; } = [];
         public LiveSecretDto[] OwnSecrets { get; set; } = [];
         public LiveSecretDto[] EnemyQuests { get; set; } = [];
         public int EnemySecretCount { get; set; }
         public string[] OwnDeckRemaining { get; set; }
+        public string[] OwnStartingDeck { get; set; }
         public string[] OwnDeadMinions { get; set; } = [];
         public string[] EnemyDeadMinions { get; set; } = [];
         public int EnemyHandCount { get; set; }
@@ -272,9 +280,36 @@ internal static partial class TurnValueExperiment
         catch (ArgumentException) { return null; }
     }
 
-    internal static bool TrySimulateTargetChoice(Game game, Dictionary<int, int> liveIds,
-        int targetLiveEntityId, string choiceSource, string choiceEffect)
+    private static int CthunSourceId(Game game, Dictionary<int, int> liveIds, string cardId, int liveId)
     {
+        if (liveId > 0) return liveIds?.FirstOrDefault(pair => pair.Value == liveId).Key ?? 0;
+        if (cardId is not ("BE_014" or "BE_204" or "BE_013")) return 0;
+        return game.Player1.BoardZone.Where(m => m.Card.Id == cardId)
+            .OrderByDescending(m => m[GameTag.NUM_TURNS_IN_PLAY] == 0)
+            .ThenByDescending(m => m.Id).FirstOrDefault()?.Id ?? 0;
+    }
+
+    private static bool SimulateCthunChoice(Game game, string cardId, int sourceId, string ability, IPlayable target)
+    {
+        IEntity source = null;
+        if (sourceId > 0 && game.IdEntityDic.TryGetValue(sourceId, out var resolved)) source = resolved;
+        else if (cardId == "BE_726" && TryCard(cardId) is { } ritual)
+            source = Entity.FromCard(game.Player1, ritual, zone: game.Player1.GraveyardZone);
+        bool onBoard = source is Minion m && m.Card.Id == "BE_013" && m.Zone == game.Player1.BoardZone;
+        int multiplier = onBoard && CthunRules.Progress(game.Player1) == 15 ? 4 : 1;
+        return CthunRules.TrySimulateLiveAbility(game, game.Player1, ability, target, multiplier, source, onBoard);
+    }
+
+    internal static bool TrySimulateTargetChoice(Game game, Dictionary<int, int> liveIds,
+        int targetLiveEntityId, string choiceSource, string choiceEffect, int choiceSourceEntityId = 0) =>
+        TrySimulateTargetChoice(game, liveIds, targetLiveEntityId, choiceSource, choiceEffect, choiceSourceEntityId, out _, out _);
+
+    private static bool TrySimulateTargetChoice(Game game, Dictionary<int, int> liveIds,
+        int targetLiveEntityId, string choiceSource, string choiceEffect, int choiceSourceEntityId,
+        out bool usedFallback, out Exception simulationError)
+    {
+        usedFallback = false;
+        simulationError = null;
         if (game == null) return false;
         int targetSimId = 0;
         if (liveIds != null)
@@ -291,16 +326,15 @@ internal static partial class TurnValueExperiment
         if (!game.IdEntityDic.TryGetValue(targetSimId, out var targetEntity) || targetEntity is not Character target) return false;
 
         bool cthun = choiceEffect is "BE_013t3" or "BE_013t6" ||
-            string.IsNullOrEmpty(choiceEffect) && choiceSource is "BE_204" or "BE_014" or "BE_EVENT_106" or "BE_013";
+            string.IsNullOrEmpty(choiceEffect) && choiceSource is "BE_204" or "BE_014" or "BE_EVENT_106" or "BE_013" or "BE_771" or "BE_726";
         if (cthun)
         {
             try
             {
-                Generic.DamageCharFunc.Invoke(game.Player1.Hero, target, 5, true);
-                game.DeathProcessingAndAuraUpdate();
-                return true;
+                int sourceId = CthunSourceId(game, liveIds, choiceSource, choiceSourceEntityId);
+                return SimulateCthunChoice(game, choiceSource, sourceId, "BE_013t3", target);
             }
-            catch (Exception error) when (error is not OutOfMemoryException) { return false; }
+            catch (Exception error) when (error is not OutOfMemoryException) { simulationError = error; return false; }
         }
 
         var effectCard = TryCard(choiceEffect);
@@ -314,10 +348,11 @@ internal static partial class TurnValueExperiment
                 game.DeathProcessingAndAuraUpdate();
                 return true;
             }
-            catch (Exception error) when (error is not OutOfMemoryException) { }
+            catch (Exception error) when (error is not OutOfMemoryException) { simulationError = error; }
         }
 
         // Unknown target payloads retain a deterministic, board-safe approximation.
+        usedFallback = true;
         try
         {
             if (target.Controller == game.Player1)
@@ -330,22 +365,24 @@ internal static partial class TurnValueExperiment
             game.DeathProcessingAndAuraUpdate();
             return true;
         }
-        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
+        catch (Exception error) when (error is not OutOfMemoryException) { simulationError = error; return false; }
     }
 
     private static bool IsOldGod(Card card) => card?.Implemented == true && card[(GameTag)4754] != 0;
 
-    private static Card ResolveHeroCard(string cardId, CardClass cls)
+    private static Card ResolveHeroCard(string cardId, Card baseHero)
     {
         var c = TryCard(cardId);
-        if (c != null && c.Type == CardType.HERO && c.Implemented) return c;
-        return LocalDecks.PlayerHeroes.Select(TryCard).FirstOrDefault(h => h != null && h.Class == cls)
-            ?? TryCard("HERO_01");
+        return c is { Type: CardType.HERO, Implemented: true } ? c : baseHero;
     }
 
-    private static CardClass ParseCardClass(string name)
+    private static bool IsPlayableClass(CardClass cls) =>
+        cls is >= CardClass.DEATHKNIGHT and <= CardClass.WARRIOR or CardClass.DEMONHUNTER;
+
+    private static CardClass ParseCardClass(string name, string heroId = null)
     {
-        if (!string.IsNullOrEmpty(name) && Enum.TryParse<CardClass>(name, true, out var cls)) return cls;
+        if (Enum.TryParse<CardClass>(name, true, out var cls) && IsPlayableClass(cls)) return cls;
+        if (TryCard(heroId) is { Type: CardType.HERO } hero && IsPlayableClass(hero.Class)) return hero.Class;
         return CardClass.WARRIOR;
     }
 
@@ -354,10 +391,10 @@ internal static partial class TurnValueExperiment
     {
         entityLabels = new Dictionary<int, string>();
         liveIds ??= new Dictionary<int, int>();
-        var ownCls = ParseCardClass(req.OwnHero.Class);
-        var enemyCls = ParseCardClass(req.EnemyHero.Class);
-        var ownHeroCard = ResolveHeroCard(req.OwnHero.CardId, ownCls);
-        var enemyHeroCard = ResolveHeroCard(req.EnemyHero.CardId, enemyCls);
+        var ownCls = ParseCardClass(req.OwnHero.Class, req.OwnHero.CardId);
+        var enemyCls = ParseCardClass(req.EnemyHero.Class, req.EnemyHero.CardId);
+        var ownHeroCard = Cards.HeroCard(ownCls);
+        var enemyHeroCard = Cards.HeroCard(enemyCls);
         var dummyCard = TryCard("CS2_182") ?? TryCard("GAME_005");
 
         var config = new GameConfig
@@ -381,9 +418,20 @@ internal static partial class TurnValueExperiment
 
         var p1 = game.Player1;
         var p2 = game.Player2;
+        // Game captures BaseClass at construction. Restore replacements only after startup.
+        RestoreLiveHero(p1, ResolveHeroCard(req.OwnHero.CardId, ownHeroCard));
+        RestoreLiveHero(p2, ResolveHeroCard(req.EnemyHero.CardId, enemyHeroCard));
+
+        static void RestoreLiveHero(Controller player, Card liveHero)
+        {
+            if (player.Hero.Card.Id != liveHero.Id) player.AddHeroAndPower(liveHero);
+            if (player.HeroClass is CardClass.INVALID or CardClass.NEUTRAL)
+                player.Hero[GameTag.CLASS] = (int)player.BaseClass;
+        }
+
+        var startingDeck = DeckCodeText.TryDecode(DeckCodeText.FindCode(req.DeckCode ?? "", out _));
         bool startedWithCthun = req.OwnDeckStartedWithCthun ||
-            DeckCodeText.TryDecode(DeckCodeText.FindCode(req.DeckCode ?? "", out _))?.Cards
-                .Any(card => card.dbId == 132339) == true ||
+            startingDeck?.Cards.Any(card => card.dbId == 132339) == true ||
             req.OwnDeckRemaining?.Contains("BE_013") == true ||
             req.OwnHand.Any(card => card.CardId == "BE_013") ||
             req.OwnBoard.Any(card => card.CardId == "BE_013") ||
@@ -391,6 +439,27 @@ internal static partial class TurnValueExperiment
             req.OwnLastTurnPlayedCards?.Contains("BE_013") == true ||
             req.OwnDeadMinions?.Contains("BE_013") == true;
         CthunRules.SetLiveStartingDeckCthun(p1, startedWithCthun);
+        // GameConfig uses dummy cards for startup. Rune battlecries need the original list,
+        // including cards no longer in the deck. Without a deck code use known printed cards.
+        p1.DeckCards = new List<Card>();
+        if (req.OwnStartingDeck is { Length: > 0 })
+        {
+            foreach (var id in req.OwnStartingDeck)
+                if (TryCard(id) is Card printed) p1.DeckCards.Add(printed);
+        }
+        else if (startingDeck != null && startingDeck.Cards.Sum(entry => (long)entry.qty) <= 60)
+        {
+            foreach (var (dbId, qty) in startingDeck.Cards)
+                if (Cards.FromAssetId(dbId) is Card printed)
+                    p1.DeckCards.AddRange(Enumerable.Repeat(printed, qty));
+        }
+        else
+        {
+            foreach (var id in (req.OwnDeckRemaining ?? []).Concat(req.OwnHand.Select(h => h.CardId))
+                .Concat(req.OwnBoard.Select(m => m.CardId)).Concat(req.OwnPlayedCards ?? [])
+                .Concat(req.OwnDeadMinions ?? []))
+                if (TryCard(id) is Card printed) p1.DeckCards.Add(printed);
+        }
 
         // Clear any initial entities in zones
         foreach (var ctrl in new[] { p1, p2 })
@@ -417,7 +486,7 @@ internal static partial class TurnValueExperiment
         liveIds[p1.Hero.HeroPower.Id] = req.OwnHero.HeroPowerEntityId;
         liveIds[p2.Hero.HeroPower.Id] = req.EnemyHero.HeroPowerEntityId;
 
-        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_108e");
+        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, entityLabels, warnings, "BE_EVENT_108e");
 
         // Now advance to the real current turn!
         game.Turn = Math.Max(1, req.Turn);
@@ -436,8 +505,9 @@ internal static partial class TurnValueExperiment
             bool isMinionFallback = string.Equals(hc.CardType, "MINION", StringComparison.OrdinalIgnoreCase);
             var card = SafeLookupCard(hc.CardId, fallbackMinion: isMinionFallback, warnings, "己方手牌");
             card = TryComposeModularLocation(card, hc.ModularPart1, hc.ModularPart2);
-            bool assembled = hc.AssembleFirstHalfDbfId > 1 || hc.AssembleSecondHalfDbfId > 1;
-            card = RestoreLiveAssembledCard(card, hc.AssembleFirstHalfDbfId, hc.AssembleSecondHalfDbfId, warnings);
+            var composed = RestoreLiveAssembledCard(card, hc.AssembleFirstHalfDbfId, hc.AssembleSecondHalfDbfId, warnings);
+            bool assembled = composed != card;
+            card = composed;
             // TradeCardTask reads the card definition. Keep this override local to the live entity.
             if (hc.Tradeable is bool tradeable && tradeable != (card[GameTag.TRADEABLE] == 1))
             {
@@ -523,7 +593,7 @@ internal static partial class TurnValueExperiment
                     }
                     else if (ent is Minion mPost && hc.Health > 0)
                     {
-                        // OwnHand in the external JSON game-state snapshot already includes Dark Gift buffs. Restore those values exactly.
+                        // OwnHand already includes Dark Gift stat/cost buffs from Power.log; restore exact live stats.
                         mPost.AttackDamage = Math.Max(0, hc.Attack);
                         mPost.BaseHealth = Math.Max(1, hc.Health);
                     }
@@ -551,7 +621,8 @@ internal static partial class TurnValueExperiment
             handPairs.Add((ent, liveCost, hc));
         }
 
-        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, warnings, "BE_EVENT_103e");
+        AttachLivePlayerEnchantments(game, p1, req.OwnActiveEnchantments, liveIds, entityLabels, warnings);
+        AttachLivePlayerEnchantments(game, p2, req.EnemyActiveEnchantments, liveIds, entityLabels, warnings);
 
         // Enemy Hand placeholders (masked by FairBotState anyway)
         for (int i = 0; i < req.EnemyHandCount; i++)
@@ -598,6 +669,15 @@ internal static partial class TurnValueExperiment
             earlierOwnOldGod = null;
         game.SyncLiveTurnHistory(req.OwnGainedArmorThisTurn, opponentLastTurnPlayedMinions,
             req.OwnLastTurnPlayedCards, req.OpponentLastTurnOtherPlayedCards, earlierOwnOldGod);
+        var ownRafaams = new List<string>(req.OwnPlayedRafaams ?? []);
+        ownRafaams.AddRange(req.OwnPlayedCards ?? []);
+        var enemyRafaams = new List<string>(req.EnemyPlayedRafaams ?? []);
+        foreach (var ev in req.HistoryEvents ?? [])
+            if (ev?.EventType == 1)
+                (ev.IsOwn ? ownRafaams : enemyRafaams).Add(ev.SourceCardId);
+        game.SyncLivePlayedRafaams(p1, ownRafaams);
+        game.SyncLivePlayedRafaams(p2, enemyRafaams);
+
         var handManaSpent = handPairs
             .Select(pair => (pair.Ent, pair.Live, Threshold: pair.Ent.Card.Id switch
             {
@@ -640,6 +720,15 @@ internal static partial class TurnValueExperiment
             if (minion.Zone == minion.Controller.BoardZone)
             {
                 RestoreLiveMinion(game, minion, live);
+                if (live.Silenced && live.Dormant <= 0 && !minion.IsDormant)
+                {
+                    // The SILENCED tag alone leaves deathrattles, triggers and auras active. Silence for real,
+                    // then restore the live stats and keywords, which may have been gained after the silence.
+                    try { minion.Silence(); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    { warnings.Add($"Could not silence {live.CardId}: {ex.Message}"); }
+                    RestoreLiveMinion(game, minion, live);
+                }
                 SyncLiveDormantMinion(game, minion, live, warnings);
             }
         foreach (var (ent, _, live) in handPairs)
@@ -772,6 +861,7 @@ internal static partial class TurnValueExperiment
         {
             const string jadePrefix = "JAIL_504tt";
             const string recruitId = "CS2_101t";
+            if (cardId is "CATA_550t2" or "CATA_550t3" or "CATA_550t4") cardId = "CATA_550t";
             var normalized = cardId.Contains("_COIN", StringComparison.OrdinalIgnoreCase) ? "GAME_005" : cardId;
             if (cardId.Length == jadePrefix.Length + 2 && cardId.StartsWith(jadePrefix, StringComparison.OrdinalIgnoreCase))
             {
@@ -797,11 +887,13 @@ internal static partial class TurnValueExperiment
     {
         if (dto.MaxMana > 10) ctrl[GameTag.MAXRESOURCES] = dto.MaxMana;
         ctrl.BaseMana = Math.Clamp(dto.BaseMana, 0, Math.Max(10, dto.MaxMana));
-        ctrl.UsedMana = Math.Clamp(dto.UsedMana, 0, 30);
+        // The client's RESOURCES_USED already includes the crystals locked by overload, while
+        // Controller.RemainingMana subtracts OverloadLocked separately.
+        ctrl.UsedMana = Math.Clamp(dto.UsedMana - Math.Max(0, dto.OverloadLocked), 0, 30);
         ctrl.TemporaryMana = Math.Clamp(dto.TempMana, 0, 20);
         ctrl.OverloadOwed = Math.Max(0, dto.OverloadOwed);
         ctrl.OverloadLocked = Math.Max(0, dto.OverloadLocked);
-        if (dto.Fatigue > 0) ctrl[GameTag.FATIGUE] = dto.Fatigue;
+        ctrl.Hero.Fatigue = Math.Max(0, dto.Fatigue);
         if (dto.Corpses > 0) ctrl[GameTag.CORPSES] = dto.Corpses;
         if (dto.SpellsPlayedThisGame > 0)
             ctrl[GameTag.RETAIL_NUM_SPELLS_PLAYED_THIS_GAME] = Math.Min(dto.SpellsPlayedThisGame, 2048);
@@ -836,7 +928,7 @@ internal static partial class TurnValueExperiment
         {
             ctrl.Hero.HeroPower[GameTag.COST] = Math.Max(0, dto.HeroPowerCost);
             ctrl.Hero.HeroPower.IsExhausted = dto.HeroPowerExhausted;
-            entityLabels[ctrl.Hero.HeroPower.Id] = ctrl.Hero.HeroPower.Card.Id;
+            entityLabels.TryAdd(ctrl.Hero.HeroPower.Id, ctrl.Hero.HeroPower.Card.Id);
         }
 
         if (hasWeapon)
@@ -878,7 +970,12 @@ internal static partial class TurnValueExperiment
 
         int weaponAtk = ctrl == game.CurrentPlayer ? (weapon?.AttackDamage ?? 0) : 0;
         int heroAuraAtk = ctrl.Hero.AuraEffects?.ATK ?? 0;
-        ctrl.Hero.AttackDamage = dto.Attack > 0 ? Math.Max(0, dto.Attack - weaponAtk - heroAuraAtk) : 0;
+        int bonus = Math.Max(0, dto.Attack - weaponAtk - heroAuraAtk);
+        ctrl.Hero.AttackDamage = ctrl == game.CurrentPlayer ? 0 : bonus;
+        // Demon Claws modifies native ATK, so cleanup never subtracts from a weapon-inclusive total.
+        if (ctrl == game.CurrentPlayer && bonus > 0)
+            Cards.FromId("HERO_10bpe").Power.Enchant.Effects.Single(e => e.Tag == GameTag.ATK)
+                .ChangeValue(bonus).ApplyTo(ctrl.Hero, true);
     }
 
     private static Card TryComposeModularLocation(Card card, int modularPart1, int modularPart2)
@@ -979,11 +1076,8 @@ internal static partial class TurnValueExperiment
             }
             // The minion is already in play. Install its zone effects without running summon effects.
             var ent = Entity.FromCard(ctrl, card, tags);
-            // Already-awake native-dormant minions (e.g. Dreadseeds EDR_840t/t1/t2) must not be
-            // re-slept by BoardZone.Add -> DormantRules.Initialize when the live snapshot says awake.
-            if (ent is Minion liveMinion && b.Dormant <= 0 && card.Dormant != null)
-                DormantRules.MarkAwake(liveMinion);
             ApplyFallbackAssembleTags(ent, card, b.AssembleFirstHalfDbfId, b.AssembleSecondHalfDbfId);
+            if (ent is Minion preMinion && b.Dormant <= 0) DormantRules.MarkLiveAwake(preMinion);
             if (ent is BoardObject boardObject) ctrl.BoardZone.Add(boardObject);
             else ctrl.BoardZone.Add((Minion)ent);
             if (b.ScriptData1 != 0) ent[GameTag.TAG_SCRIPT_DATA_NUM_1] = b.ScriptData1;
@@ -1017,15 +1111,27 @@ internal static partial class TurnValueExperiment
         card is { Implemented: true, Type: CardType.ENCHANTMENT, Power: { Enchant: not null } power }
         && power.DeathrattleTask == null && power.Trigger == null && power.Aura == null;
 
+    private static readonly HashSet<string> LivePlayerEnchantmentIds = new(StringComparer.Ordinal)
+    {
+        "BE_EVENT_103e", "BE_EVENT_108e", "JAIL_719e2", "TIME_618e",
+        "BE_009e2", "BE_250e", "BE_852e", "CATA_216e", "CATA_301e",
+        "CATA_497e", "CATA_591e", "JAIL_509e", "JAIL_860e", "MEND_801e",
+        "TIME_706e3", "TIME_EVENT_998e1", "TLC_250e", "TLC_251e",
+    };
+
+    private const GameTag LivePlayerDeathrattleTag = (GameTag)4398;
+
     private static void AttachLivePlayerEnchantments(Game game, Controller player,
         LiveActiveEnchantmentDto[] liveEnchantments, Dictionary<int, int> liveIds,
-        List<string> warnings, string cardId)
+        Dictionary<int, string> entityLabels, List<string> warnings, string cardId = null)
     {
         foreach (var live in liveEnchantments ?? [])
         {
-            if (!string.Equals(live.CardId, cardId, StringComparison.Ordinal)) continue;
+            if (cardId != null && !string.Equals(live.CardId, cardId, StringComparison.Ordinal)) continue;
+            if (!LivePlayerEnchantmentIds.Contains(live.CardId ?? string.Empty)) continue;
+            if (live.EntityId > 0 && liveIds.Values.Contains(live.EntityId)) continue;
             var enchantment = TryCard(live.CardId);
-            if (!IsBehavioralEnchantment(enchantment))
+            if (enchantment is not { Implemented: true, Type: CardType.ENCHANTMENT })
             {
                 warnings.Add($"Could not attach {live.CardId}: card is unavailable");
                 continue;
@@ -1033,37 +1139,77 @@ internal static partial class TurnValueExperiment
 
             int scriptData1 = live.ScriptData1;
             int scriptData2 = live.ScriptData2;
-            if (cardId == "BE_EVENT_103e")
-            {
-                bool firstMapped = liveIds.FirstOrDefault(pair => pair.Value == scriptData1).Key is int firstId && firstId != 0;
-                bool secondMapped = liveIds.FirstOrDefault(pair => pair.Value == scriptData2).Key is int secondId && secondId != 0;
-                if (!firstMapped || !secondMapped)
+            if (live.CardId == "BE_EVENT_103e")
                 {
                     var hand = player.HandZone.ToArray();
-                    var first = hand.FirstOrDefault(entity => entity.ZonePosition == live.ScriptData1 - 1);
-                    var second = hand.FirstOrDefault(entity => entity.ZonePosition == live.ScriptData2 - 1);
+                var firstPair = liveIds.FirstOrDefault(pair => pair.Value == scriptData1);
+                var secondPair = liveIds.FirstOrDefault(pair => pair.Value == scriptData2);
+                var first = hand.FirstOrDefault(entity => entity.Id == scriptData1 || firstPair.Key == entity.Id
+                    || entity.ZonePosition == scriptData1 - 1);
+                var second = hand.FirstOrDefault(entity => entity.Id == scriptData2 || secondPair.Key == entity.Id
+                    || entity.ZonePosition == scriptData2 - 1);
                     if (first == null || second == null)
                     {
-                        warnings.Add($"Could not attach {cardId}: bound hand entity is missing");
+                    warnings.Add($"Could not attach {live.CardId ?? cardId}: bound hand entity is missing");
                         continue;
                     }
                     scriptData1 = first.Id;
                     scriptData2 = second.Id;
                 }
-                else
-                {
-                    scriptData1 = liveIds.First(pair => pair.Value == live.ScriptData1).Key;
-                    scriptData2 = liveIds.First(pair => pair.Value == live.ScriptData2).Key;
-                }
-            }
 
             try
             {
+                // These two event bindings have engine-owned trigger/aura setup
+                // (including hand-bound entity bookkeeping); retain that path.
+                if (live.CardId is "BE_EVENT_103e" or "BE_EVENT_108e")
+                {
                 Generic.AddEnchantmentBlock(game, enchantment, player.Hero, player, scriptData1, scriptData2);
+                    var attached = player.AppliedEnchantments?.LastOrDefault(e => e.Card.Id == live.CardId);
+                    if (attached != null)
+                    {
+                        entityLabels[attached.Id] = live.CardId;
+                        if (live.EntityId > 0) liveIds[attached.Id] = live.EntityId;
+                    }
+                    continue;
+                }
+
+                // Controller markers must be attached to Controller, not the hero.
+                // Several of these cards intentionally have an empty Power and are
+                // consumed by static rules (corpse revive, healing, draw ledgers).
+                var ledger = Enchantment.GetInstance(player, player.Hero, player, enchantment,
+                    scriptData1, scriptData2);
+                if (scriptData1 != 0) ledger[GameTag.TAG_SCRIPT_DATA_NUM_1] = scriptData1;
+                if (scriptData2 != 0) ledger[GameTag.TAG_SCRIPT_DATA_NUM_2] = scriptData2;
+
+                if (live.CardId == "TIME_618e")
+                    player.Hero[LivePlayerDeathrattleTag] = live.ScriptData1 > 0 ? live.ScriptData1 : 1;
+
+                if (live.CardId == "JAIL_719e2")
+                {
+                    ledger.Power?.Trigger?.Activate(ledger);
+                    var cards = player == game.Player1 ? live.PayloadCards ?? [] : Array.Empty<string>();
+                    int total = Math.Max(cards.Length, scriptData1);
+                    for (int i = 0; i < total; i++)
+                    {
+                        var card = i < cards.Length ? TryCard(cards[i]) : null;
+                        bool known = card is { Implemented: true } && card.Type != CardType.ENCHANTMENT;
+                        PayloadRules.StoreCard(ledger, 1, known ? card : TryCard("CS2_182"),
+                            known ? PayloadPolicy.ShowOwner : (PayloadPolicy)0);
+                    }
+                    ledger[GameTag.TAG_SCRIPT_DATA_NUM_1] = total;
+                    entityLabels[ledger.Id] = live.CardId ?? cardId;
+                    if (live.EntityId > 0) liveIds[ledger.Id] = live.EntityId;
+                    continue;
+                }
+
+                enchantment.Power?.Aura?.Activate(ledger);
+                enchantment.Power?.Trigger?.Activate(ledger);
+                entityLabels[ledger.Id] = live.CardId;
+                if (live.EntityId > 0) liveIds[ledger.Id] = live.EntityId;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                warnings.Add($"Could not attach {cardId} to player: {ex.Message}");
+                warnings.Add($"Could not attach {live.CardId ?? cardId} to player: {ex.Message}");
             }
         }
     }
@@ -1139,7 +1285,9 @@ internal static partial class TurnValueExperiment
     private static void RestoreLiveMinion(Game game, Minion m, LiveBoardEntityDto b)
     {
         // The live snapshot already includes active auras. Leave their deltas in the engine.
-        bool hasDormantStatEnchant = b.Dormant > 0 && !b.Silenced && (b.Enchantments ?? Array.Empty<string>())
+        bool dormantUnsilenced = b.Dormant > 0 && !b.Silenced;
+        bool nativeDormantUnsilenced = dormantUnsilenced && m.Card.Dormant != null;
+        bool hasDormantStatEnchant = dormantUnsilenced && (b.Enchantments ?? Array.Empty<string>())
             .Select(TryCard)
             .Any(card => IsPureStatEnchantment(card) && b.Attack == m.Card.ATK && b.Health == m.Card.Health);
         if (!hasDormantStatEnchant)
@@ -1148,22 +1296,30 @@ internal static partial class TurnValueExperiment
             m.BaseHealth = Math.Max(1, b.Health) - (m.AuraEffects?.Health ?? 0);
         }
         m.Damage = Math.Max(0, b.Damage);
-        m[GameTag.TAUNT] = b.Taunt ? 1 : 0;
-        m[GameTag.DIVINE_SHIELD] = b.DivineShield ? 1 : 0;
+        // Retail hides active keywords during dormancy. A previously awake minion
+        // may already have spent its Shield, Stealth or Reborn before going to sleep.
+        bool elusive = b.Elusive || (dormantUnsilenced && m.Card.CantBeTargetedBySpells);
+        m[GameTag.TAUNT] = b.Taunt || (dormantUnsilenced && m.Card.Taunt) ? 1 : 0;
+        m[GameTag.DIVINE_SHIELD] = b.DivineShield || (nativeDormantUnsilenced && m.Card.DivineShield) ? 1 : 0;
         m[GameTag.FROZEN] = b.Frozen ? 1 : 0;
         if (b.CantAttack) m[GameTag.CANT_ATTACK] = 1;
-        m[GameTag.STEALTH] = b.Stealth ? 1 : 0;
+        m[GameTag.STEALTH] = b.Stealth || (nativeDormantUnsilenced && m.Card.Stealth) ? 1 : 0;
         m[GameTag.IMMUNE] = b.Immune ? 1 : 0;
         m[GameTag.SILENCED] = b.Silenced ? 1 : 0;
-        m[GameTag.REBORN] = b.Reborn ? 1 : 0;
-        m[GameTag.RUSH] = b.Rush ? 1 : 0;
-        m[GameTag.CHARGE] = b.Charge ? 1 : 0;
-        m[GameTag.WINDFURY] = b.Windfury ? 1 : 0;
-        m[GameTag.LIFESTEAL] = b.Lifesteal ? 1 : 0;
-        m[GameTag.POISONOUS] = b.Poisonous ? 1 : 0;
-        m[GameTag.CANT_BE_TARGETED_BY_SPELLS] = b.Elusive ? 1 : 0;
-        m[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] = b.Elusive ? 1 : 0;
-        m[GameTag.SPELLPOWER] = Math.Max(0, b.SpellPower);
+        if (m.Card[GameTag.SPELLBURST] != 0 && (b.Silenced || b.Spellburst == false))
+        {
+            m[GameTag.SPELLBURST] = 0;
+            m.ActivatedTrigger?.Remove();
+        }
+        m[GameTag.REBORN] = b.Reborn || (nativeDormantUnsilenced && m.Card[GameTag.REBORN] > 0) ? 1 : 0;
+        m[GameTag.RUSH] = b.Rush || (dormantUnsilenced && m.Card.Rush) ? 1 : 0;
+        m[GameTag.CHARGE] = b.Charge || (dormantUnsilenced && m.Card.Charge) ? 1 : 0;
+        m[GameTag.WINDFURY] = b.Windfury || (dormantUnsilenced && m.Card.Windfury) ? 1 : 0;
+        m[GameTag.LIFESTEAL] = b.Lifesteal || (dormantUnsilenced && m.Card.LifeSteal) ? 1 : 0;
+        m[GameTag.POISONOUS] = b.Poisonous || (dormantUnsilenced && m.Card.Poisonous) ? 1 : 0;
+        m[GameTag.CANT_BE_TARGETED_BY_SPELLS] = elusive ? 1 : 0;
+        m[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] = elusive ? 1 : 0;
+        m[GameTag.SPELLPOWER] = Math.Max(b.SpellPower, dormantUnsilenced ? m.Card.SpellPower : 0);
         if (b.ScriptData1 != 0) m[GameTag.TAG_SCRIPT_DATA_NUM_1] = b.ScriptData1;
         if (b.ScriptData2 > 0) m[GameTag.TAG_SCRIPT_DATA_NUM_2] = b.ScriptData2;
         if (b.Dormant <= 0 && (!DormantRules.HasState(m) || !m.IsDormant))
@@ -1581,6 +1737,49 @@ internal static partial class TurnValueExperiment
         return copy;
     }
 
+    // Adapt-style battlecries (e.g. TLC_246 远古翼手龙 / TLC_245 远古迅猛龙 / TLC_242 始生怪熊)
+    // present three UNG_999t* adaptation tokens as a GENERAL choice. Unlike Discover options these
+    // tokens are not cards added to hand — selecting one immediately attaches <token>e to the battlecry
+    // source minion on board. Treating them as Discover cards produced three nearly identical dead-card
+    // snapshots, so the pick degenerated to evaluation noise (issue #37).
+    private static bool IsAdaptChoiceOption(LiveHandCardDto opt) =>
+        opt?.CardId != null
+        && opt.CardId.StartsWith("UNG_999t", StringComparison.OrdinalIgnoreCase)
+        && TryCard(opt.CardId + "e") is { Type: CardType.ENCHANTMENT, Implemented: true };
+
+    private static bool TryResolveAdaptChoice(LiveBoardEntityDto[] ownBoard, AdvisorRequest req,
+        LiveHandCardDto[] options, out LiveBoardEntityDto source)
+    {
+        source = null;
+        if (ownBoard == null || ownBoard.Length == 0 || options == null || options.Length == 0) return false;
+        if (!options.All(IsAdaptChoiceOption)) return false;
+        if (req.ChoiceSourceEntityId > 0)
+            source = ownBoard.FirstOrDefault(b => b.EntityId == req.ChoiceSourceEntityId);
+        if (source == null && !string.IsNullOrEmpty(req.ChoiceSource))
+        {
+            var matches = ownBoard
+                .Where(b => string.Equals(b.CardId, req.ChoiceSource, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matches.Length == 1) source = matches[0];
+        }
+        return source != null;
+    }
+
+    private static Game BuildAdaptChoiceSnapshot(AdvisorRequest req, LiveBoardEntityDto adaptSource,
+        LiveHandCardDto opt, ExperimentMeta meta, List<string> warnings)
+    {
+        var adaptLiveIds = new Dictionary<int, int>();
+        var gOpt = BuildLiveSnapshot(req, meta, warnings, out _, adaptLiveIds);
+        int simSourceId = adaptLiveIds.FirstOrDefault(kv => kv.Value == adaptSource.EntityId).Key;
+        if (simSourceId > 0 && gOpt.IdEntityDic.TryGetValue(simSourceId, out var simSource)
+            && simSource is Minion adaptMinion && TryCard(opt.CardId + "e") is { } adaptBuff)
+        {
+            Generic.AddEnchantmentBlock(gOpt, adaptBuff, adaptMinion, adaptMinion);
+            gOpt.AuraUpdate();
+        }
+        return gOpt;
+    }
+
     private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover,
         int? assembleTargetEntityId = null)
     {
@@ -1620,6 +1819,9 @@ internal static partial class TurnValueExperiment
             EnemyDrSummons = req.EnemyDrSummons, EnemySpellSchools = req.EnemySpellSchools,
             EnemyDeadMinions = req.EnemyDeadMinions,
             OwnPlayedCards = req.OwnPlayedCards,
+            OwnPlayedRafaams = req.OwnPlayedRafaams,
+            EnemyPlayedRafaams = req.EnemyPlayedRafaams,
+            HistoryEvents = req.HistoryEvents,
             OwnLastTurnPlayedCards = req.OwnLastTurnPlayedCards,
             OpponentLastTurnOtherPlayedCards = req.OpponentLastTurnOtherPlayedCards,
             OwnSeteshTurns = req.OwnSeteshTurns,
@@ -1631,10 +1833,12 @@ internal static partial class TurnValueExperiment
             OwnBoard = req.OwnBoard,
             EnemyBoard = req.EnemyBoard,
             OwnActiveEnchantments = req.OwnActiveEnchantments,
+            EnemyActiveEnchantments = req.EnemyActiveEnchantments,
             OwnSecrets = req.OwnSecrets,
             EnemyQuests = req.EnemyQuests,
             EnemySecretCount = req.EnemySecretCount,
             OwnDeckRemaining = deckRem,
+            OwnStartingDeck = req.OwnStartingDeck,
             OwnDeadMinions = req.OwnDeadMinions,
             EnemyHandCount = req.EnemyHandCount,
             EnemyDeckCount = req.EnemyDeckCount,
@@ -1676,6 +1880,9 @@ internal static partial class TurnValueExperiment
             EnemyDrSummons = req.EnemyDrSummons, EnemySpellSchools = req.EnemySpellSchools,
             EnemyDeadMinions = req.EnemyDeadMinions,
             OwnPlayedCards = req.OwnPlayedCards,
+            OwnPlayedRafaams = req.OwnPlayedRafaams,
+            EnemyPlayedRafaams = req.EnemyPlayedRafaams,
+            HistoryEvents = req.HistoryEvents,
             OwnSeteshTurns = req.OwnSeteshTurns,
             OwnCoinReplacement = req.OwnCoinReplacement, OwnJadeGolem = req.OwnJadeGolem,
             EnemyCoinReplacement = req.EnemyCoinReplacement, EnemyJadeGolem = req.EnemyJadeGolem,
@@ -1683,9 +1890,11 @@ internal static partial class TurnValueExperiment
             OwnHand = [optSim],
             OwnBoard = req.OwnBoard, EnemyBoard = req.EnemyBoard,
             OwnActiveEnchantments = req.OwnActiveEnchantments,
+            EnemyActiveEnchantments = req.EnemyActiveEnchantments,
             OwnSecrets = req.OwnSecrets, EnemyQuests = req.EnemyQuests,
             EnemySecretCount = req.EnemySecretCount,
             OwnDeckRemaining = req.OwnDeckRemaining,
+            OwnStartingDeck = req.OwnStartingDeck,
             EnemyHandCount = req.EnemyHandCount, EnemyDeckCount = req.EnemyDeckCount,
             OppPlayed = req.OppPlayed
         };
@@ -1712,13 +1921,17 @@ internal static partial class TurnValueExperiment
             EnemyDrSummons = req.EnemyDrSummons, EnemySpellSchools = req.EnemySpellSchools,
             EnemyDeadMinions = req.EnemyDeadMinions,
             OwnPlayedCards = req.OwnPlayedCards,
+            OwnPlayedRafaams = req.OwnPlayedRafaams,
+            EnemyPlayedRafaams = req.EnemyPlayedRafaams,
+            HistoryEvents = req.HistoryEvents,
             OwnCoinReplacement = req.OwnCoinReplacement, OwnJadeGolem = req.OwnJadeGolem,
             EnemyCoinReplacement = req.EnemyCoinReplacement, EnemyJadeGolem = req.EnemyJadeGolem,
             OwnHero = req.OwnHero, EnemyHero = req.EnemyHero,
             OwnHand = req.OwnHand, OwnBoard = req.OwnBoard, EnemyBoard = req.EnemyBoard,
             OwnActiveEnchantments = req.OwnActiveEnchantments,
+            EnemyActiveEnchantments = req.EnemyActiveEnchantments,
             OwnSecrets = req.OwnSecrets, EnemyQuests = req.EnemyQuests, EnemySecretCount = req.EnemySecretCount,
-            OwnDeckRemaining = req.OwnDeckRemaining, EnemyHandCount = req.EnemyHandCount,
+            OwnDeckRemaining = req.OwnDeckRemaining, OwnStartingDeck = req.OwnStartingDeck, EnemyHandCount = req.EnemyHandCount,
             EnemyDeckCount = req.EnemyDeckCount, OppPlayed = req.OppPlayed
         };
         var gNow = BuildLiveSnapshot(nowReq, meta, warnings ?? [], out _);
@@ -1784,14 +1997,18 @@ internal static partial class TurnValueExperiment
             EnemyDrSummons = req.EnemyDrSummons, EnemySpellSchools = req.EnemySpellSchools,
             EnemyDeadMinions = req.EnemyDeadMinions,
             OwnPlayedCards = req.OwnPlayedCards,
+            OwnPlayedRafaams = req.OwnPlayedRafaams,
+            EnemyPlayedRafaams = req.EnemyPlayedRafaams,
+            HistoryEvents = req.HistoryEvents,
             OwnSeteshTurns = req.OwnSeteshTurns,
             OwnCoinReplacement = req.OwnCoinReplacement, OwnJadeGolem = req.OwnJadeGolem,
             EnemyCoinReplacement = req.EnemyCoinReplacement, EnemyJadeGolem = req.EnemyJadeGolem,
             OwnHero = probeHero, EnemyHero = req.EnemyHero,
             OwnHand = req.OwnHand, OwnBoard = req.OwnBoard, EnemyBoard = enemyBoard,
             OwnActiveEnchantments = req.OwnActiveEnchantments,
+            EnemyActiveEnchantments = req.EnemyActiveEnchantments,
             OwnSecrets = req.OwnSecrets, EnemyQuests = req.EnemyQuests, EnemySecretCount = req.EnemySecretCount,
-            OwnDeckRemaining = req.OwnDeckRemaining, EnemyHandCount = req.EnemyHandCount,
+            OwnDeckRemaining = req.OwnDeckRemaining, OwnStartingDeck = req.OwnStartingDeck, EnemyHandCount = req.EnemyHandCount,
             EnemyDeckCount = req.EnemyDeckCount, OppPlayed = req.OppPlayed
         };
 
@@ -2098,7 +2315,7 @@ internal static partial class TurnValueExperiment
 
                 ImportedDeck primary = !string.IsNullOrEmpty(req.DeckCode)
                     ? ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta)
-                    : deckByName.GetValueOrDefault(req.DeckName ?? "防战", decks[0]);
+                    : ResolveDeck(deckByName, req.DeckName ?? "防战") ?? decks[0];
                 var pilot = BuildCleanGolden(primary, brain, searchBudget);
                 var deckPlan = llmBundle?.ForDeck(primary.Label);
                 var effSearchHook = deckPlan == null ? searchHook : (searchHook != null
@@ -2204,7 +2421,7 @@ internal static partial class TurnValueExperiment
                         {
                             var ids = new Dictionary<int, int>();
                             var targetGame = BuildLiveSnapshot(req, meta, [], out _, ids);
-                            if (!TrySimulateTargetChoice(targetGame, ids, opt.EntityId, req.ChoiceSource, req.ChoiceEffect))
+                            if (!TrySimulateTargetChoice(targetGame, ids, opt.EntityId, req.ChoiceSource, req.ChoiceEffect, req.ChoiceSourceEntityId))
                                 throw new InvalidOperationException($"Could not resolve target entity {opt.EntityId}.");
                             bool win = targetGame.State == State.COMPLETE && targetGame.Player1.PlayState == PlayState.WON;
                             var targetView = BuildLiveView(req, targetGame, LiveSeed(targetGame));
@@ -2286,14 +2503,25 @@ internal static partial class TurnValueExperiment
                     }
 
                     bool isDarkGiftDiscover = string.Equals(req.ChoiceSource, "EDR_102t", StringComparison.OrdinalIgnoreCase);
+                    bool isAdaptChoice = TryResolveAdaptChoice(req.OwnBoard, req, optList, out var adaptSource);
 
                     var evals = new List<(LiveHandCardDto Opt, double TacticalVal, FairBotState EndState, bool Lethal, List<string> Warns)>();
                     for (int oi = 0; oi < optList.Length; oi++)
                     {
                         var opt = optList[oi];
                         var wOpt = new List<string>();
-                        var optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
-                        var gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        AdvisorRequest optReq;
+                        Game gOpt;
+                        if (isAdaptChoice)
+                        {
+                            optReq = req;
+                            gOpt = BuildAdaptChoiceSnapshot(req, adaptSource, opt, meta, wOpt);
+                        }
+                        else
+                        {
+                            optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
+                            gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        }
                         int seedC = unchecked(9173 * gOpt.Turn + optReq.OwnHand.Length * 37 + oi * 13 + 17);
                         var viewC = pilot.Options.FairViewFactory(gOpt, gOpt.Player1.PlayerId, seedC, LabDeckStyles.StyleFor(LabArchetype(primary)));
                         double tVal = 0;
@@ -2328,7 +2556,8 @@ internal static partial class TurnValueExperiment
                     // or evaluating Dark Gift payoffs (whose bonus stats/keywords matter on play), run a fast next-turn probe.
                     bool allTied = evals.Count > 1 && (evals.Max(e => e.TacticalVal) - evals.Min(e => e.TacticalVal)) < 0.05;
                     var nextTurnBonus = new double[evals.Count];
-                    if (allTied || isDarkGiftDiscover)
+                    bool probeNextTurn = (allTied && !isAdaptChoice) || isDarkGiftDiscover;
+                    if (probeNextTurn)
                     {
                         for (int oi = 0; oi < evals.Count; oi++)
                         {
@@ -2359,14 +2588,14 @@ internal static partial class TurnValueExperiment
                         var ev = evals[oi];
                         double baseVal = isDarkGiftDiscover && !allTied
                             ? (0.35 * ev.TacticalVal + 0.65 * nextTurnBonus[oi])
-                            : (allTied ? nextTurnBonus[oi] : ev.TacticalVal);
+                            : (probeNextTurn ? nextTurnBonus[oi] : ev.TacticalVal);
                         double sc = baseVal;
                         if (!ev.Lethal && (reranker != null || finalistScore != null) && ev.EndState != null && evals.Count > 1)
                         {
                             double rr = finalistScore != null
                                 ? finalistScore(ExtractMetaSample(ev.EndState, req.OppPlayed, 1, primary.Label, "", ev.TacticalVal, bestReplyC, evals.Count, oi, req.Temporal12), tfBlend) * 100.0
                                 : reranker.Score(ExtractRerankSample(ev.EndState, ev.TacticalVal, bestReplyC, evals.Count, oi, req.OppPlayed, primary, poolDeckIds, brain), blend) * 100.0;
-                            sc = (allTied || isDarkGiftDiscover) ? (0.7 * baseVal + 0.3 * rr) : rr;
+                            sc = probeNextTurn ? (0.7 * baseVal + 0.3 * rr) : rr;
                         }
                         scored.Add((ev.Opt, sc, ev.TacticalVal, ev.Lethal));
                     }

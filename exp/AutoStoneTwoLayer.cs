@@ -60,7 +60,12 @@ internal static partial class TurnValueExperiment
 
         public static TwoLayerPlanBook Load(string path) => Books.GetOrAdd(Path.GetFullPath(V7Path(path)),
             static fullPath => new Lazy<TwoLayerPlanBook>(() => new TwoLayerPlanBook(fullPath))).Value;
-        public TwoLayerDeckPlan Plan(string deckName) => deckName == null ? null : decks.GetValueOrDefault(deckName);
+        public TwoLayerDeckPlan Plan(string deckName)
+        {
+            if (deckName == null) return null;
+            if (decks.TryGetValue(deckName, out var plan)) return plan;
+            return LegacyPlanName(deckName) is string legacy ? decks.GetValueOrDefault(legacy) : null;
+        }
     }
 
     private enum TurnIntent { Stabilize, PushFace, SetupValue, ControlBoard }

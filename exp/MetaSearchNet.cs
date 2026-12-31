@@ -1137,7 +1137,7 @@ internal static partial class TurnValueExperiment
         var meta = ExperimentMeta.Load("black-empire");
         string decksFile = args.Length >= 2 ? args[1] : "standard-decks-top50.json";
         var decks = LabReadDecks("all", meta, decksFile);
-        int[] indices = [0, 33, 1, 3, 5]; // 防战, 蛋战, 艾雅贼, 随从萨, 快攻德
+        int[] indices = [0, 33, 1, 3, 5]; // 防战, 蛋战, 艾雅贼, 法术萨（Mug）, 快攻德
 
         foreach (int idx in indices)
         {

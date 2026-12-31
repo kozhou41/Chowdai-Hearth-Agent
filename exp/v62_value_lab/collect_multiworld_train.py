@@ -22,7 +22,8 @@ from .build_eot_corpus import ENCODING, FORBID, excluded_seeds, seed_ranges
 from .common import TOKENIZER, sha256, write_json
 
 EXP = Path(__file__).resolve().parents[1]
-ENGINE = EXP / "bin/multiworld-train-v1/Experiment.dll"
+ENGINE = EXP / "bin/Release/net10.0/Experiment.dll"
+DEFAULT_R1_CKPT = resolve_v7_path(V7_BASELINE["checkpoints"]["policy_ss4"]["path"])
 
 
 def input_paths(inputs):
@@ -83,6 +84,22 @@ def world_outcomes(row, max_worlds):
             w.get("ErrorA") is None and w.get("ErrorB") is None}
 
 
+def blend_mw_hindsight_targets(row, blend):
+    pa, pb = float(row["MeanWinA"]), float(row["MeanWinB"])
+    if blend <= 0:
+        return pa, pb, False
+    horizons = []
+    for suffix in ("2", "3"):
+        a, b = row.get(f"MeanHindsight{suffix}A"), row.get(f"MeanHindsight{suffix}B")
+        if all(isinstance(v, (int, float)) and math.isfinite(v) and 0 <= v <= 1 for v in (a, b)):
+            horizons.append((float(a), float(b)))
+    if not horizons:
+        return pa, pb, False
+    ha = sum(x for x, _ in horizons) / len(horizons)
+    hb = sum(y for _, y in horizons) / len(horizons)
+    return (1 - blend) * pa + blend * ha, (1 - blend) * pb + blend * hb, True
+
+
 def encode_divergence(enc, row):
     seat, events = row["Seat"], row["DivEvents"]
     step = enc.encode_jsonl_step({f"EventsSeat{seat}": events},
@@ -99,6 +116,8 @@ def _pack(a, dual=False):
     minimum = a.min_valid_worlds if a.min_valid_worlds is not None else a.max_worlds or 1
     if min(a.max_pairs, a.max_worlds) < 0 or min(minimum, a.max_events) < 1 or (a.max_worlds and minimum > a.max_worlds):
         raise ValueError("Invalid max-pairs, max-worlds, min-valid-worlds or max-events")
+    if not math.isfinite(a.hindsight_blend) or not 0 <= a.hindsight_blend <= 1:
+        raise ValueError("--hindsight-blend must be finite and in [0, 1]")
     paths = input_paths(a.inputs)
     ranges = seed_ranges(a.forbid_seed_ranges)
     forbidden = excluded_seeds(a.forbid_seeds_from)
@@ -120,6 +139,7 @@ def _pack(a, dual=False):
     steps_a, steps_b, seeds, turns, strata, pair_ids, pa, pb, counts = ([] for _ in range(9))
     seats, own_turns = [], []
     seen = set()
+    blended_pairs = 0
     for row in rows:
         seed, pair_id = int(row["Seed"]), row["PairId"]
         if seed in forbidden or any(lo <= seed <= hi for lo, hi in ranges):
@@ -136,6 +156,10 @@ def _pack(a, dual=False):
             continue
         if a.max_pairs and len(pair_ids) >= a.max_pairs:
             continue
+        if a.hindsight_blend > 0:
+            x, y, used_hindsight = blend_mw_hindsight_targets(row, a.hindsight_blend)
+            if used_hindsight:
+                blended_pairs += 1
         steps_a.append(encode_endpoint(enc, row, "A", a.mask_mode))
         steps_b.append(encode_endpoint(enc, row, "B", a.mask_mode))
         seeds.append(seed)
@@ -164,6 +188,8 @@ def _pack(a, dual=False):
                 weights=torch.tensor(counts if a.weight_mode == "valid_worlds" else [1]*len(counts), dtype=torch.float32),
                 mask_mode=a.mask_mode, max_events=a.max_events, encoding=ENCODING,
                 tokenizer_sha256=sha256(a.tokenizer), oov={c: i for c, i in cat.ids.items() if i > cat.size})
+    if a.hindsight_blend > 0:
+        data["hindsight_blend"] = float(a.hindsight_blend)
     value_path = a.out_value_pt if dual else a.out_pt
     value_path.parent.mkdir(parents=True, exist_ok=True)
     if dual:
@@ -189,7 +215,8 @@ def _pack(a, dual=False):
         torch.save(policy, a.out_policy_pt)
     torch.save(data, value_path)
     summary = dict(pairs=len(pair_ids), seeds=len(set(seeds)), min_valid_worlds=minimum,
-                   max_worlds=a.max_worlds, mask_mode=a.mask_mode, out_pt=str(value_path))
+                   max_worlds=a.max_worlds, mask_mode=a.mask_mode, out_pt=str(value_path),
+                   hindsight_blend=a.hindsight_blend, blended_pairs=blended_pairs)
     if dual:
         summary.update(policy_pairs=len(pol_steps), out_policy_pt=str(a.out_policy_pt))
     print(json.dumps(summary), flush=True)
@@ -257,6 +284,8 @@ def collect(a):
                 "rollout_temp", "roots_per_game", "min_turn", "min_turn_gap", "max_pairs", "pair_policy", "cont_temp")
         cmd = [DOTNET, engine, "autostone-multiworld-train", f"model={model}", f"out={output}",
                f"aa_check={int(a.aa_check)}"] + [f"{key}={getattr(a, key)}" for key in keys]
+        if getattr(a, "hindsight_eval", False):
+            cmd.append("hindsight_eval=1")
         if getattr(a, "capture_div", None) is not None:
             cmd.append(f"capture_div={int(a.capture_div)}")
         for key in ("sample_mode", "min_own_turn", "max_own_turn", "turn_late_bias", "replay_mode"):
@@ -293,11 +322,12 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect")
-    c.add_argument("--ckpt", type=Path, default=resolve_v7_path(V7_BASELINE["checkpoints"]["policy_ss4"]["path"]))
+    c.add_argument("--ckpt", type=Path, default=DEFAULT_R1_CKPT)
     c.add_argument("--engine-dll", type=Path, default=ENGINE)
     c.add_argument("--policy-logit-scale0", type=float, default=None)
     c.add_argument("--capture-div", action=argparse.BooleanOptionalAction, default=None)
     c.add_argument("--sample-mode", choices=("scheduled", "legacy"), default=None)
+    c.add_argument("--hindsight-eval", action="store_true")
     c.add_argument("--replay-mode", choices=("replan", "strict"), default=None)
     c.add_argument("--min-own-turn", type=int, default=None)
     c.add_argument("--max-own-turn", type=int, default=None)
@@ -336,6 +366,7 @@ def parse_args(argv=None):
         q.add_argument("--forbid-seeds-from", type=Path, nargs="+", default=[])
         q.add_argument("--weight-mode", choices=("uniform", "valid_worlds"), default="uniform")
         q.add_argument("--sort-by-pair-id", action="store_true")
+        q.add_argument("--hindsight-blend", type=float, default=0.0)
     args = p.parse_args(argv)
     if args.command == "pack" and args.min_valid_worlds is None:
         args.min_valid_worlds = args.max_worlds or 1

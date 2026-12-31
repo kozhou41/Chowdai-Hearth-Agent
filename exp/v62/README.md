@@ -1,4 +1,4 @@
-# v6.2.3 研究代码
+# v6.2.3 / v7 / v7.1 研究代码
 
 牌组见 [Legend18](../standard-decks-legend18.json)。工作目录由 `HEARTHPILOT_WORK_ROOT` 指定，默认为 `runs`。调用引擎时需在 PATH 中提供 `dotnet`。
 
@@ -9,6 +9,29 @@
 | `train_selfsearch_offline.py`、`train_rl.py` | 离线搜索蒸馏（含 `completed_q` ExIt）与强化学习 |
 | `omni_critic.py`、`eot_mask.py` | 全信息价值评估与回合结束（EOT）掩码 |
 | `compare_evals.py`、`soup.py` | 配对评测比较与模型权重平均 |
+
+## v7.1
+
+Download `hearthpilot-v7.1-checkpoints.zip` (343 MB) and `SHA256SUMS.txt` from the
+`V7.1` Release. Verify the archive and extract it at the repository root to
+populate `checkpoints/v7.1/...`. [`v71_baseline.json`](v71_baseline.json) pins the
+SHA-256 digests of the two AutoStoneNet v4 checkpoints and one V62 CardID
+checkpoint (102.35M parameters total). Each weight file includes its tokenizer.
+
+From the repository root, start the read-only advisor or evaluate a learner
+against the frozen opponent:
+
+```sh
+python exp/autostone_advisor_bridge.py --v71 --worker exp/bin/Release/net10.0/Experiment.dll
+python -m exp.v62.goal60_eval --ckpt learner.pt --opp-preset v71 --out-dir runs/goal60-v71
+```
+
+The advisor uses `live_advisor_defaults` (K80 M24 EV14×20, two replies over
+eight worlds). The frozen opponent uses the 612-game Dev search budget
+(`B28_FULL612`: K112 M28 EV16×28, four replies over twelve worlds). The
+original Dev panel used **v7.1 as the learner against frozen v7**, not the
+reverse: 375/612 wins (61.27%, +79.7 Elo), seeds `9710000..9710152`, 18 Legend
+decks, `include_privileged=0`, zero errors. Use `--opp-preset v7` for that opponent.
 
 ## v7 / S8
 

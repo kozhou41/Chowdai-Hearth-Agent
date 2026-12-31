@@ -142,14 +142,26 @@ namespace SabberStoneCore.Actions
             card[GameTag.CONTROLLER] = receiver.PlayerId;
             foreach (var actor in card.AppliedEnchantments?.ToArray() ?? Array.Empty<Enchantment>())
                 actor.RebindController(receiver, refreshAuras: false);
-            if (card.ChooseOnePlayables != null)
+            SyncOptions(card);
+        }
+
+        // 固定选项属于当前持牌者。只迁移已有的私有标记，不给旧版公开选项加标记。
+        internal static void SyncOptions(IPlayable card)
+        {
+            if (card.ChooseOnePlayables == null) return;
+            var receiver = card.Controller;
                 foreach (var option in card.ChooseOnePlayables)
+            {
+                if (option.Controller != receiver)
                 {
                     option.Zone?.Remove(option);
                     option.Controller = receiver;
                     option[GameTag.CONTROLLER] = receiver.PlayerId;
                     receiver.SetasideZone.Add(option);
                 }
+                int viewer = option[Generic.PrivateDecisionOfferTag];
+                if (viewer != 0 && viewer != receiver.PlayerId) option[Generic.PrivateDecisionOfferTag] = receiver.PlayerId;
         }
     }
+}
 }

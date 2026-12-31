@@ -57,6 +57,9 @@ namespace SabberStoneCore.Auras
 
 			if (cloning)
 			{
+				// A search clone may be taken between board removal and the next aura pass.
+				_toBeRemoved = prototype._toBeRemoved;
+				BoardChanged = prototype.BoardChanged;
 				if (prototype._left != null)
 					_left = (Minion)owner.Game.IdEntityDic[prototype._left.Id];
 				if (prototype._right != null)
@@ -66,7 +69,10 @@ namespace SabberStoneCore.Auras
 
 		public void Update()
 		{
-			if (_toBeRemoved)
+			int pos = _owner.ZonePosition;
+			// ZonePosition survives a move out of play. Only a live physical slot owns neighbours.
+			if (_toBeRemoved || _owner.Zone != _board || (uint)pos >= (uint)_board.SlotCount ||
+				!ReferenceEquals(_board.GetSlot(pos), _owner))
 			{
 				if (_left != null)
 					DeApply(_left);
@@ -75,14 +81,12 @@ namespace SabberStoneCore.Auras
 				_left = null;
 				_right = null;
 				_board.AdjacentAuras.Remove(this);
-				_owner.OngoingEffect = null;
+				if (_owner.OngoingEffect == this) _owner.OngoingEffect = null;
 				_owner.Game.RemoveAura(this);
 				return;
 			}
 
 			if (!BoardChanged) return;
-
-			int pos = _owner.ZonePosition;
 
 			// Check left-side
 			if (_left != null)

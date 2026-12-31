@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BENCH5_INDICES = [0, 33, 1, 3, 5]  # 防战, 蛋战, 艾雅贼, 随从萨, 快攻德
+BENCH5_INDICES = [0, 33, 1, 3, 5]  # 防战, 蛋战, 艾雅贼, 法术萨（Mug）, 快攻德
 
 
 OPPONENT_OPTION_TYPES = {

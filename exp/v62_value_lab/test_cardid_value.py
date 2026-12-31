@@ -203,6 +203,130 @@ def test_eval2x_graph_runner(monkeypatch):
     assert runner.stats["hits"] == 2
 
 
+def test_portals_imbue_rituals_and_gated_pool_weights():
+    _, _, (step, _) = fixture()
+    portals = ["TIME_020t2", "TIME_020t3", "TIME_020t4", "TIME_020t5", "TIME_020"]
+    names = [*portals, "GLOBAL_COMPLETED_RITUALS", "GLOBAL_NZOTH_DR_POOL", "BE_017", "BE_703"]
+    tok = V62Tokenizer(cards={name: [17 + i] for i, name in enumerate(names)})
+    ids = catalog(tok).ids
+
+    def row(card=None, index=None, field="entity"):
+        numeric = dict(step.numeric)
+        pos, dense = numeric["dense"]
+        numeric["dense"] = pos, dense.copy()
+        numeric["dense"][1][0, 108:116] = 0.
+        if index is not None:
+            numeric["dense"][1][0, index] = .5
+        gids = np.zeros_like(step.card_gid)
+        if card:
+            gids[numeric[field][0][0]] = ids[card]
+        return replace(step, numeric=numeric, card_gid=gids)
+
+    rows = [row(card) for card in portals] + [
+        row("GLOBAL_COMPLETED_RITUALS"), row(index=112), row(index=113),
+        row("BE_017", 114, "deck"), row("BE_703", 114),
+        row("GLOBAL_NZOTH_DR_POOL", 114), row(index=114), row("BE_017"), row("BE_703", 115)]
+    enemy = row("BE_017", 114)
+    positions, attrs = enemy.numeric["entity"]
+    enemy.numeric["entity"] = positions, attrs.copy()
+    enemy.numeric["entity"][1][0, :9] = np.eye(9)[5]
+    rows.append(enemy)
+    mw = dict(steps_a=[rows[-1], rows[8], rows[11], row(index=110), rows[6]],
+              steps_b=[rows[8], row(), row(), row(index=110), rows[6]], weights=torch.ones(5))
+    weights, _ = trainer.progress_weights(dict(steps=rows), mw, tok, 3.)
+    assert weights.tolist() == [3.] * 10 + [1.] * 5
+    assert mw["weights"].tolist() == [1., 3., 1., 1., 1.]
+
+
+@pytest.mark.parametrize("categorical", [True, False])
+def test_quest_progress_and_entity_scope(categorical):
+    _, _, (step, _) = fixture()
+    step.numeric["dense"][1][0, 108:116] = 0
+    positions, entities = step.numeric["entity"]
+    offset = 11 if categorical else 3
+    attrs = np.zeros((len(positions), offset + 44), dtype=np.float32)
+    attrs[0, 7 if categorical else 0] = 1. if categorical else 7/8
+    step.numeric["entity"] = positions, attrs
+    step.card_gid[:] = 0
+    step.card_gid[0] = 42  # History, not an entity.
+    assert not trainer.progress_step(step, {42})
+    attrs[0, offset + 2] = 1.
+    assert trainer.progress_step(step, {42})
+    assert not trainer.progress_step(step, {42}, nzoth_pool_id=0)
+    other = replace(step, numeric=dict(step.numeric, entity=(positions, attrs.copy())))
+    other.numeric["entity"][1][0, offset + 8] = .25
+    assert trainer.progress_divergent_pair(step, other, set())
+    assert not trainer.progress_divergent_pair(step, other, set(), nzoth_pool_id=0)
+    attrs[0, offset + 2] = 0.
+    step.card_gid[positions[0]] = 42
+    assert trainer.progress_divergent_pair(step, other, {42})
+
+
+def test_dense_and_deck_progress_pairs():
+    _, _, (a, b) = fixture()
+    for step in (a, b):
+        step.numeric["dense"][1][0, 108:116] = 0
+        step.card_gid[:] = 0
+    da, db = (s.numeric["dense"][1][0] for s in (a, b))
+    for index in range(108, 114):
+        da[index] = .5
+        assert trainer.progress_step(a, set()) == (index not in (110, 111))
+        assert trainer.progress_divergent_pair(a, b, set())
+        db[index] = .5
+        assert not trainer.progress_divergent_pair(a, b, set())
+        da[index] = db[index] = 0
+    a.card_gid[a.numeric["deck"][0][0]] = 42
+    assert trainer.progress_step(a, set(), portal_ids={42})
+    assert trainer.progress_divergent_pair(a, b, set(), portal_ids={42})
+    db[114] = .5
+    assert not trainer.progress_divergent_pair(a, b, set())
+    assert trainer.progress_divergent_pair(a, b, set(), {42})
+
+
+def test_progress_weights_and_losses():
+    _, _, steps = fixture()
+    quiet, dense = steps
+    quiet.numeric["dense"][1][0, 108:116] = 0
+    dense.numeric["dense"][1][0, 108:116] = 0
+    dense.numeric["dense"][1][0, 111] = .25
+    tok = V62Tokenizer(cards={"A": [17], "B": [18], "C": [20], "GLOBAL_COMPLETED_RITUALS": [21]})
+    gid = catalog(tok).ids["GLOBAL_COMPLETED_RITUALS"]
+    tagged = replace(quiet, card_gid=quiet.card_gid.copy())
+    tagged.card_gid[quiet.numeric["entity"][0][0]] = gid
+    train = dict(steps=[quiet, dense, tagged])
+    original = torch.tensor([.5, 2., 1., 3.])
+    mw = dict(steps_a=[quiet, dense, quiet, tagged], steps_b=[quiet, quiet, tagged, dense],
+              weights=original)
+    v, y = torch.tensor([.1, -.3, .9]), torch.tensor([1., 1., 0.])
+    va, vb = torch.tensor([.2, -.2, .4, .7]), torch.zeros(4)
+    pa, pb = torch.tensor([.5, .7, .4, .8]), torch.full((4,), .2)
+    cli = ["--init-ckpt", "init", "--out-dir", "out", "--train-pts", "train", "--val-pt", "val",
+           "--mw-pt", "pairs", "--mw-val-pt", "eval"]
+    for bad in (".99", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            trainer.parse_args(cli + ["--progress-sample-weight", bad])
+    args = trainer.parse_args(cli)
+    weights, mean = trainer.progress_weights(train, mw, tok, args.progress_sample_weight)
+    assert weights is None and mean == 1 and mw["weights"] is original
+    assert torch.equal(trainer.global_loss(v, y, weights, mean), torch.nn.functional.binary_cross_entropy_with_logits(v, y))
+    baseline = trainer.multiworld_loss(va, vb, pa, pb, original, args)
+    assert torch.equal(trainer.multiworld_loss(va, vb, pa, pb, mw["weights"], args), baseline)
+
+    args = trainer.parse_args(cli + ["--progress-sample-weight", "3.5"])
+    weights, mean = trainer.progress_weights(train, mw, tok, args.progress_sample_weight)
+    torch.testing.assert_close(weights, torch.tensor([1., 1., 3.5]))
+    assert mean == pytest.approx(5.5/3)
+    # A homogeneous batch must still reflect its weight relative to the corpus.
+    expected = torch.nn.functional.binary_cross_entropy_with_logits(v[2:], y[2:]) * 3.5 / mean
+    torch.testing.assert_close(trainer.global_loss(v[2:], y[2:], weights[2:], mean), expected)
+    expected_pairs = torch.tensor([.5, 7., 3.5, 10.5])
+    torch.testing.assert_close(mw["weights"], expected_pairs)
+    assert original.tolist() == [.5, 2., 1., 3.]
+    weighted = trainer.multiworld_loss(va, vb, pa, pb, mw["weights"], args)
+    assert not torch.equal(weighted, baseline)
+    torch.testing.assert_close(weighted, trainer.multiworld_loss(va, vb, pa, pb, expected_pairs, args))
+
+
 def test_seed_overlap_and_pair_metrics():
     train = dict(seeds=torch.tensor([1, 2]))
     val = dict(seeds=torch.tensor([2, 3]))
@@ -217,8 +341,12 @@ def test_seed_overlap_and_pair_metrics():
     assert metrics["pearson_r"] is None
 
 
-def test_tiny_two_stage_trainer(tmp_path):
+@pytest.mark.parametrize("multiplier", [1., 3.5])
+def test_tiny_two_stage_trainer(tmp_path, multiplier, capsys):
     tok, cfg, steps = fixture()
+    if multiplier > 1:
+        steps[0].numeric["dense"][1][0, 108:116] = 0
+        steps[1].numeric["dense"][1][0, 108] = .5
     base = V622Model(cfg)
     save_init(tmp_path / "init.pt", base, tok, legacy=True)
     forbidden = 7120000
@@ -229,13 +357,18 @@ def test_tiny_two_stage_trainer(tmp_path):
                         p_b=torch.tensor([.2, .8]), weights=torch.ones(2), seeds=torch.tensor(seeds),
                         n_worlds=torch.tensor([16, 16])), tmp_path / f"{name}.pt")
     out = tmp_path / "out"
-    history = trainer.main(["--init-ckpt", str(tmp_path / "init.pt"), "--out-dir", str(out),
+    history = trainer.main(["--progress-sample-weight", str(multiplier),
+                            "--init-ckpt", str(tmp_path / "init.pt"), "--out-dir", str(out),
                             "--train-pts", str(tmp_path / "train1.pt"), str(tmp_path / "train2.pt"),
                             "--val-pt", str(tmp_path / "val.pt"), "--mw-pt", str(tmp_path / "mw.pt"),
                             "--mw-val-pt", str(tmp_path / "mw_val.pt"), "--mw-val-extra-pt", str(tmp_path / "extra.pt"),
                             "--stage1-epochs", "1", "--stage2-epochs", "1", "--device", "cpu",
                             "--batch-size", "2", "--mw-batch-size", "1", "--grad-accum", "2"])
     assert [r["stage"] for r in history] == [0, 1, 2]
+    summaries = [json.loads(line) for line in capsys.readouterr().out.splitlines()
+                 if line.startswith('{"progress_sample_weight"')]
+    expected = dict(progress_sample_weight=multiplier, progress_active_rows=1, progress_divergent_pairs=1)
+    assert summaries == ([expected] if multiplier > 1 else [])
     assert history[1]["global_batches"] == 2 and history[1]["mw_batches"] == 0
     assert history[2]["global_batches"] == history[2]["mw_batches"] == 1
     assert history[2]["card_id_lr"] == pytest.approx(1e-4)
@@ -251,6 +384,8 @@ def test_tiny_two_stage_trainer(tmp_path):
         assert saved["vlab_meta"]["seed_overlap"] == 0
         assert saved["vlab_meta"]["global_train_rows"] == 3
         assert saved["vlab_meta"]["mw_train_rows"] == 1
+        if multiplier > 1:
+            assert expected.items() <= saved["vlab_meta"].items()
         if name == "last.pt":
             assert saved["vlab_meta"]["epoch"] == 2
             assert torch.count_nonzero(trained.card_id_delta.weight[0]) == 0

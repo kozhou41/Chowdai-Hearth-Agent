@@ -33,11 +33,11 @@ namespace SabberStoneCore.Actions
         /// <summary>Cards whose text and stats follow the Herald tier: Soldiers and Herald Colossal appendages.</summary>
         public static bool IsTiered(Card card) => IsSoldier(card) || ColossalRules.IsHeraldAppendage(card);
         /// <summary>Branch (a): the controller's own Soldier class: selected profile, else current hero class.</summary>
-        public static CardClass OwnClass(Controller controller)
+        public static CardClass OwnClass(Controller controller) => OwnClass((CardClass)controller[Profile], controller.HeroClass);
+        private static CardClass OwnClass(CardClass selected, CardClass hero)
         {
-            var selected = (CardClass)controller[Profile];
             if (Soldier(selected) != null) return selected;
-            if (Soldier(controller.HeroClass) != null) return controller.HeroClass;
+            if (Soldier(hero) != null) return hero;
             return CardClass.INVALID;
         }
         /// <summary>
@@ -46,11 +46,14 @@ namespace SabberStoneCore.Actions
         /// Fallbacks (b)/(c) are recomputed per resolution and never stored. <paramref name="source"/> null skips (b).
         /// </summary>
         public static CardClass Class(Controller controller, Card source = null)
+            => Class((CardClass)controller[Profile], controller.HeroClass, source, controller.Opponent.HeroClass);
+
+        public static CardClass Class(CardClass selected, CardClass hero, Card source, CardClass opponent)
         {
-            var own = OwnClass(controller);
+            var own = OwnClass(selected, hero);
             if (own != CardClass.INVALID) return own;
             if (source != null && source[GameTag.MULTIPLE_CLASSES] == 0 && Soldier(source.Class) != null) return source.Class;
-            if (Soldier(controller.Opponent.HeroClass) != null) return controller.Opponent.HeroClass;
+            if (Soldier(opponent) != null) return opponent;
             return CardClass.INVALID;
         }
         /// <summary>One value per controller: the native text builder reads only controller tag 4534. Source-independent.</summary>

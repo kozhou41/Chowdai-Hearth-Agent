@@ -51,7 +51,10 @@ namespace SabberStoneCore.CardSets.Client.Sets
             foreach(var tag in new[] { GameTag.MODULAR_ENTITY_PART_1,GameTag.MODULAR_ENTITY_PART_2 })
             {
                 if(g.State==State.COMPLETE) break;
-                var component=Cards.FromAssetId(s[tag]);
+                int part=s[tag];
+                if(part==0) continue;
+                var component=Cards.FromAssetId(part);
+                if(component==null) continue;
                 if(!Components.Contains(component.Id)) throw new InvalidOperationException("Trial has no valid saved component.");
                 component.Power.PowerTask.Process(g,c,s,null,new TaskStack());
                 g.DeathProcessingAndAuraUpdate();

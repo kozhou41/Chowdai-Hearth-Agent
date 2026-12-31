@@ -38,6 +38,18 @@ namespace SabberStoneCore.Actions
                 SingleTask = new CustomTask((g,c,s,t,stack) => Tick((Spell)s))
             };
         }
+        // Definition-based replays need the choices as they were at play time.
+        internal static Card PlayDefinition(IPlayable source)
+        {
+            var card = source.Card;
+            if (card.Id is not ("CAP_405tb1" or "CAP_405tb2" or "CAP_405tb3")) return card;
+            int first = source[GameTag.MODULAR_ENTITY_PART_1], second = source[GameTag.MODULAR_ENTITY_PART_2];
+            if (first == card[GameTag.MODULAR_ENTITY_PART_1] && second == card[GameTag.MODULAR_ENTITY_PART_2]) return card;
+            var trial = card.Clone();
+            trial.Tags[GameTag.MODULAR_ENTITY_PART_1] = first;
+            trial.Tags[GameTag.MODULAR_ENTITY_PART_2] = second;
+            return trial;
+        }
         internal static void CopyComposition(IPlayable source, IPlayable destination)
         {
             if (!source.Card.Id.StartsWith("CAP_405tb", StringComparison.Ordinal)) return;

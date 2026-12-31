@@ -11,19 +11,23 @@ HearthPilot studies Hearthstone 37.2.2 Standard decisions in an offline simulato
 ## Evaluation Results
 
 <p align="center">
-  <img alt="HearthPilot Elo Ladder (GoldenPilot → v7 Champion)" src="docs/images/elo-ladder-en.svg" />
+  <img alt="HearthPilot Elo Ladder (GoldenPilot → v7.1)" src="docs/images/elo-ladder-en.svg" />
 </p>
 
-Offline paired-seed progression anchored at heuristic `GoldenPilot` (`0 Elo`), using seat-swapped matched seeds (`include_privileged=0`, 0 errors):
+Paired games use the same seeds with seats swapped and `include_privileged=0`. Cumulative Elo is relative to the rules-based `GoldenPilot` (0). The latest panel is a development ablation, not a blind test.
 
-| Version | Baseline & Panel | Architecture & Search | Win rate | Cumulative Elo |
-| --- | --- | --- | ---: | ---: |
-| `v5` | vs `GoldenPilot` (37.0.2, 5 decks × 51 pool, 1,000g) | First neural search model | 57.39% (+6.33 pp) | +44 |
-| `v6` | vs `v5` (51 Standard decks, 2,040g) | Neural search + ExIt (Egg Warrior: 81.25%) | 61.67% | +127 |
-| **`v7 (S8)`** | **vs frozen `v6-3722` ([18 Legend decks](exp/standard-decks-legend18.json), virgin blind `9600`, 1,224g)** | **Dual-Arch Ensemble (`V62 + AutoStoneNet v3`) + `K48 M20 EV10×16`** | **62.09%** `[59.68, 64.50]` | **+213** |
+| Version | Opponent and panel | Architecture and search | Model scale | Win rate | Cumulative Elo |
+| --- | --- | --- | --- | ---: | ---: |
+| `v5` | GoldenPilot, 1,000 games | First neural search model | 0.9M / 3 models | 57.39% | +44 |
+| `v6` | v5, 51 decks, 2,040 games | Neural search + ExIt | 13.6M / 1 model | 61.67% | +127 |
+| `v7 (S8)` | Frozen `v6-3722`, [18 Legend decks](exp/standard-decks-legend18.json), 1,224 blind games | V62 + AutoStoneNet v3, `K48 M20 EV10×16` | 171.90M / 8 models | 62.09% [59.68, 64.50] | +213 |
+| **`v7.1`** | Frozen `v7`, 18 Legend decks, 612 Dev games | AutoStoneNet v4 ×2 + V62 CardID ×1, Gen-6 hindsight critic + 2-ply Expectiminimax | **102.35M / 3 models (−40.5% params)** | **61.27%** [58.17, 64.38] (375/612) | **+293** (+79.7 vs v7, ~+166 vs v6-3722) |
 
+- **`v7.1` compression and 612-game Dev panel:** 8 → **3 models (−62.5%)**, 171.90M → **102.35M parameters (−40.5%)**, 696.2 → 412.1 MB of weights. The 343 MB release archive is **43.2% smaller** than the previous archive. On `B28_FULL612` (seeds `9710000..9710152`, 0 errors), the compact ensemble gained **+79.7 Elo** over frozen `v7`. It won **65.36% going first** and **57.19% going second**. Mirror pairs: **89W / 20L / 197T** (4.45:1, p = 1.42×10⁻¹¹). **All 18 decks reached 50.0% or better; 17 finished above 50%.** Missed free damage (MFD): **0.020% vs 0.038%**.
+- **Live search budget and direct check against `v6`:** The intermediate `B24` build used the same three-model architecture (102.4M) at `K80 M24 EV14×20 + 2-ply K=2 w=8`. It won **58.33%** against `v7` in 204 games, 0.49 percentage points below its full search. In 108 games on Apple M6 MPS against frozen `v6-3722`, it won **76.85%** across the 52-deck Standard pool and **70.00%** on the 14 overlapping meta decks. The latter implies **+147 Elo vs v6**, or **+274 cumulative**.
 - **`v7` blind details & weights**: **+85.7 Elo** over `v6`, mirror pairs **195W / 47L / 370T (4.15:1)**, **18/18 decks net positive**, missed free damage (MFD) **0.01% vs 1.12%**. Full checkpoints are published on GitHub Releases (`V7`); verify SHA-256 and extract to `checkpoints/v7/` to run directly with [`exp/v62/`](exp/v62/), [`exp/v62_value_lab/`](exp/v62_value_lab/), and [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json).
-- **Live Legend Ladder Calibration (2026-12-24 – 12-27, Patch 37.2.2)**: Across 118 recorded games, excluding 12 client/log/sync anomaly or stall games (including 1 win) leaves **106 clean games** — `v7` **56W–46L (54.9%, CI `[45.2%, 64.2%]`)** in 102 games, plus `v8` dev preview (`B6`) 2W–2L in 4 games. The combined MLE implies an average opponent rating of **+182 Elo (95% CI `[+115, +248]`)**, or roughly **+155 to +170 Elo** after accounting for animations, turn timer, and meta differences (~10–25 Elo) — above `v6` and below `v7`.
+- **Live Legend Ladder Calibration (2026-12-24 – 12-27, Patch 37.2.2)**: Across 118 recorded games, excluding 12 client/log/sync anomaly or stall games (including 1 win) leaves **106 clean games** — `v7` **56W–46L (54.9%, CI `[45.2%, 64.2%]`)** in 102 games, plus an early `v7.1` preview (`B6`) 2W–2L in 4 games. The combined MLE implies an average opponent rating of **+182 Elo (95% CI `[+115, +248]`)**, or roughly **+155 to +170 Elo** after accounting for animations, turn timer, and meta differences (~10–25 Elo) — above `v6` and below `v7`.
+- **`B24` (`v7.1` architecture, live budget) macOS Legend Ladder Run (2026-12-30 – 12-31, Patch 37.2.2)**: Running Void C'Thun Demon Hunter on Apple Silicon MPS with the lightweight live search budget (`K80 M24 EV14×20 + 2-ply K=2 w=8`) across **80 consecutive Standard Legend games** (0 stalls/anomalies), achieving **47W–33L (58.8%, 95% CI `[47.8%, 68.9%]`)** — **68.3% going first (28–13)** and **48.7% going second (19–20)**, including a 10-game win streak — climbing Legend rank from **`#105,491`** to a peak of **`#53,574`** (median opponent rank `#64,371`).
 
 ## Architecture
 
@@ -84,7 +88,8 @@ The overlay reads `client/config.example.json` by default. To customize the sett
 
 Download checkpoints and `SHA256SUMS.txt` from GitHub Releases and verify the SHA-256 digests before loading:
 
-- **`V7` Release (recommended, `S8` heterogeneous dual-architecture ensemble)**: download `hearthpilot-v7-s8-checkpoints.zip` (all 8 frozen `.pt` weights plus `tokenizer.json`) and `SHA256SUMS.txt`, then extract it at the repository root to populate `checkpoints/v7/...`. Run directly with `python exp/autostone_advisor_bridge.py --v7 --worker exp/bin/Release/net10.0/Experiment.dll` (see [`exp/v62/README.md`](exp/v62/README.md)).
+- **`V7.1` Release (recommended, compact three-model ensemble, 102.35M parameters)**: download `hearthpilot-v7.1-checkpoints.zip` (343 MB, three `.pt` weights with embedded tokenizers) and `SHA256SUMS.txt`. Verify the archive and extract it at the repository root to populate `checkpoints/v7.1/...`. Start the read-only advisor with `python exp/autostone_advisor_bridge.py --v71 --worker exp/bin/Release/net10.0/Experiment.dll`.
+- **`V7` Release (`S8` heterogeneous dual-architecture ensemble)**: download `hearthpilot-v7-s8-checkpoints.zip` (all 8 frozen `.pt` weights plus `tokenizer.json`) and `SHA256SUMS.txt`, then extract it at the repository root to populate `checkpoints/v7/...`. Run directly with `python exp/autostone_advisor_bridge.py --v7 --worker exp/bin/Release/net10.0/Experiment.dll` (see [`exp/v62/README.md`](exp/v62/README.md)).
 - **`V6` Release (single-model AutoStoneNet & baseline)**: place the following checkpoints under `checkpoints/`:
 
 | Asset | Purpose |
@@ -143,6 +148,9 @@ To measure the bounded prior, add `ev_rerank_top=4 gumbel_scale=0 eot_eval=neura
 
 ## Recent Updates
 
+- **`v7.1` search and training:** The compact three-model ensemble combines Gen-6 hindsight training with 2-ply Expectiminimax. The [frozen manifest](exp/v62/v71_baseline.json) separates the 612-game evaluation budget from live search.
+- **Simulator and read-only advisor:** The Assemble catalog covers 241/249 entries. Fixes restore C’Thun’s live ability choices and account for lethal fatigue damage. `GLOBAL_RAFAAM_PROGRESS` tracks Rafaam progress. [Live shadow audit](client/live_shadow_audit.py) compares recorded decisions without sending game inputs. Related PRs: #12, #14, #15, #17, #18, #21.
+
 - Merged the `v7` (`S8` Champion) research and engine stack: Multi-World Value Lab ([`exp/v62_value_lab/`](exp/v62_value_lab/)), heterogeneous `V62 + AutoStoneNet` policy/EOT/SOT/Turn0 routing with checkpoint deduplication (`exp/v62/gpu_server.py`, `exp/v62/goal60_eval.py`, `exp/v62/v7_baseline.json`), safe `CompleteEndTurn` completion and full opponent search isolation, zero-leak fair own-perspective 2-ply search (`reply_mode=ev_reply_own_sot` / `ev_reply_crn`), Assemble (4-option choices + split `comp_role_vocab=9` first/second half roles) / Dark Gift (`DARK_GIFT_ENTITY`) / Bashana Treant (`MEND_046`) offline feature & read-only advisor fixes, and `# Deck ID` deduplication in `client/menu_tracker.py`.
 - Merged PRs: #4 keeps awakened native-dormant minions awake in live snapshots; #5 syncs minions captured by live Ectoplasm (`CAP_805t`); #6 enables symmetric four-way duels (`swap_decks=1`); #7 guards against fatigue draw loops in ForagingSlyvern (`BE_859`); #9 adds a lossless search-sampling speedup stack (async cross-game batching, NN dedup, slim/tensor SHM wire, FasterStone fast path, binary shards and an optional Rust + LibTorch CUDA Graph server); #11 honors legal enemy-minion attack targets when a newly played minion gains Rush despite a stale `EXHAUSTED` tag.
 - Fixed #2: overload locks are capped at refreshed `BaseMana`. `ClearWeapons` tracks the weapon entity ID, not the hero ID, with snapshot validation. Weapons now support a dynamic `Weapon.HasDeathrattle` override. See `ManaWeaponProof` for regression coverage.
@@ -157,7 +165,7 @@ To measure the bounded prior, add `ev_rerank_top=4 gumbel_scale=0 eot_eval=neura
 | `fasterstone/` | Offline simulator, search dependencies, card facts, and engine proofs |
 | `exp/` | .NET search, JSON decisions, inference server, trainer, evaluation, and protocol tests |
 | `client/` | Official log reader, read-only recommendation overlay, and unit tests |
-| [`exp/v62/`](exp/v62/) | `v6.2.3` / `v7` Python research, heterogeneous ensemble inference, evaluation, and collection code |
+| [`exp/v62/`](exp/v62/) | `v6.2.3` / `v7` / `v7.1` Python research, heterogeneous ensemble inference, evaluation, and collection code |
 | [`exp/v62_value_lab/`](exp/v62_value_lab/) | Multi-World Value Lab (CardID / AutoStoneNet / Turn0 value training and tests) |
 | `exp/decks/` | Archived deck subsets |
 | `tests/r11-speed-client/` | Binary inference client wire fixture |

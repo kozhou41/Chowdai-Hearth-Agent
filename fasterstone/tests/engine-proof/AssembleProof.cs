@@ -18,6 +18,8 @@ internal static class AssembleProof
     [GroupProof("b15-assemble")]
     internal static void Run()
     {
+        SplitBehavior();
+        Sweep();
         Catalog();
         Unpinned_SummonPayloadPosition();
         Unpinned_QueuedPayloadIdentity();
@@ -30,7 +32,169 @@ internal static class AssembleProof
         Unpinned_CapacityAndCombo();
         Unpinned_ComboRepetition();
         Unpinned_SourceLeaves();
+        Unpinned_AssembleReviewRegressions();
         Console.WriteLine("PASS Assemble catalog, independent halves, lifecycle, hand residence, filters, seeded ordering, capacity");
+    }
+
+    private static Minion PlaySplit(Game g, string top, string bottom, string body = "CORE_LOOT_413")
+    {
+        var p = g.CurrentPlayer;
+        var card = Card.CreateAssembledCard(Cards.FromId(body), Cards.FromId(top), Cards.FromId(bottom));
+        var source = (Minion)Generic.DrawCard(p, card);
+        p.BaseMana = 10; p.UsedMana = 0;
+        Check(g.Process(PlayCardTask.Any(p, source)), top + "/" + bottom + " play");
+        return source;
+    }
+
+    private static void SplitBehavior()
+    {
+        Game Fresh() => KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE);
+        var g = Fresh(); var p = g.Player1;
+        var caster = PlaySplit(g, "CATA_483", "FIR_913");
+        Check(caster.SpellPower == 1 && p.HandZone.Count == 0, "spell damage header gates Elemental generation");
+        Play(g, p, "CS2_029", p.Opponent.Hero);
+        Check(p.HandZone.Count == 0, "Fire trigger does not travel with the bottom");
+        PlaySplit(g, "CATA_483", "FIR_913");
+        var elemental = p.HandZone.Single();
+        Check(elemental.Card.IsRace(Race.ELEMENTAL) && elemental.Cost == Math.Max(0, elemental.Card.Cost - 3),
+            "positive spell damage unlocks a discounted Elemental from the donor pool");
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "CORE_DMF_067", "CATA_483");
+        Check(p.BoardZone.Count == 2 && p.BoardZone.All(m => m.SpellPower == 0),
+            "lower copy has neither the damage gate nor spell power");
+
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "FIR_913", "BE_152");
+        Play(g, p, "GAME_005");
+        Check(p.HandZone.Count == 0, "schoolless spell excluded");
+        Play(g, p, "CS2_029", p.Opponent.Hero);
+        Check(p.HandZone.Single().Card.Id == "BE_152t", "Fire trigger grants the selected Blessing");
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "BE_701", "BE_152");
+        Check(p.HandZone.Count == 0, "chariot excludes itself");
+        Play(g, p, "CS2_182");
+        Check(p.HandZone.Single().Card.Id == "BE_152t", "chariot triggers immediately after another play");
+        End(g);
+        Check(p.HandZone.Count == 1, "Blessing does not carry its end-turn trigger");
+
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "EDR_540", "BE_552");
+        Play(g, p, "CS2_182");
+        Check(!p.HandZone.Any(m => m.Card.Id == "BE_553t"), "first play does not qualify");
+        Play(g, p, "CS2_182");
+        Check(p.HandZone.Count(m => m.Card.Id == "BE_553t") == 1, "repeat grants one Overdrive");
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "BE_552", "BE_552");
+        Play(g, p, "CS2_082");
+        Check(g.Process(p.Options().First(t => t.PlayerTaskType == PlayerTaskType.HERO_ATTACK &&
+            t.Target == p.Opponent.Hero)) && p.HandZone.Any(m => m.Card.Id == "BE_553t"), "hero attack header");
+
+        foreach (string id in new[] { "CATA_528", "FIR_902", "BE_873", "TLC_232" })
+        {
+            g = Fresh(); p = g.Player1;
+            int armor = p.Hero.Armor;
+            PlaySplit(g, id, "CORE_LOOT_413");
+            End(g); Check(p.Hero.Armor == armor, id + " did not fire on enemy turn");
+            RoundTrip(g, id);
+            End(g); Check(p.Hero.Armor == armor + 3, id + " fires at owner start");
+            End(g); End(g); Check(p.Hero.Armor == armor + 3, id + " fires just once");
+        }
+
+        foreach (string id in new[] { "EDR_102", "BE_204" })
+        {
+            g = Fresh(); p = g.Player1;
+            PlaySplit(g, "CORE_DMF_067", id);
+            Check(p.Choice?.Choices.Count > 0, id + " must suspend on direct Battlecry");
+            RoundTrip(g, id);
+            var copy = Game.LoadSnapshotWithPools(g.SaveSnapshot(), g.OfflinePools);
+            foreach (var next in new[] { g, copy })
+            {
+                if (id == "BE_204") CthunRulesProof.Pick(next, "BE_013t4");
+                else AnswerAll(next, next.Player1);
+            }
+            Check(Canonical.State(g) == Canonical.State(copy), id + " resumes the donor choice");
+            if (id == "EDR_102") Check(p.HandZone.Any(m => m.Card.Rarity == Rarity.LEGENDARY),
+                "Legendary Discover awarded a card");
+            else Check(p.BoardZone.Count(m => m.Card.Id == "BE_013t5") == 2, "C'Thun executes the chosen ability");
+            g = Fresh(); p = g.Player1;
+            var victim = PlaySplit(g, "CORE_LOOT_413", id);
+            End(g); Kill(g, victim);
+            Check(p.Choice == null && !g.Resolution.HasSuspendedEffect, id + " enemy-turn death resolves automatically");
+            RoundTrip(g, id);
+        }
+
+        foreach (string id in new[] { "CORE_BT_480", "BE_264", "TIME_021" })
+        {
+            g = Fresh(); p = g.Player1;
+            PlaySplit(g, id, "CORE_LOOT_413");
+            Check(p.Hero.Armor == 3, id + " Outcast at edge");
+            Add(p, "CS2_182");
+            var middle = Generic.DrawCard(p, ArmorBody(id));
+            Add(p, "CS2_182");
+            PlayEntity(g, p, middle);
+            Check(p.Hero.Armor == 3, id + " Outcast not in middle");
+        }
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "CORE_EX1_131", "CORE_LOOT_413");
+        Check(p.Hero.Armor == 0, "Combo off");
+        PlaySplit(g, "CORE_EX1_131", "CORE_LOOT_413");
+        Check(p.Hero.Armor == 3, "Combo on");
+        g = Fresh(); p = g.Player1;
+        PlaySplit(g, "TLC_903", "CORE_LOOT_413", "CORE_LOE_039");
+        Check(p.Hero.Armor == 0, "Kindred off");
+        Play(g, p, "CS2_171");
+        End(g); End(g);
+        PlaySplit(g, "TLC_903", "CORE_LOOT_413", "CORE_LOE_039");
+        Check(p.Hero.Armor == 3, "Kindred checks the body race");
+    }
+
+    private static void Sweep()
+    {
+        var body = Cards.FromId("CORE_LOOT_413");
+        var cry = Cards.FromId("CORE_DMF_067");
+        foreach (var donor in Cards.All.Where(AssembleCatalog.Supports))
+        foreach (bool header in new[] { true, false })
+        {
+            string label = donor.Id + (header ? "/top" : "/bottom");
+            try
+            {
+                var game = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE);
+                var p = game.Player1;
+                var definition = Card.CreateAssembledCard(body, header ? donor : cry, header ? body : donor);
+                var source = (Minion)Generic.DrawCard(p, definition);
+                p.BaseMana = 10; p.UsedMana = 0;
+                Check(game.Process(PlayCardTask.Any(p, source)), label + " play");
+                int answers = 0;
+                while (p.Choice != null)
+                {
+                    RoundTrip(game, label);
+                    Check(++answers <= 8, label + " looping choice");
+                    PlayerDecisionProof.Answer(game, p.Choice.Choices[0]);
+                }
+                RoundTrip(game, label);
+                if (source.Zone == p.BoardZone && game.State == State.RUNNING)
+                {
+                    if (!p.HandZone.IsFull && !p.BoardZone.IsFull) Play(game, p, "CS2_182");
+                    End(game);
+                    End(game);
+                    if (source.Zone == p.BoardZone) Kill(game, source);
+                    End(game);
+                }
+                RoundTrip(game, label);
+            }
+            catch (Exception e) { throw new Exception(label, e); }
+        }
+    }
+
+    private static void RoundTrip(Game game, string label)
+    {
+        string state = Canonical.State(game);
+        byte[] bytes = game.SaveSnapshot();
+        var clone = game.CloneExact(history: true);
+        var loaded = Game.LoadSnapshotWithPools(bytes, game.OfflinePools);
+        Check(state == Canonical.State(clone) && state == Canonical.State(loaded), label + " clone/snapshot");
+        clone.RestoreRewindBaseline(bytes);
+        Check(state == Canonical.State(clone), label + " rewind");
     }
 
     private static void TwoDonorSampling()
@@ -88,7 +252,8 @@ internal static class AssembleProof
     private static void Unpinned_SummonPayloadPosition()
     {
         foreach (string top in new[] { "CORE_DMF_067", "CORE_LOOT_413", "TIME_428" })
-        foreach (string lower in new[] { "CORE_EX1_110", "TLC_225", "TLC_237", "EDR_492", "JAIL_440", "CATA_476", "CORE_AV_337" })
+        foreach (string lower in new[] { "CORE_EX1_110", "TLC_225", "TLC_237", "EDR_492", "JAIL_440", "CATA_476", "CORE_AV_337",
+            "CORE_BOT_256", "CORE_GVG_114", "FIR_901", "BE_270" })
         {
             var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.WARRIOR); var p = g.Player1;
             var location = LocationProofs.Location(p); var left = Summon(p, "CS2_182");
@@ -107,6 +272,146 @@ internal static class AssembleProof
             // Direct death fixtures settle their summons at the next public action boundary.
             End(g);
             Check(Canonical.State(g) == Canonical.State(Game.LoadSnapshotWithPools(g.SaveSnapshot(), g.OfflinePools)), "adapted summon payload snapshot");
+        }
+    }
+
+    private static Game CorpseGame()
+    {
+        var game = new Game(new SabberStoneCore.Config.GameConfig {
+            EnableCorpses = true, RandomSeed = 7, StartPlayer = 1, Shuffle = false, SkipMulligan = true,
+            History = true, Logging = false, FormatType = FormatType.FT_STANDARD,
+            Player1HeroClass = CardClass.DEATHKNIGHT, Player2HeroClass = CardClass.MAGE,
+            Player1Deck = Enumerable.Repeat(Cards.FromId("CS2_182"), 30).ToList(),
+            Player2Deck = Enumerable.Repeat(Cards.FromId("CS2_182"), 30).ToList()
+        });
+        game.StartGame();
+        KnownMetaProofFixture.UseBlackEmpire(game);
+        foreach (var owner in new[] { game.Player1, game.Player2 })
+        {
+            foreach (var card in owner.HandZone.ToArray()) owner.SetasideZone.Add(owner.HandZone.Remove(card));
+            owner.BaseMana = 10;
+        }
+        return game;
+    }
+
+    private static void Unpinned_AssembleReviewRegressions()
+    {
+        foreach (var (id, armor) in new[] { ("CS2_182", 0), ("CS2_029", 6) })
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            for (int i = 0; i < 2; i++) p.DeckZone.Add(Entity.FromCard(p, Cards.FromId(id)));
+            PlaySplit(g, "BE_270", "CORE_LOOT_413");
+            Check(p.HandZone.Count == 2 && p.HandZone.All(card => card.Card.Id == id) && p.Hero.Armor == armor,
+                $"BE_270 draws two {id} and gains {armor} Armor");
+        }
+
+        foreach (bool gifted in new[] { false, true })
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            var minion = (Minion)Add(p, "CS2_182");
+            if (gifted) Check(DarkGifts.Give(minion, p.Hero), "FIR_901 grant Dark Gift in hand");
+            PlaySplit(g, "FIR_901", "CORE_LOOT_413");
+            Check(p.Hero.Armor == (gifted ? 3 : 0), $"FIR_901 checks for a Dark Gift in hand (gifted={gifted})");
+        }
+
+        foreach (string id in new[] { "BE_550", "DINO_434" })
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            var source = PlaySplit(g, id, "CORE_LOOT_413");
+            Check(p.Hero.Armor == 0, id + " Battlecry does not run the lower payload");
+            Check(id == "BE_550" ? p.BoardZone.Count > 1 : p.HandZone.Any(card => card.Card.Cost == 1 && card.Card.Type == CardType.MINION),
+                id + " printed Battlecry still executes");
+            Kill(g, source);
+            Check(p.Hero.Armor == 3, id + " Deathrattle runs the lower payload once");
+            RoundTrip(g, id + " payload routing");
+        }
+
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            PlaySplit(g, "CORE_EX1_319", "BE_734");
+            int before = p.BoardZone.Count;
+            End(g);
+            Check(p.BoardZone.Count == before + 1, "BE_734 summons one copy at turn end");
+            RoundTrip(g, "BE_734 turn end");
+
+            g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); p = g.Player1;
+            Summon(p, "LOE_077");
+            PlaySplit(g, "CORE_EX1_319", "BE_734");
+            before = p.BoardZone.Count;
+            End(g);
+            Check(p.BoardZone.Count == before + 2, "Brann BE_734 registers one trigger for two Battlecries");
+
+            g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); p = g.Player1;
+            var silenced = PlaySplit(g, "CORE_EX1_319", "BE_734");
+            before = p.BoardZone.Count; silenced.Silence(); g.DeathProcessingAndAuraUpdate(); End(g);
+            Check(p.BoardZone.Count == before, "Silenced BE_734 clears its end trigger");
+
+            g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); p = g.Player1;
+            var chariot = PlaySplit(g, "BE_701", "BE_734");
+            Play(g, p, "CS2_182"); End(g);
+            int firstTurn = p.BoardZone.Count;
+            End(g); Play(g, p, "CS2_182"); End(g);
+            Check(p.BoardZone.Count > firstTurn && chariot.Zone == p.BoardZone, $"BE_701 re-arms BE_734 on the next turn ({firstTurn}->{p.BoardZone.Count})");
+            RoundTrip(g, "BE_734 lifecycle");
+        }
+
+        {
+            var g = CorpseGame(); var p = g.Player1; p[GameTag.CORPSES] = 0;
+            PlaySplit(g, "DINO_416", "CORE_LOOT_413");
+            var victim = Summon(p, "CS2_182"); int armor = p.Hero.Armor; Kill(g, victim);
+            Check(p.Hero.Armor == armor + 3, "DINO_416 top death trigger ignores corpse cost on the lower half");
+
+            g = CorpseGame(); p = g.Player1; p[GameTag.CORPSES] = 0;
+            var direhorn = PlaySplit(g, "CORE_DMF_067", "DINO_416");
+            Check(direhorn[GameTag.REBORN] == 0 && CorpseRules.Available(p) == 0, "DINO_416 lower payload requires three Corpses");
+            p[GameTag.CORPSES] = 3; var paid = PlaySplit(g, "CORE_DMF_067", "DINO_416");
+            Check(paid[GameTag.REBORN] == 1 && CorpseRules.Available(p) == 0, "DINO_416 lower payload spends three Corpses for Reborn");
+        }
+
+        {
+            var g = CorpseGame(); var p = g.Player1; p[GameTag.CORPSES] = 0;
+            PlaySplit(g, "CORE_EDR_003", "CORE_LOOT_413");
+            Kill(g, Summon(p, "CS2_182"));
+            Check(CorpseRules.Available(p) == 2, "Falric in FirstHalf doubles Corpses");
+            g = CorpseGame(); p = g.Player1; p[GameTag.CORPSES] = 0;
+            PlaySplit(g, "CORE_LOOT_413", "CORE_LOOT_413", "CORE_EDR_003");
+            Kill(g, Summon(p, "CS2_182"));
+            Check(CorpseRules.Available(p) == 1, "Falric only as body does not double Assemble Corpses");
+        }
+
+        foreach (string id in new[] { "BE_150", "BE_204", "CATA_484", "CORE_BT_321", "CORE_LOE_039", "CORE_ONY_022",
+            "CORE_RLK_066", "CORE_WON_096", "EDR_102", "END_013", "FIR_924", "JAIL_123", "MEND_301", "TIME_013", "TLC_461" })
+        {
+            var g = CorpseGame(); var p = g.Player1; var opponent = g.Player2;
+            var victim = PlaySplit(g, "CORE_LOOT_413", id);
+            End(g); Kill(g, victim);
+            Check(p.Choice == null && opponent.Choice == null && !g.Resolution.HasSuspendedEffect, id + " enemy-turn Discover does not suspend");
+            Add(opponent, "EDR_102"); Play(g, opponent, "EDR_102");
+            AnswerAll(g, opponent); RoundTrip(g, id + " enemy-turn Discover");
+        }
+
+        foreach (string id in new[] { "CORE_SW_047", "MEND_801" })
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            var silenced = PlaySplit(g, id, "CORE_LOOT_413");
+            silenced.Silence(); g.DeathProcessingAndAuraUpdate(); g.ProcessTasks();
+            Check(p.Hero.Armor == 0, "Silenced " + id + " does not run the lower payload");
+            RoundTrip(g, id + " Silence");
+        }
+
+        {
+            var g = KnownMetaProofFixture.BlackEmpireGame(CardClass.MAGE); var p = g.Player1;
+            PlaySplit(g, "TLC_522", "EDR_102");
+            Check(p.Choice != null, "Opu opens its first Discover");
+            AnswerAll(g, p);
+            Add(p, "GAME_005"); Play(g, p, "GAME_005");
+            int before = p.HandZone.Count;
+            PlaySplit(g, "TLC_522", "EDR_102");
+            Check(p.Choice != null, "Opu Combo opens its first Discover");
+            PlayerDecisionProof.Answer(g, p.Choice.Choices[0]);
+            RoundTrip(g, "Opu Combo continuation");
+            AnswerAll(g, p);
+            Check(p.HandZone.Count >= before + 2, "Opu Combo resolves two Discovers");
         }
     }
 
@@ -191,6 +496,7 @@ internal static class AssembleProof
             owner.DeckZone.Add(owner.HandZone.Remove(original));
             Generic.Draw(owner, original);
             PlayEntity(next, owner, localCopy);
+            AnswerAll(next, owner);
             Generic.ReturnToHandBlock(owner, (Minion)localCopy);
             Check(original.AppliedEnchantments.All(e => e.Card.Id != "BE_257e")
                 && localCopy.AppliedEnchantments.All(e => e.Card.Id != "BE_257e"), "shuffle/play permanently end recurrence");

@@ -478,10 +478,12 @@ internal static partial class TurnValueExperiment
         public readonly int CthunMask = CthunRules.Progress(ctrl) & 15;
         public int CthunPop => System.Numerics.BitOperations.PopCount((uint)CthunMask);
         public readonly int CthunDiscount = ctrl[(GameTag)31161];
+        public readonly int CompletedRituals = ObjectiveRules.CompletedRituals(ctrl);
         public readonly int Herald = HeraldRules.Count(ctrl), Imbue = ctrl[GameTag.IMBUE];
         public readonly int PendingRewards = player.PendingQuestRewards.Count, HeroPortal = ctrl.Hero[(GameTag)4717];
         public int DrSummons = Math.Max(0, ctrl[(GameTag)32702]);
-        public int SpellsCast, SchoolMask, MinionsDied, DrDied;
+        public int SpellsCast, SchoolMask, MinionsDied, DrDied, RafaamMask;
+        public int RafaamPop => System.Numerics.BitOperations.PopCount((uint)(RafaamMask & 0x1FF));
         public int Schools => System.Numerics.BitOperations.PopCount((uint)SchoolMask);
 
         public void AddHistory(AutoHistoryProgress history)
@@ -491,6 +493,7 @@ internal static partial class TurnValueExperiment
             SchoolMask = history.SchoolMask;
             MinionsDied = history.MinionsDied;
             DrDied = history.DrDied;
+            RafaamMask |= history.RafaamMask;
         }
 
         public void FillDense(Span<float> dense, int side)
@@ -905,6 +908,14 @@ internal static partial class TurnValueExperiment
                 Emit("GLOBAL_CTHUN_PROGRESS", 7, progress.CthunPop / 4f, progress.CthunMask == 15 ? 1 : 0,
                     progress.CthunDiscount / 10f, components: components, extraBits: mask);
             }
+            if (progress.RafaamMask != 0)
+            {
+                int mask = progress.RafaamMask & 0x1FF;
+                int pop = progress.RafaamPop;
+                Emit("GLOBAL_RAFAAM_PROGRESS", 7, pop / 9f, mask == 0x1FF ? 1 : 0, (9 - pop) / 9f, extraBits: mask);
+            }
+            if (progress.CompletedRituals > 0)
+                Emit("GLOBAL_COMPLETED_RITUALS", 7, Math.Clamp(progress.CompletedRituals, 0, 5) / 3f);
             if (progress.DrSummons > 0)
                 Emit("GLOBAL_NZOTH_DR_POOL", 7, Math.Clamp(progress.DrSummons, 0, 20) / 10f, progress.DrDied / 10f);
             if (progress.SpellsCast > 0) Emit("GLOBAL_SPELLS_PLAYED", 7, spellsCast, schools);
@@ -951,6 +962,8 @@ internal static partial class TurnValueExperiment
                 attrs[14] = flag14 ? 1 : 0;
                 if (id == "GLOBAL_CTHUN_PROGRESS")
                     for (int i = 0; i < 4; i++) attrs[15 + i] = (extraBits >> i) & 1;
+                else if (id == "GLOBAL_RAFAAM_PROGRESS")
+                    for (int i = 0; i < 9; i++) attrs[15 + i] = (extraBits >> i) & 1;
                 else if (id == "GLOBAL_SPELL_SCHOOLS")
                     for (int i = 0; i < 7; i++) attrs[15 + i] = (extraBits >> (i + 1)) & 1;
                 token = new AutoToken(id, zone, tokenSlot, Features(attrs), components.CompIds, components.CompRoles);
@@ -1767,7 +1780,7 @@ internal static partial class TurnValueExperiment
         bool EndTurnCompletion = false, int ChoiceCoverMax = 4, double EvPriorLambda = 0.0, string EvDiagLog = "",
         bool DeterministicSearch = false, bool PassiveCapture = false, bool SlimWire = false, bool ProfilePhases = false,
         bool NnDedup = false, string ShardFormat = "jsonl", string SampleTurn = "first", bool TrackMissedFreeDamage = true,
-        int EvMaxPerRoot = 0, bool EvKeepPolicyTop = false)
+        int EvMaxPerRoot = 0, bool EvKeepPolicyTop = false, bool EvFreshWorlds = false)
     {
         public bool AnalyzeIntent => AntiOptimism || IntentSearch || PlanEval || ThreatEval || DefenseFallback || BlunderGuards ||
             !string.IsNullOrEmpty(ExplainLog);
@@ -1930,29 +1943,11 @@ internal static partial class TurnValueExperiment
 
         private int TryExactFairLethal(Game game, PlayerTask[] tasks, bool recordPolicy)
         {
-            int chosen = -1;
+            int chosen = TryExactFairLethal(game, tasks, lethalMs, out var state, out var moves, restrictRoot: false);
+            if (chosen < 0 || !search.PlanReuse || ActivePolicyRecording(recordPolicy) || moves.Length <= 1) return chosen;
             try
             {
-                var own = Seat(game, actor);
-                if (own.Choice != null || own.Opponent.Hero[GameTag.IMMUNE] != 0) return -1;
-
-                var fairRoot = TryV7Simulation(() => FairBotState.Create(game, actor, Salt(seed, actor, game.Turn),
-                    DeckStyle.Control, new FairOptions { TrackOwnDeck = true, Observations = trace.Ledger(actor),
-                        RemoveOpponentSecrets = false, MaterializeOwnDeckTriggers = true, ExplicitOwnDeck = explicitOwnDeck,
-                        ShowOwnCarriedCards = true, ShowPublicCaptures = true }));
-                if (fairRoot?.CanExpand != true) return -1;
-                long started = search.DeterministicSearch ? 0 : Stopwatch.GetTimestamp();
-                var job = new LethalJob(fairRoot, cap: 800);
-                while (!job.IsDone && (search.DeterministicSearch ||
-                    Stopwatch.GetElapsedTime(started).TotalMilliseconds < lethalMs)) job.StepNode();
-                var result = job.Result;
-                if (result.Outcome != LethalOutcome.Found || result.Line.Count == 0) return -1;
-                chosen = Array.FindIndex(tasks, task => result.Line[0].Equals(BotAction.From(task)));
-                if (chosen < 0 || !search.PlanReuse || ActivePolicyRecording(recordPolicy) || result.Line.Count <= 1) return chosen;
-
-                var moves = result.Line.ToArray();
                 var keys = new string[moves.Length];
-                var state = fairRoot;
                 for (int i = 0; i < moves.Length; i++)
                 {
                     if (!state.CanExpand) return chosen;
@@ -1966,6 +1961,44 @@ internal static partial class TurnValueExperiment
             }
             catch (Exception error) when (error is not OutOfMemoryException) { }
             return chosen;
+        }
+
+        internal int TryExactFairLethal(Game game, PlayerTask[] tasks, int timeBudgetMs,
+            out FairBotState lethalRoot, out BotAction[] lethalLine, bool restrictRoot = true)
+        {
+            lethalRoot = null;
+            lethalLine = null;
+            try
+            {
+                var own = Seat(game, actor);
+                if (own.Choice != null || own.Opponent.Hero[GameTag.IMMUNE] != 0) return -1;
+
+                var fairRoot = TryV7Simulation(() => FairBotState.Create(game, actor, Salt(seed, actor, game.Turn),
+                    DeckStyle.Control, new FairOptions { TrackOwnDeck = true, Observations = trace.Ledger(actor),
+                        RemoveOpponentSecrets = false, MaterializeOwnDeckTriggers = true, ExplicitOwnDeck = explicitOwnDeck,
+                        ShowOwnCarriedCards = true, ShowPublicCaptures = true }));
+                if (fairRoot?.CanExpand != true) return -1;
+                long started = search.DeterministicSearch ? 0 : Stopwatch.GetTimestamp();
+                // Live action filtering may keep only one placement. Verify that exact placement.
+                BotAction[] roots = null;
+                if (restrictRoot)
+                {
+                    var available = tasks.Select(BotAction.From).ToHashSet();
+                    roots = LethalJob.OrderedActions(fairRoot).Where(available.Contains).ToArray();
+                }
+                var job = new LethalJob(fairRoot, 800, null, roots);
+                while (!job.IsDone && (search.DeterministicSearch ||
+                    Stopwatch.GetElapsedTime(started).TotalMilliseconds < timeBudgetMs)) job.StepNode();
+                var result = job.Result;
+                if (result.Outcome != LethalOutcome.Found || result.Line.Count == 0) return -1;
+                int chosen = Array.FindIndex(tasks, task => result.Line[0].Equals(BotAction.From(task)));
+                if (chosen < 0) return -1;
+                lethalLine = result.Line.ToArray();
+                lethalRoot = fairRoot;
+                return chosen;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException) { }
+            return -1;
         }
 
         public (float ValueLogit, float[] PolicyLogits) EvaluateRoot(Game game, Controller ctrl, FairFacts facts, PlayerTask[] tasks)
@@ -2438,6 +2471,33 @@ internal static partial class TurnValueExperiment
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private const string ZeeShaman = "随从萨（Zee）", MugShaman = "法术萨（Mug）";
+    private const string LegacyZee = "吉兆萨", LegacyMug = "法术萨";
+
+    // Old plan files are keyed by display name. Never infer a plan from the ambiguous bare label.
+    private static string LegacyPlanName(string label) => label switch
+    {
+        ZeeShaman => LegacyZee,
+        MugShaman => LegacyMug,
+        _ => null
+    };
+
+    private static ImportedDeck ResolveDeck(IReadOnlyDictionary<string, ImportedDeck> decks, string name)
+    {
+        if (name == null) return null;
+        if (decks.TryGetValue(name, out var exact)) return exact;
+        if (name == "随从萨" && (decks.ContainsKey(ZeeShaman) || decks.ContainsKey(MugShaman)))
+            throw new ArgumentException($"'随从萨' is ambiguous across legacy deck pools: standard-decks.json = Zee, " +
+                $"v3722/top50/legend18 = Mug. Specify '{ZeeShaman}' or '{MugShaman}'.");
+        return name switch
+        {
+            ClockMojibakeEgg => decks.GetValueOrDefault(ClockEgg),
+            LegacyZee => decks.GetValueOrDefault(ZeeShaman),
+            LegacyMug => decks.GetValueOrDefault(MugShaman),
+            _ => null
+        };
+    }
+
     private sealed class AutoRun
     {
         public readonly int Workers;
@@ -2511,15 +2571,15 @@ internal static partial class TurnValueExperiment
             return V7DeckPair(Decks, seed, DeckSchedule, primarySubset);
         }
 
-        private static int[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
+        internal static int[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
         {
             if (string.IsNullOrWhiteSpace(selection)) return null;
             string content = selection.StartsWith('@') ? File.ReadAllText(V7Path(selection[1..])) : selection;
             string[] names = content.TrimStart().StartsWith('[') ? JsonSerializer.Deserialize<string[]>(content)
                 : content.Split([',', '\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
             if (names is not { Length: > 0 }) throw new ArgumentException("primary_decks contains no deck names.");
-            var subset = names.Select(name => Array.Find(decks, d => d.Label == name)
-                ?? (name == ClockMojibakeEgg ? Array.Find(decks, d => d.Label == ClockEgg) : null)
+            var byName = decks.ToDictionary(d => d.Label, StringComparer.Ordinal);
+            var subset = names.Select(name => ResolveDeck(byName, name)
                 ?? throw new ArgumentException($"Unknown primary_decks deck '{name}'. Use the exact deck label.")).ToArray();
             if (subset.Distinct().Count() != subset.Length)
                 throw new ArgumentException("primary_decks contains duplicate deck names.");
@@ -2648,13 +2708,15 @@ internal static partial class TurnValueExperiment
         if (evRerankTop is < 0 or > 32)
             throw new ArgumentException("Expected ev_rerank_top in 0..32.");
         int evMaxPerRoot = V7Int(options, "ev_max_per_root", 0);
-        bool evKeepPolicyTop = Flag("ev_keep_policy_top");
+        bool evKeepPolicyTop = Flag("ev_keep_policy_top"), evFreshWorlds = Flag("ev_fresh_worlds");
         if (evMaxPerRoot is < 0 or > 32)
             throw new ArgumentException("Expected ev_max_per_root in 0..32.");
-        if (evRerankTop == 0 && evMaxPerRoot > 0)
+        if (evMaxPerRoot > 0 && evRerankTop <= 0)
             throw new ArgumentException("ev_max_per_root > 0 requires ev_rerank_top > 0.");
-        if (evRerankTop == 0 && evKeepPolicyTop)
+        if (evKeepPolicyTop && evRerankTop <= 0)
             throw new ArgumentException("ev_keep_policy_top=1 requires ev_rerank_top > 0.");
+        if (evFreshWorlds && evRerankTop <= 0)
+            throw new ArgumentException("ev_fresh_worlds=1 requires ev_rerank_top > 0.");
         string evPick = options.GetValueOrDefault("ev_pick", "argmax").ToLowerInvariant();
         if (evPick is not ("argmax" or "softmax"))
             throw new ArgumentException("Expected ev_pick=argmax or softmax.");
@@ -2718,7 +2780,7 @@ internal static partial class TurnValueExperiment
             BeamBranch: BeamOption("beam_branch", 4, 32), BeamTopK: BeamOption("beam_top_k", 8),
             EvWorlds: beamEv || evRerankTop > 0 ? BoundedEvOption("ev_worlds", 12, 64) : 12,
             EvRerankTop: evRerankTop, EvRerankRollout: Flag("ev_rerank_rollout"),
-            EvMaxPerRoot: evMaxPerRoot, EvKeepPolicyTop: evKeepPolicyTop,
+            EvMaxPerRoot: evMaxPerRoot, EvKeepPolicyTop: evKeepPolicyTop, EvFreshWorlds: evFreshWorlds,
             EvPick: evPick, EvPickTemp: evPickTemp, EndTurnCompletion: Flag("end_turn_completion"),
             ChoiceCoverMax: Math.Max(0, V7Int(options, "choice_cover_max", 4)),
             EvPriorLambda: ReadEvPriorLambda(options, "ev_prior_lambda", 0.0),
@@ -2905,7 +2967,7 @@ internal static partial class TurnValueExperiment
         bool self, bool duel = false)
     {
         if (self) return search;
-        string[] isolated = ["ev_max_per_root", "ev_keep_policy_top", "end_turn_completion"];
+        string[] isolated = ["ev_max_per_root", "ev_keep_policy_top", "ev_fresh_worlds", "end_turn_completion"];
         string[] replyKeys = ["reply_top", "reply_w", "reply_nodes", "reply_beta", "reply_blend", "reply_update_q",
             "reply_gate", "trunc_plies", "trunc_worlds", "trunc_rollout_k", "trunc_temp", "trunc_lethal_k",
             "trunc_opp", "trunc_opp_budget", "trunc_margin"];
@@ -2938,7 +3000,10 @@ internal static partial class TurnValueExperiment
             if (options.TryGetValue("opp_" + key, out var value) && !(key == "eot_eval" && value == "same"))
                 other[key] = value;
         var resolved = AutoSearch(other, duel);
-        if (LearnerOnly(resolved))
+        // Only a fully specified frozen opponent may opt into two-ply replies.
+        if (LearnerOnly(resolved) && !(resolved.ReplyMode == "ev_reply_crn" && explicitReply &&
+            options.ContainsKey("opp_trunc_plies") && options.ContainsKey("opp_trunc_rollout_k") &&
+            options.ContainsKey("opp_trunc_worlds")))
             throw new ArgumentException($"Opponent search does not support {resolved.ReplyMode} with trunc_plies={resolved.TruncPlies}.");
         return resolved;
     }
@@ -2956,7 +3021,7 @@ internal static partial class TurnValueExperiment
         {
             search.RolloutK, search.GumbelM, search.EvRerankTop, search.EvWorlds, search.SearchMode, search.ExactLethal,
             search.LethalK, LethalMs = lethalMs, search.PlanReuse, search.EvPriorLambda, search.EvMaxPerRoot,
-            search.EvKeepPolicyTop, afterstate_ev = false, EvFreshWorlds = false,
+            search.EvKeepPolicyTop, search.EvFreshWorlds,
             AdvSpreadGate = 0, PriorTemp = 1, SearchRandomProb = 0, MullTemp = 0
         }).AsObject();
         if (!full) return config;
@@ -2971,6 +3036,17 @@ internal static partial class TurnValueExperiment
         config["TwoLayer"] = search.TwoLayer;
         config["ReplyMode"] = search.ReplyMode;
         config["ChoiceCoverMax"] = search.ChoiceCoverMax;
+        if (search.UseBatchedEvReply)
+        {
+            config["ReplyTop"] = search.ReplyTop;
+            config["ReplyBlend"] = search.ReplyBlend;
+            config["ReplyBeta"] = search.ReplyBeta;
+            config["TruncPlies"] = search.TruncPlies;
+            config["TruncWorlds"] = search.TruncWorlds;
+            config["TruncRolloutK"] = search.TruncRolloutK;
+            config["TruncLethalK"] = search.TruncLethalK;
+            config["TruncMargin"] = search.TruncMargin;
+        }
         return config;
     }
 

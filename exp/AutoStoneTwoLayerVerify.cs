@@ -13,7 +13,7 @@ internal static partial class TurnValueExperiment
     public static int AutoStoneTwoLayerVerify(string[] args)
     {
         const int seed = 6975000;
-        const string planDeck = "\u5409\u5146\u8428";
+        const string planDeck = ZeeShaman;
         var checks = new Dictionary<string, bool>();
         var errors = new Dictionary<string, string>();
         var options = V7Options(args);

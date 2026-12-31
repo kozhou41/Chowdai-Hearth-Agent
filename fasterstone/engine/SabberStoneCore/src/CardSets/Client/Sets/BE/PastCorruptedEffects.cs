@@ -17,6 +17,11 @@ namespace SabberStoneCore.CardSets.Client.Sets
     {
         private static readonly OfflinePoolFilter Secret = OfflinePoolFilter.Discover(type: CardType.SPELL, keyword: GameTag.SECRET);
 
+        [OfflinePool("DMF_105t", 61292)]
+        private static PoolRequirement[] RingTossPools() => new[] {
+            new PoolRequirement("secret", Secret, new[] { "MAGE" }, destination: PoolDestination.Other)
+        };
+
         internal static void Configure(Card card)
         {
             card.Implemented = true;

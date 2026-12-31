@@ -40,14 +40,14 @@ def encoder_for(model, tok):
     if not hasattr(model, "build_card_cache"):
         return V62Encoder(tok, getattr(c, "max_events", 64), c.max_refs, c.max_entities, c.max_seq_len)
     return V622Encoder(tok, c.n_card_tokens, c.max_events, c.max_refs, c.max_entities,
-                       c.max_seq_len, c.categorical, c.canonical_hand_slot, comp_role_vocab=c.comp_role_vocab)
+                       c.max_seq_len, c.categorical, c.canonical_hand_slot)
 
 
 def restore_oov(data, tok):
     steps = []
     for key in ("steps", "steps_a", "steps_b"):
         steps.extend(data.get(key, []))
-    _merge_oov((SimpleNamespace(step=s) for s in steps), data.get("oov", {}), tok)
+    _merge_oov((SimpleNamespace(step=s, trajectory=None) for s in steps), data.get("oov", {}), tok)
     return data
 
 

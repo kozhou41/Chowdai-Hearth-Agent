@@ -93,6 +93,35 @@ class AutoStoneBridgeTests(unittest.TestCase):
             self.assertIn("eot_eval=neural", command)
             runtime.InferenceWorker.assert_not_called()
 
+    def test_v71_live_search_and_overrides(self):
+        spec = importlib.util.spec_from_file_location("autostone_advisor_bridge", EXP / "autostone_advisor_bridge.py")
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        runtime, mixed = MagicMock(), MagicMock()
+        mixed.MixedAutoServer.return_value.__enter__.return_value.server_address = ("127.0.0.1", 12345)
+        from exp.v62 import v7_manifest as manifest
+        with (
+            patch.dict(sys.modules, {"autostone_gpu_server": runtime, "v62.gpu_server": mixed,
+                                     "v62.v7_manifest": manifest}),
+            patch.object(manifest, "frozen_v71_slot", return_value=(Path(__file__), {})),
+            patch.object(bridge, "resolve_dotnet", return_value="dotnet"),
+            patch.object(bridge.signal, "signal"),
+            patch.object(bridge, "enable_windows_child_cleanup"),
+            patch.object(bridge, "Thread"),
+            patch.object(bridge, "relay", return_value=0) as relay,
+        ):
+            for mode in ("--v71", "--v7.1"):
+                bridge.main([mode, "--worker", __file__, "--device", "cpu", "--trunc-worlds", "5",
+                             "--ev-fresh-worlds", "0", "--reply-blend", "0.25", "--rollout-k", "64"])
+                cmd = relay.call_args.args[0]
+                options = dict(token.split("=", 1) for token in cmd[3:])
+                self.assertEqual("autostone-advisor-serve", cmd[2])
+                expected = dict(manifest.V71_BASELINE["live_advisor_defaults"], trunc_worlds=5,
+                                ev_fresh_worlds=0, reply_blend=.25, rollout_k=64)
+                for key, value in expected.items():
+                    self.assertEqual(str(value), options[key])
+                self.assertFalse(mixed.MixedWorker.call_args.args[0].v62_eot_only_value)
+
     def synthetic_checkpoint(self):
         import torch
 

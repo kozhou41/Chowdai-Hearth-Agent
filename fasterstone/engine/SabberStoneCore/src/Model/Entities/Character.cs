@@ -357,6 +357,8 @@ namespace SabberStoneCore.Model.Entities
 			Game game = Game;
 			using var damageHit = _history ? game.PowerHistory.DamageHit() : null;
 			var hero = this as Hero;
+            // Fatigue uses the hero as a placeholder source. Capture it before a redirect can resolve first.
+            bool fatigue = source is Hero && (ReferenceEquals(source, this) || outgoingApplied) && game.Facts.PendingFatigue;
             bool lightcaller = combat && source is Hero attackingHero && attackingHero.Weapon?.Card.Id == "BE_000"
                 || source is Weapon weaponSource && weaponSource.Card.Id == "BE_000";
 			var minion = this as Minion;
@@ -474,7 +476,7 @@ namespace SabberStoneCore.Model.Entities
             if (!healthReplaced)
                 using (game.Facts.SuppressHealth()) SetDamage(Actions.DamageArithmetic.Add(Damage, amount), poisonSource == null);
             // Hero health facts describe the capped tag delta; observers below still receive full resolved damage.
-            long historyDamageSequence=game.Facts.DamageResolved(source,this,healthBefore,armor-(hero?.Armor??0),hero == null ? amount : Damage-damageBefore,combat);
+            long historyDamageSequence=game.Facts.DamageResolved(source,this,healthBefore,armor-(hero?.Armor??0),hero == null ? amount : Damage-damageBefore,combat,fatigue);
             visual?.Dispose();
 
 			// Damage dealt = armor lost + health lost, fixed before damage triggers can change either.
@@ -522,7 +524,7 @@ namespace SabberStoneCore.Model.Entities
 			game.TaskQueue.EndEvent();
 			game.CurrentEventData = temp;
 
-            if (source.HasLifeSteal || lightcaller)
+            if (!fatigue && (source.HasLifeSteal || lightcaller))
                 Actions.HealingRules.Lifesteal(source, dealt, lightcaller);
 
 			if (hero != null)

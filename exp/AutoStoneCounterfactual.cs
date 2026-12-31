@@ -306,7 +306,8 @@ internal static partial class TurnValueExperiment
     private static int PlayCfGame(Game game, AutoMatchTrace trace, int seed, int seat, ImportedDeck primary,
         ImportedDeck opponent, ExperimentMeta meta, BrainOptions brain, CfPolicies policies, int startStep,
         Func<Game, List<PlayerTask>, int, PlayerTask> choose, bool otherRecordPolicy,
-        Func<Game, bool> stop = null, Func<Game, List<PlayerTask>, int, PlayerTask> force = null)
+        Func<Game, bool> stop = null, Func<Game, List<PlayerTask>, int, PlayerTask> force = null,
+        Action<Game, AutoMatchTrace, List<PlayerTask>, PlayerTask> onAfterApply = null)
     {
         int step = startStep;
         if (policies.Pilot is { } pilot)
@@ -347,6 +348,7 @@ internal static partial class TurnValueExperiment
             trace.BeforeTask(g, legal, task, record: false);
             Apply(g, task);
             trace.AfterTask(g);
+            onAfterApply?.Invoke(g, trace, legal, task);
             step++;
         }
     }

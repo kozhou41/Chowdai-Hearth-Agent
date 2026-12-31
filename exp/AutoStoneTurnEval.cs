@@ -38,7 +38,15 @@ internal static partial class TurnValueExperiment
 
     private struct AutoHistoryProgress
     {
-        internal int DrSummons, SpellsCast, SchoolMask, MinionsDied, DrDied;
+        internal int DrSummons, SpellsCast, SchoolMask, MinionsDied, DrDied, RafaamMask;
+    }
+
+    private static int RafaamBit(CardPlayedFact play)
+    {
+        if (!play.DefinitionKnown) return 0;
+        string id = play.Definition.ReadDefinition().Id;
+        return id is { Length: 10 } && id[9] is >= '1' and <= '9' && id.StartsWith("TIME_005t", StringComparison.Ordinal)
+            ? 1 << (id[9] - '1') : 0;
     }
 
     private static void ReadHistoryProgress(HistoryFacts history, Controller owner, HashSet<int> hidden,
@@ -53,6 +61,11 @@ internal static partial class TurnValueExperiment
             ref var progress = ref (id == ownId ? ref own : ref enemy);
             switch (fact)
             {
+                case CardPlayedFact play:
+                    int bit = RafaamBit(play);
+                    if (bit != 0 && !HistoryFacts.IsPrivateDefinition(play, owner, IsHidden(play.EntityId)))
+                        progress.RafaamMask |= bit;
+                    break;
                 case SpellCastFact cast:
                     progress.SpellsCast++;
                     int school = cast.SpellSchool;
@@ -174,7 +187,8 @@ internal static partial class TurnValueExperiment
                 {
                     CountRecent(play, rootTurn, owner, ref recentThisTurn);
                     CountRecent(play, rootTurn + 1, owner, ref recentNextTurn);
-                    if (IsOpponentDeckPlay(play, owner)) sensitiveIds.Add(play.EntityId);
+                    if (IsOpponentDeckPlay(play, owner) || play.ControllerId == owner.Opponent.Id && RafaamBit(play) != 0)
+                        sensitiveIds.Add(play.EntityId);
                 }
                 // A previously public identity can return to a hidden zone during a simulated action.
                 else if (fact is SpellCastFact { DefinitionKnown: true } cast &&

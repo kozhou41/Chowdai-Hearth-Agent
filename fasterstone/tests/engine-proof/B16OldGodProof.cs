@@ -42,8 +42,8 @@ internal static class B16OldGodProof
             // Enemy Immune minions cannot be targeted by Faceless or Molten Reflection.
             if (opponent && (path == "Faceless" || path == "Molten Reflection")) continue;
             var g = CthunRulesProof.Fixture(); var p = g.Player1;
-            foreach (string prior in new[] { "CS2_222", "CS2_222", "CS2_200" }) {
-                Play(g,p,prior); StandardSetsProof.ParkBoard(p);
+            for (int i = 0; i < 5; i++) {
+                Play(g,p,"CS2_200"); StandardSetsProof.ParkBoard(p);
             }
             var god = (Minion)Play(g,p,"BE_784");
             Core2026Proof.Check(god.IsImmune,"Y'Shaarj earned immunity through real Mana spending");

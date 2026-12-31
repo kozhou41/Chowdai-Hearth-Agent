@@ -10,7 +10,6 @@ using SabberStoneCore.Tasks.PlayerTasks;
 
 internal static partial class TurnValueExperiment
 {
-    // Exercise snapshot import and action replay using an embedded fixture or an optional local JSON file.
     public static int AdvisorLiveSmoke(string[] args)
     {
         const int umbraId = 38, gnomeId = 46, nzothId = 91;
@@ -126,11 +125,13 @@ internal static partial class TurnValueExperiment
             Console.WriteLine("advisor-live-smoke: captured snapshot trade passed");
         }
 
+        VerifyVoidPortalPlanReuse();
         VerifyHammer();
         VerifyChronoLordEpoch();
         VerifySnapshotHeroAttack();
         VerifyColossals();
         VerifySnapshotZoneEffects();
+        VerifyAdjacentAuraRemoval();
         VerifySnapshotHandReplay();
         VerifySnapshotOverflows();
         VerifyActiveQuest();
@@ -148,6 +149,52 @@ internal static partial class TurnValueExperiment
             var game = BuildLiveSnapshot(request, meta, warnings, out labels, liveIds, ownTurn);
             Require(warnings.Count == 0, string.Join("; ", warnings));
             return game;
+        }
+
+        void VerifyVoidPortalPlanReuse()
+        {
+            request = JsonSerializer.Deserialize<AdvisorRequest>("""
+                {
+                  "matchId": 19, "turn": 9, "isOwnTurn": true,
+                  "ownHero": { "entityId": 20, "class": "DEMONHUNTER", "baseMana": 5,
+                               "heroPowerEntityId": 22 },
+                  "enemyHero": { "entityId": 21, "class": "MAGE" },
+                  "ownActiveEnchantments": [
+                    { "cardId": "JAIL_719e2", "entityId": 109, "scriptData1": 17,
+                      "payloadCards": ["CS2_182", "CS2_172"] }
+                  ],
+                  "ownHand": [{ "entityId": 90, "cardId": "GAME_005", "cost": 0 }]
+                }
+                """, AdvisorJsonOpts);
+            request.OwnBoard = [BoardCard(38)];
+            var initial = Build(out var ids, out var labels);
+            int ledger = ids.Single(p => p.Value == 109).Key;
+            Require(ids.Keys.All(labels.ContainsKey) && labels[ledger] == "JAIL_719e2",
+                "Void Portal snapshot has missing or incorrect entity labels");
+            var root = FairBotState.Create(initial, 1, 17, DeckStyle.Control);
+            var coin = Action(root, PlayerTaskType.PLAY_CARD, t => t.Source.Card.Id == "GAME_005");
+            var attack = Action(root.Apply(coin), PlayerTaskType.MINION_ATTACK, t => t.Target is Hero);
+            var cached = AdvanceLivePlan(root, [coin, attack], ids, request.MatchId, request.Turn, 0, 0, 0.5);
+            Require(cached != null, "Void Portal did not cache the attack after Coin");
+
+            request.OwnHand = [];
+            request.OwnHero.TempMana = 1;
+            request.OwnCardsPlayedThisTurn = 1;
+            var fresh = Build(out var freshIds, out var freshLabels);
+            var bound = Bind(cached, fresh, freshIds);
+            // An unlabeled token and a duplicate live ID must not prevent reuse.
+            freshIds[int.MaxValue] = bound[int.MaxValue] = 110;
+            freshIds[int.MaxValue - 1] = 109;
+            var cachedLabels = BuildCachedLabels(bound, freshIds, freshLabels);
+            Require(!cachedLabels.ContainsKey(int.MaxValue) && cachedLabels[ledger] == "JAIL_719e2",
+                "cached labels lost the ledger or included the unlabeled token");
+            Require(ResolveLivePlanStep(cached.Actions[0], fresh.Player1.Options().ToArray(), freshIds, bound)
+                ?.Type == PlayerTaskType.MINION_ATTACK, "Void Portal cached attack did not resolve");
+            var steps = DescribeLine(cached.NextRoot, cached.Actions, cachedLabels, bound);
+            var step = JsonSerializer.SerializeToElement(steps.Single());
+            Require(step.GetProperty("sourceEntityId").GetInt32() == 38 &&
+                step.GetProperty("targetEntityId").GetInt32() == 21, "Void Portal rendered the wrong attack");
+            Console.WriteLine("advisor-live-smoke: Void Portal labels and cached plan reuse passed");
         }
 
         void VerifyChronoLordEpoch()
@@ -338,13 +385,22 @@ internal static partial class TurnValueExperiment
 
             request.OwnHero.Weapon = new LiveWeaponDto { CardId = "BE_055t", Attack = 3, Durability = 2 };
             request.OwnHero.Attack = 5;
-            Require(Build(out _, out _).Player1.Hero.AttackDamage == 5, "live hero lost or doubled bonus attack");
+            game = Build(out _, out _);
+            Require(game.Player1.Hero.AttackDamage == 5, "live hero lost or doubled bonus attack");
+            Require(game.Process(EndTurnTask.Any(game.Player1)) && game.Player1.Hero.AttackDamage == 0 &&
+                game.Player1.Hero.Weapon?.AttackDamage == 3, "bonus attack cleanup changed the equipped weapon");
             request.OwnHero.Attack = 0;
             Require(Build(out _, out _).Player1.Hero.AttackDamage == 3, "omitting hero attack lost weapon attack");
 
             request.OwnHero.Weapon = null;
             request.OwnHero.Attack = 2;
             Require(Build(out _, out _).Player1.Hero.AttackDamage == 2, "unarmed hero lost live attack");
+            request.OwnHero.Attack = 1;
+            game = Build(out _, out _).CloneExact();
+            Require(game.Player1.Hero.AttackDamage == 1 && game.Process(EndTurnTask.Any(game.Player1)) &&
+                game.CurrentPlayer == game.Player2 && game.Player1.Hero.AttackDamage == 0,
+                "restored temporary hero attack survived end of turn");
+            request.OwnHero.Attack = 2;
             request.OwnHero.Weapon = new LiveWeaponDto
                 { CardId = "BE_055t", Attack = 3, Durability = 2, Damage = 2 };
             game = Build(out _, out _);
@@ -450,6 +506,30 @@ internal static partial class TurnValueExperiment
             Generic.SummonBlock(game, summoned, -1, null);
             Require(game.Player2.Hero.Damage == 1, "Knife Juggler did not fire on an actual summon");
             Console.WriteLine("advisor-live-smoke: summon suppression, aura, and zone triggers passed");
+        }
+
+        void VerifyAdjacentAuraRemoval()
+        {
+            request = new AdvisorRequest { Turn = 6, OwnBoard = [BoardCard(30), BoardCard(31)] };
+            var game = Build(out _, out _);
+            var board = game.Player1.BoardZone;
+            var wolf = (Minion)Entity.FromCard(game.Player1, Cards.FromId("CORE_EX1_162"));
+            Generic.SummonBlock(game, wolf, -1, null);
+            game.AuraUpdate();
+            Require(board[1].AttackDamage == 5, "adjacent aura did not buff the left neighbour");
+
+            // Clone between removal and cleanup. The departed source still remembers slot 2.
+            game.Player1.GraveyardZone.Add(board.Remove(wolf));
+            var clone = game.CloneExact();
+            var other = clone.Player1.BoardZone;
+            foreach (var minion in other.ToArray()) minion.Destroy();
+            clone.DeathProcessingAndAuraUpdate();
+            Require(other.Count == 0 && other.AdjacentAuras.Count == 0,
+                "the cloned board retained a departed adjacent aura after simultaneous deaths");
+            game.AuraUpdate();
+            Require(board[1].AttackDamage == 4 && board.AdjacentAuras.Count == 0,
+                "the original board retained a departed owner's buff");
+            Console.WriteLine("advisor-live-smoke: adjacent aura removal across a clone and board clear passed");
         }
 
         void VerifySnapshotHandReplay()
@@ -818,12 +898,20 @@ internal static partial class TurnValueExperiment
 
             void VerifyRetailAssemble()
             {
-                const string bodyId = "MEND_045", chariotId = "BE_701", approximation = "已按白板属性近似";
-                const int chariotDbf = 129943, missingHalf = 1;
+                const string bodyId = "BE_152", chariotId = "BE_701", approximation = "已按白板属性近似";
+                const int chariotDbf = 129943;
                 var retailBody = Cards.FromId(bodyId);
-                var donors = new[] { Cards.FromId(chariotId), Cards.FromId("CATA_EVENT_000") };
+                var donors = new[] { Cards.FromId(chariotId), Cards.FromId("BE_552") };
                 Require(donors[0].AssetId == chariotDbf && donors.Append(retailBody).All(c => c.AssetId > 1 &&
-                    !SabberStoneCore.Loader.AssembleCatalog.Supports(c)), "Expected known non-executable retail Assemble cards");
+                    SabberStoneCore.Loader.AssembleCatalog.Supports(c)), "Retail Assemble recipes unavailable");
+                var fallbackWarnings = new List<string>();
+                Require(RestoreLiveAssembledCard(retailBody, chariotDbf, int.MaxValue, fallbackWarnings) == retailBody &&
+                    fallbackWarnings.Count == 1 && fallbackWarnings[0].Contains(approximation, StringComparison.Ordinal),
+                    "Unknown Assemble donor must retain the approximation warning");
+                var caster = RestoreLiveAssembledCard(retailBody, Cards.FromId("CATA_483").AssetId,
+                    Cards.FromId("FIR_913").AssetId, fallbackWarnings);
+                Require(caster.SpellPower == 1 && caster.Power.PowerTask != null && caster.Power.Trigger == null &&
+                    fallbackWarnings.Count == 1, "CATA_483/FIR_913 failed to restore as a conditional Battlecry");
 
                 var target = new LiveHandCardDto { EntityId = 501, CardId = bodyId,
                     Cost = retailBody.Cost, Attack = retailBody.ATK, Health = retailBody.Health };
@@ -833,18 +921,19 @@ internal static partial class TurnValueExperiment
                 assembled.AssembleSecondHalfDbfId = retailBody.AssetId;
                 var board = BoardCard(502, bodyId, 7, 9);
                 board.AssembleFirstHalfDbfId = chariotDbf;
-                board.AssembleSecondHalfDbfId = missingHalf;
+                board.AssembleSecondHalfDbfId = retailBody.AssetId;
                 request = new AdvisorRequest { Turn = 8, OwnHero = new LiveHeroDto { Class = "DRUID", BaseMana = 4, UsedMana = 4 },
                     OwnHand = [assembled], OwnBoard = [board] };
                 var warnings = new List<string>();
                 var restored = BuildLiveSnapshot(request, meta, warnings, out _);
                 var encoded = Encode(restored, out _);
-                Require(warnings.Count == 2 && warnings.All(w => w.Contains(approximation, StringComparison.Ordinal)),
+                Require(warnings.Count == 0 && restored.Player1.BoardZone[0].Card.Power.Trigger?.Type ==
+                    SabberStoneCore.Enums.TriggerType.AFTER_PLAY_MINION,
                     "Retail Assemble snapshot warnings: " + string.Join("; ", warnings));
                 Require(encoded.Tokens.Any(t => Matches(t, 3, chariotId, donorFirst: true)),
-                    "Retail Assemble lost the BE_701/MEND_045 hand components");
+                    "Retail Assemble lost the BE_701/BE_152 hand components");
                 Require(encoded.Tokens.Any(t => Matches(t, 4, chariotId, donorFirst: true)),
-                    "Retail Assemble lost the BE_701/MEND_045 board components");
+                    "Retail Assemble lost the BE_701/BE_152 board components");
 
                 request.Type = "choose";
                 request.PendingChoice = true;
@@ -862,8 +951,7 @@ internal static partial class TurnValueExperiment
                 var choiceWarnings = advice.GetProperty("warnings");
                 const int optionCount = 4;
                 Require(advice.GetProperty("ok").GetBoolean() && advice.GetProperty("options").GetArrayLength() == optionCount &&
-                    choiceWarnings.GetArrayLength() == optionCount && choiceWarnings.EnumerateArray().All(w =>
-                        w.GetString().Contains(approximation, StringComparison.Ordinal)), $"Retail Assemble advice: {advice}");
+                    choiceWarnings.GetArrayLength() == 0, $"Retail Assemble advice: {advice}");
                 Require(batches.Count == 2 && batches[0].Length == optionCount && batches[1].Length == optionCount,
                     "Retail Assemble did not evaluate all four options in both stages");
                 for (int i = 0; i < optionCount; i++)

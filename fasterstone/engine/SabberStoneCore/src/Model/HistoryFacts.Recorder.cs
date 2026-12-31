@@ -84,7 +84,8 @@ namespace SabberStoneCore.Model
 			int old=_playing; bool pending=_playBoardPending; _playing=e.Id; _playBoardPending=true;
 			var history = e.Controller.PlayHistory;
 			var play = history[history.Count - 1];
-			Store.Append(new CardPlayedFact(Seq,Turn,e.Controller.Id,Active,e.Id,Store.Definition(e.Card),e.Card,Original(e),_paymentPlay,e[GameTag.TAG_LAST_KNOWN_COST_IN_HAND],play.HandPosition,play.HandCount));
+			var definition = Store.Definition(Actions.ObjectiveRules.PlayDefinition(e));
+			Store.Append(new CardPlayedFact(Seq,Turn,e.Controller.Id,Active,e.Id,definition,e.Card,Original(e),_paymentPlay,e[GameTag.TAG_LAST_KNOWN_COST_IN_HAND],play.HandPosition,play.HandCount));
 			return new Cleanup(this, Cleanup.Play, old, pending ? 1 : 0);
 		}
 		internal IDisposable ControlTransfer(Minion entity,IEntity source)

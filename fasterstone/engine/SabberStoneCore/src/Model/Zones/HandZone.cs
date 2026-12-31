@@ -51,6 +51,7 @@ namespace SabberStoneCore.Model.Zones
 			if (_count == _entities.Length && !IsFull) Array.Resize(ref _entities, Capacity);
 			var from=entity.Zone?.Type ?? Zone.INVALID;
             base.MoveTo(entity, zonePosition);
+            SwapRules.SyncOptions(entity);
 			Game.Facts.HandEntered(entity,from);
 		}
 
@@ -248,6 +249,17 @@ namespace SabberStoneCore.Model.Zones
         public override void ChangeEntity(IPlayable oldEntity, IPlayable newEntity)
         {
             base.ChangeEntity(oldEntity, newEntity);
+            // Sampling reveals the same hand slot. Effects applied after masking (e.g. Renferal)
+            // must follow its id, just as their targets will when the next branch is cloned.
+            if (oldEntity is Unknown && newEntity is not Unknown && oldEntity.Id == newEntity.Id &&
+                oldEntity.AppliedEnchantments is { Count: > 0 } attachments)
+            {
+                oldEntity.AppliedEnchantments = null;
+                newEntity.AppliedEnchantments = attachments;
+                foreach (var actor in attachments) actor.RebindCardStateTarget(newEntity);
+                if (oldEntity[HandProgressRules.PrivateAttachmentTarget] != 0)
+                    CardStateBoundary.EnrollAttachments(newEntity);
+            }
             CostRules.RefreshHandAuras(Game);
         }
 

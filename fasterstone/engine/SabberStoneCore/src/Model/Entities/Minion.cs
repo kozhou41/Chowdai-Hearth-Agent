@@ -171,6 +171,7 @@ namespace SabberStoneCore.Model.Entities
 			HasLifeSteal = false;
 			Poisonous = false;
 			this[GameTag.REBORN] = 0;
+            if (this[GameTag.SPELLBURST] != 0) this[GameTag.SPELLBURST] = 0;
 			//CantBeTargetedByHeroPowers = false;
 			CantBeTargetedBySpells = false;
 			IsImmune = false;

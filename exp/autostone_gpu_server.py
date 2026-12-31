@@ -621,10 +621,10 @@ class InferenceWorker:
     @torch.inference_mode()
     def predict(self, model, vocab_size, cfg, opcode, rows, *, tag406_id=0, global_strip_ids=frozenset(),
                 eot_strip_ids=None, sampling=None, policy_cache_input=None, main_policy_indices=frozenset(),
-                staged=None):
+                staged=None, _wire_batch=True):
         if getattr(self, "stable_sampling", False) and opcode not in (1, 2, 3):
             raise ValueError("--stable-sampling supports inference opcodes 1, 2 and 3")
-        if isinstance(rows, TensorBatch):
+        if _wire_batch and isinstance(rows, TensorBatch):
             # The listener has validated the exact snapshot, including masks.
             return self._predict_prepared(model, vocab_size, cfg, opcode, rows, rows, None,
                                           tag406_id, global_strip_ids, eot_strip_ids, sampling, staged=staged)

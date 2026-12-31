@@ -87,7 +87,7 @@ def cosine(rows, a, b):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", type=Path, default=BASE)
-    p.add_argument("--vp3-ckpt", type=Path, default=resolve_v7_path(VP3["path"]))
+    p.add_argument("--vp3-ckpt", type=Path, default=Path(VP3["path"]))
     p.add_argument("--out", type=Path, default=OUT)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--cpu-threads", type=int, default=2)

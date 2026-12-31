@@ -29,10 +29,25 @@ namespace SabberStoneCore.Actions
             if (HasDecisionPlay(c)) throw new InvalidOperationException("A decision play is already pending.");
             c[DecisionSource] = source.Id;
             c[DecisionTarget] = target?.Id ?? 0;
-            c[DecisionDefinition] = source.Card.AssetId;
+            // A suspended assembled choice resumes the donor recipe, not the printed body.
+            int donor = source.Card[AssembleRules.SecondHalf];
+            c[DecisionDefinition] = donor > 1 && source.Card[AssembleRules.FirstHalf] > 1
+                && Cards.FromAssetId(donor)?.Power?.PowerTask is DecisionBattlecryTask printed
+                && printed.Recipe.RecipeKey == task.Recipe.RecipeKey ? donor : source.Card.AssetId;
             PayloadRules.CaptureGeneratedDecision(c, source.Card);
+            bool opu = source.Card[AssembleRules.FirstHalf] > 1
+                ? source.Card[AssembleRules.FirstHalf] == 119532 : source.Card.Id == "TLC_522";
+            if (opu)
+            {
+                c[DecisionRemaining] = ((c.ExtraBattlecry || CardSets.Client.Sets.MugZee.DoubleBattlecry(source) || DarkGifts.DoublesBattlecry(source)) ? 2 : 1)
+                    + (c.IsComboActive ? (c.ControllerAuraEffects[GameTag.EXTRA_MINION_BATTLECRIES_BASE] == 1 ? 2 : 1) : 0);
+                if (c.IsComboActive) c.Game.Facts.ComboActivated(source);
+            }
+            else
+            {
             c[DecisionRemaining] = ((c.ExtraBattlecry || CardSets.Client.Sets.MugZee.DoubleBattlecry(source)) && (source is not Minion m || m.HasBattleCry) || DarkGifts.DoublesBattlecry(source)
                 || source.Combo && c.IsComboActive && c.ControllerAuraEffects[GameTag.EXTRA_MINION_BATTLECRIES_BASE] == 1) ? 2 : 1;
+            }
             OverloadBlock(c, source, c.Game.History);
             RunDecisionBattlecries(c, task);
             if (!c.Game.Resolution.HasSuspendedEffect)
@@ -113,8 +128,15 @@ namespace SabberStoneCore.Actions
             foreach (var c in new[] { game.Player1, game.Player2 })
             {
                 if (!HasDecisionPlay(c)) continue;
+                bool opu = false;
+                if (game.IdEntityDic.ContainsKey(c[DecisionSource]))
+                {
+                    var decisionSource = game.IdEntityDic[c[DecisionSource]];
+                    opu = decisionSource.Card[AssembleRules.FirstHalf] > 1
+                        ? decisionSource.Card[AssembleRules.FirstHalf] == 119532 : decisionSource.Card.Id == "TLC_522";
+                }
                 if (!game.Resolution.HasSuspendedEffect || DarkGifts.RecipeSource(game, c.Choice?.SourceId ?? 0) != c[DecisionSource] ||
-                    !game.IdEntityDic.ContainsKey(c[DecisionSource]) || c[DecisionRemaining] < 0 || c[DecisionRemaining] > 1 ||
+                    !game.IdEntityDic.ContainsKey(c[DecisionSource]) || c[DecisionRemaining] < 0 || c[DecisionRemaining] > (opu ? 3 : 1) ||
                     !(PayloadRules.DecisionDefinition(c, c[DecisionDefinition])?.Power?.PowerTask is DecisionBattlecryTask recipe) ||
                     game.Resolution.EffectFrames.First().RecipeKey != recipe.Recipe.RecipeKey)
                     throw new System.Runtime.Serialization.SerializationException("Invalid decision battlecry continuation.");

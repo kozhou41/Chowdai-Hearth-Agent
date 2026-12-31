@@ -169,19 +169,25 @@ namespace SabberStoneCore.Actions
         // #165 merge rule: "When you draw this" minions without Summoned When Drawn (tag 3128; #165's staysInHand,
         // e.g. Flame Leviathan, Sea Reaver) stay in hand, so that rule must live in this function, never beside it.
         internal static bool LeavesHandWhenDrawn(Controller controller, IPlayable playable) =>
-            playable.Power?.TopdeckTask != null && (playable.Card.Id != "EDR_260t" || !controller.BoardZone.IsFull);
+            playable.Power?.TopdeckTask != null && playable.Card.Id != "TTN_715"
+                && (playable.Card.Id != "EDR_260t" || !controller.BoardZone.IsFull);
 
         private static bool PreDrawPhase(Controller controller, bool emptySource = false)
         {
             if (!emptySource && !controller.DeckZone.IsEmpty) return true;
-            int fatigueDamage = DamageArithmetic.Add(controller.Hero.Fatigue, 1);
+            DrawFatigue(controller);
+            return false;
+        }
+
+        internal static void DrawFatigue(Controller controller)
+        {
+            int fatigueDamage = controller.Hero.Fatigue == 0 ? 1 : controller.Hero.Fatigue + 1;
             if (controller.Game.EmitPowerHistory)
                 controller.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.FATIGUE, controller.Hero.Id, "", -1, 0));
             // Advance on the draw attempt, including prevented or redirected damage.
             controller.Hero.Fatigue = fatigueDamage;
             using (controller.Game.Facts.Fatigue()) DamageCharFunc(controller.Hero, controller.Hero, fatigueDamage, false);
             if (controller.Game.EmitPowerHistory) controller.Game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
-            return false;
         }
     }
 #pragma warning restore CS1591

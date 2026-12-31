@@ -11,19 +11,23 @@ HearthPilot 是面向《炉石传说》37.2.2 标准模式的离线决策研究�
 ## 评测进展
 
 <p align="center">
-  <img alt="HearthPilot Elo 天梯进展图（GoldenPilot → v7 冠军）" src="docs/images/elo-ladder-zh.svg" />
+  <img alt="HearthPilot Elo 天梯进展图（GoldenPilot → v7.1）" src="docs/images/elo-ladder-zh.svg" />
 </p>
 
-以下为以启发式 `GoldenPilot`（`0 Elo`）为基准的离线配对评测进展（均采用相同种子先后手互换配对，`include_privileged=0`，0 错误）：
+离线评测使用相同种子互换先后手（`include_privileged=0`），以规则模型 `GoldenPilot` 为 0 Elo。最新一轮为开发消融评测，不是独立盲测。
 
-| 版本 | 对比基线与规模 | 核心方案 | 胜率 | 累计 Elo |
-| --- | --- | --- | ---: | ---: |
-| `v5` | vs `GoldenPilot`（37.0.2，5 牌组 × 51 池，1,000 局） | 首个神经网络搜索模型 | 57.39%（+6.33 pp） | +44 |
-| `v6` | vs `v5`（51 套标准牌组，2,040 局） | 神经搜索 + ExIt（蛋战专项 81.25%） | 61.67% | +127 |
-| **`v7 (S8)`** | **vs 冻结 `v6-3722`（[18 套传说牌组](exp/standard-decks-legend18.json)独立盲测 `9600`，1,224 局）** | **双架构异构集成（`V62 + AutoStoneNet v3`）+ `K48 M20 EV10×16`** | **62.09%** `[59.68, 64.50]` | **+213** |
+| 版本 | 对手与评测面板 | 核心架构与搜索 | 参数规模 | 胜率 | 累计 Elo |
+| --- | --- | --- | --- | ---: | ---: |
+| `v5` | GoldenPilot，1,000 局 | 首个神经搜索模型 | 0.9M / 3 网 | 57.39% | +44 |
+| `v6` | v5，51 套牌组，2,040 局 | 神经搜索 + ExIt | 13.6M / 1 网 | 61.67% | +127 |
+| `v7 (S8)` | 冻结 `v6-3722`，[18 套传说牌组](exp/standard-decks-legend18.json)，盲测 1,224 局 | V62 + AutoStoneNet v3，`K48 M20 EV10×16` | 171.90M / 8 网 | 62.09% [59.68, 64.50] | +213 |
+| **`v7.1`** | 冻结 `v7`，18 套传说牌组，Dev 612 局 | 精简 3 网异构集成（AutoStoneNet v4 ×2 + V62 CardID ×1）+ Gen-6 回望批评 + 2-Ply Expectiminimax | **102.35M / 3 网（参数减少 40.5%）** | **61.27%** [58.17, 64.38]（375/612） | **+293**（对 v7 +79.7，对 v6-3722 约 +166） |
 
+- **`v7.1` 参数压缩与 612 局 Dev 详情**：模型数从 8 降至 **3（-62.5%）**，总参数量 171.90M → **102.35M（-40.5%）**，权重体积 696.2 MB → 412.1 MB。Release 压缩包为 343 MB，较上版压缩包**缩小 43.2%**。开发消融面板 `B28_FULL612`（种子 `9710000..9710152`，0 错误）对冻结 `v7` 净胜 **+79.7 Elo**，先手胜率 **65.36%**，后手 **57.19%**。镜像盘 **89W / 20L / 197T**（4.45:1，p = 1.42×10⁻¹¹），**18/18 套牌组胜率均 ≥ 50.0%，其中 17 套严格净胜**。漏斩免费伤害（MFD）**0.020% vs 0.038%**。
+- **轻量实战预算与对 `v6` 直测交叉校验**：同架构中间版本 `B24`（3 网，102.4M）使用轻量搜索 `K80 M24 EV14×20 + 2-Ply K=2 w=8`，对 `v7` 胜率 **58.33%**（204 局，仅比该版本满搜低 0.49 个百分点）。在 Apple M6 MPS 上直测冻结 `v6-3722` 共 108 局，52 套标准牌组池胜率 **76.85%**，14 套重合主流牌组胜率 **70.00%**，即对 `v6` **+147 Elo**，累计 **+274 Elo**。
 - **`v7` 盲测与权重**：相对 `v6` 净胜 **+85.7 Elo**，镜像盘 **195W / 47L / 370T（4.15:1）**，**18/18 套牌组全部净胜**，漏斩免费伤害（MFD）**0.01% vs 1.12%**。完整权重已发布在 GitHub Releases（`V7`），校验 SHA-256 并解压至 `checkpoints/v7/` 后可配合 [`exp/v62/`](exp/v62/)、[`exp/v62_value_lab/`](exp/v62_value_lab/) 与 [`exp/v62/v7_baseline.json`](exp/v62/v7_baseline.json) 直接运行。
-- **传说天梯实测对照（2026-12-24 – 12-27，37.2.2）**：共记录 118 局，按统一标准剔除 12 局异常/停滞局（含 1 胜）后剩余 **106 局洁净对局**——`v7` 102 局 **56 胜 46 负（54.9%，CI `[45.2%, 64.2%]`）**，`v8` 预览版（`B6`）4 局 2 胜 2 负。合并最大似然估计对手平均强度为 **+182 Elo（95% CI `[+115, +248]`）**；扣除动画、倒计时与卡组环境差异（约 10–25 Elo）后约 **+155 至 +170 Elo**（高于 `v6`、低于 `v7`）。
+- **传说天梯实测对照（2026-12-24 – 12-27，37.2.2）**：共记录 118 局，按统一标准剔除 12 局异常/停滞局（含 1 胜）后剩余 **106 局洁净对局**——`v7` 102 局 **56 胜 46 负（54.9%，CI `[45.2%, 64.2%]`）**，`v7.1` 早期预览版（`B6`）4 局 2 胜 2 负。合并最大似然估计对手平均强度为 **+182 Elo（95% CI `[+115, +248]`）**；扣除动画、倒计时与卡组环境差异（约 10–25 Elo）后约 **+155 至 +170 Elo**（高于 `v6`、低于 `v7`）。
+- **`B24`（`v7.1` 同架构轻量版）Mac 传说天梯实测（2026-12-30 – 12-31，37.2.2）**：在 Apple Silicon MPS 上以轻量实战搜索预算（`K80 M24 EV14×20 + 2-Ply K=2 w=8`）使用虚空克苏恩瞎连续完成 **80 局标准传说排位**（0 停滞/异常），战绩 **47 胜 33 负（58.8%，95% CI `[47.8%, 68.9%]`）**，先手 **68.3%（28-13）**、后手 **48.7%（19-20）**，期间含一波 10 连胜，传说排名从 **`#105,491`** 最高爬升至 **`#53,574`**（对手中位排名 `#64,371`）。
 
 ## 架构
 
@@ -84,7 +88,8 @@ python client/overlay.py
 
 从 GitHub Releases 下载检查点及 `SHA256SUMS.txt`，并在加载前核对 SHA-256：
 
-- **`V7` Release（推荐，S8 异构双架构集成）**：下载 `hearthpilot-v7-s8-checkpoints.zip`（含全部 8 个冻结 `.pt` 权重与 `tokenizer.json`）和 `SHA256SUMS.txt`，解压到仓库根目录生成 `checkpoints/v7/...`，即可直接运行 `python exp/autostone_advisor_bridge.py --v7 --worker exp/bin/Release/net10.0/Experiment.dll`（详见 [`exp/v62/README.md`](exp/v62/README.md)）。
+- **`V7.1` Release（推荐，3 网精简异构架构，102.35M 参数）**：下载 `hearthpilot-v7.1-checkpoints.zip`（343 MB，含 3 个内嵌分词器的 `.pt` 权重）及 `SHA256SUMS.txt`。校验后解压到仓库根目录，生成 `checkpoints/v7.1/...`，运行 `python exp/autostone_advisor_bridge.py --v71 --worker exp/bin/Release/net10.0/Experiment.dll` 启动只读建议服务。
+- **`V7` Release（S8 异构双架构集成）**：下载 `hearthpilot-v7-s8-checkpoints.zip`（含全部 8 个冻结 `.pt` 权重与 `tokenizer.json`）和 `SHA256SUMS.txt`，解压到仓库根目录生成 `checkpoints/v7/...`，即可直接运行 `python exp/autostone_advisor_bridge.py --v7 --worker exp/bin/Release/net10.0/Experiment.dll`（详见 [`exp/v62/README.md`](exp/v62/README.md)）。
 - **`V6` Release（单模型 AutoStoneNet 与基线）**：将以下检查点放在 `checkpoints/`：
 
 | 资源 | 用途 |
@@ -143,6 +148,9 @@ python exp/eval_autostone.py --analyze-only data/paired.jsonl
 
 ## 近期更新
 
+- **`v7.1` 搜索与训练**：精简 3 网异构集成结合 Gen-6 回望批评训练与 2-Ply Expectiminimax。[冻结清单](exp/v62/v71_baseline.json)分别记录 612 局评测与实时建议的搜索预算。
+- **模拟器与只读建议**：拼装（Assemble）目录已覆盖 241/249 项，修复克苏恩（C'Thun）实战技能选择与疲劳斩杀判定，新增 `GLOBAL_RAFAAM_PROGRESS` 追踪拉法姆进度。[只读影子审计](client/live_shadow_audit.py) 可对照对局记录复核决策，不向游戏发送操作。相关 PR：#12、#14、#15、#17、#18、#21。
+
 - 已合并 `v7`（`S8` 冠军）研究与工程栈：多世界估值实验室（[`exp/v62_value_lab/`](exp/v62_value_lab/)）、异构 `V62 + AutoStoneNet` 策略/EOT/SOT/Turn0 路由推理与去重（`exp/v62/gpu_server.py`、`exp/v62/goal60_eval.py`、`exp/v62/v7_baseline.json`）、安全回合收尾（`CompleteEndTurn`）与对手搜索参数完全隔离、无泄漏本方视角 2-Ply 搜索（`reply_mode=ev_reply_own_sot` / `ev_reply_crn`）、拼装（Assemble，四选一及前后半段角色分离 `comp_role_vocab=9`）/黑暗赐福（`DARK_GIFT_ENTITY`）/巴莎娜树人（`MEND_046`）离线特征与只读实时建议修复，以及 `client/menu_tracker.py` 的 `# Deck ID` 牌组去重。
 - 已合并社区 PR：#4 在实时快照中保留原生休眠随从的已唤醒状态；#5 同步实时对局中 Ectoplasm（`CAP_805t`）捕获的随从；#6 支持对称四向对战（`swap_decks=1`）；#7 防止 ForagingSlyvern（`BE_859`）在疲劳时循环抽牌；#9 无损带搜索采样加速栈（跨局异步批处理、NN 去重、slim/tensor SHM 传输、FasterStone 快速路径、二进制分片及可选的 Rust + LibTorch CUDA Graph 服务端）；#11 新入场获得突袭的随从在客户端提供合法敌方随从攻击目标时，不再被过期的 `EXHAUSTED` 标记屏蔽。
 - 已修复 #2：过载锁定量不超过刷新后的 `BaseMana`；`ClearWeapons` 跟踪武器而非英雄的实体 ID，并增加快照校验；支持动态覆盖 `Weapon.HasDeathrattle`。回归验证见 `ManaWeaponProof`。
@@ -157,7 +165,7 @@ python exp/eval_autostone.py --analyze-only data/paired.jsonl
 | `fasterstone/` | 离线模拟器、搜索依赖、卡牌事实与引擎验证 |
 | `exp/` | .NET 搜索、JSON 决策、推理服务、训练、评测和协议测试 |
 | `client/` | 官方日志读取、只读建议浮窗及单元测试 |
-| [`exp/v62/`](exp/v62/) | `v6.2.3` / `v7` Python 研究、异构集成推理、评测与数据采集代码 |
+| [`exp/v62/`](exp/v62/) | `v6.2.3` / `v7` / `v7.1` Python 研究、异构集成推理、评测与数据采集代码 |
 | [`exp/v62_value_lab/`](exp/v62_value_lab/) | Multi-World 价值训练实验室（CardID / AutoStoneNet / Turn0 估值模型与测试） |
 | `exp/decks/` | 归档的牌组子集 |
 | `tests/r11-speed-client/` | 二进制推理客户端的协议夹具 |

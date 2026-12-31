@@ -19,7 +19,9 @@ namespace SabberStoneCore.CardSets.Client.Sets
             card.Implemented = true;
             card.ExcludeFromLegacyRandomPools = true;
             card.Power = new Power { PowerTask = new CustomTask((g,c,s,t,stack) => {
-                foreach (var held in c.HandZone.ToArray()) Generic.DiscardBlock(c, held);
+                // Resolving one discard can move a later card out of the hand.
+                foreach (var held in c.HandZone.ToArray())
+                    if (held.Zone == c.HandZone) Generic.DiscardBlock(c, held);
                 Generic.AddHandPhase(c, Entity.FromCard(c, Cards.FromId("TIME_042t"),
                     new EntityData { [GameTag.DISPLAYED_CREATOR] = s.Id }));
             }) };

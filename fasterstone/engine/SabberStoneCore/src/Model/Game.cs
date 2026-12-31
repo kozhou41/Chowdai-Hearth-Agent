@@ -1176,6 +1176,21 @@ namespace SabberStoneCore.Model
             }
         }
 
+        public void SyncLivePlayedRafaams(Controller controller, IReadOnlyList<string> cardIds)
+        {
+            if (cardIds == null || cardIds.Count == 0) return;
+            var bundle = FabledRules.Bundle("TIME_005");
+            var missing = new HashSet<string>(cardIds.Where(id => bundle.Contains(id)), StringComparer.Ordinal);
+            if (missing.Count == 0) return;
+            foreach (var play in HistoryFacts.Query.Plays())
+                if (play.ControllerId == controller.Id && play.DefinitionKnown)
+                    missing.Remove(play.Definition.ReadDefinition().Id);
+
+            // Progress has no timestamp; keep inferred plays outside the two-turn frequency window.
+            foreach (var id in missing)
+                Facts.LiveCardPlay(Cards.FromId(id), Math.Max(0, Turn - 3), controller);
+        }
+
         public void SyncLiveHandCost(IPlayable entity, int liveCost)
         {
             int diff = liveCost - entity.Cost;

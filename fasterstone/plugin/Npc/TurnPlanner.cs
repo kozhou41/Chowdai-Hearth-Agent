@@ -5,6 +5,9 @@ using SabberStoneCore.Enums;
 using SabberStoneCore.Auras;
 using SabberStoneCore.Model;
 using SabberStoneCore.Tasks.PlayerTasks;
+#if ENGINE_SOURCE
+using SabberStoneCore.Actions;
+#endif
 
 public sealed class PlannedTurn
 {
@@ -561,7 +564,7 @@ internal sealed class TurnBeam : INodeJob
         {
             cards.TryGetValue(id, out var card);
             bool known = id != 0 && card != null && !card.Unknown && card.Type != CardType.HERO;
-            bool positional = known && (keepPosition || (PlacementFlags(card) & (StaticPosition | Outcast)) != 0);
+            bool positional = known && (keepPosition || (PlacementFlags(card) & Outcast) != 0 || Positional(f, card));
             var cacheKey = (id, positional);
             if (signatures.TryGetValue(cacheKey, out var cached)) return cached;
             // Definitions that appear only once cannot match another visible entity's signature.
@@ -640,13 +643,20 @@ internal sealed class TurnBeam : INodeJob
     private static bool AdjacentAura(IAura aura) => aura is SabberStoneCore.Auras.AdjacentAura
         || aura is Aura ranged && ranged.Type == AuraType.ADJACENT
         || aura is IEnumerable<IAura> children && children.Any(AdjacentAura);
-    private const byte StaticPosition = 1, AdjacentText = 2, Outcast = 4;
+    private const byte StaticPosition = 1, AdjacentText = 2, Outcast = 4, Herald = 8, PositionalSummon = 16;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> PositionMetadata =
         new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
     private static readonly Func<string, byte> ReadPositionMetadata = id => {
         var definition = Cards.FromId(id);
         byte flags = (definition.Text ?? "").IndexOf("adjacent", StringComparison.OrdinalIgnoreCase) >= 0 ? AdjacentText : (byte)0;
         if (PositionTags.Any(tag => definition[tag] != 0) || AdjacentAura(definition.Power?.Aura)) flags |= StaticPosition;
+#if ENGINE_SOURCE
+        // The Warlock Soldier consumes its right neighbor via a turn-end trigger, not an aura.
+        if (id == HeraldRules.Soldier(CardClass.WARLOCK)) flags |= StaticPosition;
+        if (definition.Type == CardType.MINION && definition[HeraldRules.Keyword] != 0) flags |= Herald;
+        if (definition.ColossalAppendageIds?.Any(part => AdjacentAura(Cards.FromId(part).Power?.Aura)) == true)
+            flags |= PositionalSummon;
+#endif
         return flags;
     };
     private static byte Metadata(string id) => PositionMetadata.GetOrAdd(id, ReadPositionMetadata);
@@ -673,9 +683,29 @@ internal sealed class TurnBeam : INodeJob
             else if (tag == 1333) flags |= Outcast;
             else if (PositionTagIds.Contains(tag)) flags |= StaticPosition;
         }
-        return silenced ? flags & ~StaticPosition : flags;
+        return silenced ? flags & ~(StaticPosition | Herald | PositionalSummon) : flags;
     }
-    private static bool Positional(FairCard card) => (PlacementFlags(card) & StaticPosition) != 0;
+    private static bool Positional(FairFacts facts, FairCard card)
+    {
+        int flags = PlacementFlags(card);
+        if ((flags & StaticPosition) != 0) return true;
+#if ENGINE_SOURCE
+        // Summoning matters on play only. Cache definition flags, never the resolved Soldier class.
+        if ((flags & (Herald | PositionalSummon)) != 0 && facts.Own.Hand.Contains(card))
+        {
+            if ((flags & PositionalSummon) != 0) return true;
+            facts.Own.PublicTags.TryGetValue(HeraldRules.Profile, out int profile);
+            var cls = HeraldRules.Class((CardClass)profile, HeroClass(facts.Own), Cards.FromId(card.CardId), HeroClass(facts.Opponent));
+            string soldier = HeraldRules.Soldier(cls);
+            return soldier != null && (Metadata(soldier) & StaticPosition) != 0;
+        }
+#endif
+        return false;
+    }
+#if ENGINE_SOURCE
+    private static CardClass HeroClass(FairPlayer player) =>
+        player.Hero.Tags.TryGetValue(GameTag.CLASS, out int current) && current != 0 ? (CardClass)current : player.Class;
+#endif
     private static double PartnerValue(FairCard card) => card.Attack * 2.2 + card.Health * 1.2
         + card.Cost * .6 + (card.DivineShield ? 4 : 0) + (card.Taunt ? 2 : 0);
     private struct PlacementBoard
@@ -690,7 +720,7 @@ internal sealed class TurnBeam : INodeJob
             double bestValue = 0;
             for (int i = 0; i < board.Count; i++) {
                 var card = board[i];
-                if (Positional(card)) HasPositionalPartner = true;
+                if ((PlacementFlags(card) & StaticPosition) != 0) HasPositionalPartner = true;
                 double value = PartnerValue(card);
                 if (BestPartner == null || value > bestValue || value == bestValue &&
                     (card.Position < BestPartner.Position || card.Position == BestPartner.Position && card.EntityId < BestPartner.EntityId)) {
@@ -732,7 +762,7 @@ internal sealed class TurnBeam : INodeJob
             if (facts.Own.Hand[i].EntityId == action.Source) { source = facts.Own.Hand[i]; break; }
         if (source == null || source.Type != CardType.MINION) { kept.Add(first); return; }
         partners.Initialize(facts.Own.Board);
-        if (Positional(source) || partners.HasPositionalPartner) { kept.AddRange(options); return; }
+        if (partners.HasPositionalPartner || Positional(facts, source)) { kept.AddRange(options); return; }
 
         var last = options[options.Count - 1];
         if (!source.Taunt) { kept.Add(last); return; }

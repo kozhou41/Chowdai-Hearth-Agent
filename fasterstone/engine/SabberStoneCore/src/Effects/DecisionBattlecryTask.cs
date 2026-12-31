@@ -23,7 +23,10 @@ namespace SabberStoneCore.Tasks.SimpleTasks
             {
                 Recipe.Process(game, controller, source, target, stack);
                 while (game.Resolution.HasSuspendedEffect)
-                    game.Resolution.ResumeEffect(game, controller.Choice.Choices.Choose(game.Random));
+                {
+                    var owner = game.ControllerById(game.Resolution.SuspendedEffect.ControllerId);
+                    game.Resolution.ResumeEffect(game, owner.Choice.Choices.Choose(game.Random));
+                }
                 game.ProcessTasks();
                 return TaskState.COMPLETE;
             }

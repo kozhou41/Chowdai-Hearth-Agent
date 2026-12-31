@@ -5,7 +5,11 @@ using SabberStoneCore.Model;
 internal static class OfflinePoolFixtures
 {
     internal static void Check(bool value, string message) => Core2026Proof.Check(value, "offline pools: " + message);
-    internal static XDocument Catalog() => XDocument.Load("engine/SabberStoneCore/resources/Data/OfflinePoolCatalog.xml");
+    internal static XDocument Catalog()
+    {
+        const string catalog = "engine/SabberStoneCore/resources/Data/OfflinePoolCatalog.xml";
+        return XDocument.Load(File.Exists(catalog) ? catalog : Path.Combine("fasterstone", catalog));
+    }
     internal static XDocument FixtureCatalog(IEnumerable<string> required)
     {
         var xml = Catalog();

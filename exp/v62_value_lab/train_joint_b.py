@@ -160,10 +160,8 @@ def parse_args(argv=None):
     return a
 
 
-def main(argv=None, *, value_only=False):
+def main(argv=None):
     a = parse_args(argv)
-    if value_only and not a.val_policy_pt:
-        raise ValueError("Experiment A requires the same external validation as B")
     if a.out_dir.exists():
         raise FileExistsError(f"Refusing to overwrite {a.out_dir}")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -212,8 +210,6 @@ def main(argv=None, *, value_only=False):
              for key, ix in (("train", train), ("holdout", val))}
     assert not set(split["train"]["seeds"]) & set(split["holdout"]["seeds"])
     set_scope(model)
-    if value_only:
-        model.policy_head.requires_grad_(False)
     original = {n: p.detach().cpu().clone() for n, p in model.named_parameters()}
     device = torch.device(a.device)
     model.to(device)
@@ -273,18 +269,12 @@ def main(argv=None, *, value_only=False):
                 model_mode="eval_with_gradients", deterministic=True, torch_version=str(torch.__version__),
                 policy_loss="abs(delta)-normalized logistic", value_loss="unweighted mean endpoint soft BCE",
                 eu_definition="greedy pair vs uniform choice, percentage points; score ties pick A")
-    if value_only:
-        meta.update(policy_weight=0., policy_loss="disabled", experiment="A",
-                    frozen_prefixes=[*FROZEN, "policy_head."], deployment_policy_ckpt=str(a.init_ckpt),
-                    policy_metrics="diagnostic only; not the deployed R1 policy")
     a.out_dir.mkdir(parents=True, exist_ok=False)
     history = []
 
     def record(epoch):
-        changes = parameter_changes(model, original)
-        if value_only and changes["policy_head"]["changed"]:
-            raise AssertionError("Frozen policy head changed")
-        row = dict(epoch=epoch, train=evaluate(train), holdout=evaluate(val), parameter_changes=changes)
+        row = dict(epoch=epoch, train=evaluate(train), holdout=evaluate(val),
+                   parameter_changes=parameter_changes(model, original))
         history.append(row)
         print(json.dumps(row, allow_nan=False), flush=True)
         with (a.out_dir / "metrics.jsonl").open("a", encoding="utf-8") as stream:
@@ -298,10 +288,9 @@ def main(argv=None, *, value_only=False):
         for ix in batches(data["steps"], BATCH_SIZE, order=order):
             opt.zero_grad(set_to_none=True)
             pa, pb = targets(ix)
-            if not value_only:
-                # Accumulate the exact 1:1 joint gradient without retaining three backbones.
-                terms, weights = rank_terms(policy_diff(ix), pa, pb)
-                (terms.sum() / weights.sum().clamp_min(1e-12)).backward()
+            # Accumulate the exact 1:1 joint gradient without retaining three backbones.
+            terms, weights = rank_terms(policy_diff(ix), pa, pb)
+            (terms.sum() / weights.sum().clamp_min(1e-12)).backward()
             for key, target in (("steps_a", pa), ("steps_b", pb)):
                 (F.binary_cross_entropy_with_logits(endpoint(key, ix), target) / 2).backward()
             torch.nn.utils.clip_grad_norm_(params, CLIP, error_if_nonfinite=True)
@@ -314,9 +303,8 @@ def main(argv=None, *, value_only=False):
                    min_valid_worlds=int(data["n_worlds"].min()), max_valid_worlds=int(data["n_worlds"].max()),
                    epochs=history)
     tokenizer_path = json.dumps(dict(merges=list(tok.ranks), cards=tok.card_tokens))
-    meta_key = "value_a_meta" if value_only else "joint_b_meta"
     torch.save(dict(version=cfg.version, config=asdict(cfg), model=model.state_dict(),
-                    tokenizer_path=tokenizer_path, **{meta_key: dict(meta, epoch=EPOCHS)}), a.out_dir / "final.pt")
+                    tokenizer_path=tokenizer_path, joint_b_meta=dict(meta, epoch=EPOCHS)), a.out_dir / "final.pt")
     write_json(a.out_dir / "summary.json", summary)
     return summary
 

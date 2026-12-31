@@ -51,6 +51,10 @@ namespace SabberStoneCore.CardSets.Client
 
             StandardCardAttribute.Apply(RegisterStandard);
 
+            // Past reprints share the scoped Dream behaviours, not Standard admission.
+            Register(66868, "CS3_033", Sets.YseraTheDreamer.Configure);
+            Register(113184, "LEG_CS3_033", Sets.YseraTheDreamer.Configure);
+
             // Components retain their data and legacy dynamic-card composition, not empty replacement powers.
             foreach (var component in BuildABeast.Components) Register(component.Key, component.Value);
         }

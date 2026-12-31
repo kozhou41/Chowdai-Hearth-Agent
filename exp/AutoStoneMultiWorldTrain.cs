@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
@@ -16,12 +17,26 @@ internal static partial class TurnValueExperiment
     private sealed record MultiWorldEndpoint(Game Game, AutoMatchTrace Trace, string Hash, int Step,
         Game BeforeEnd, OwnDeckLedger BeforeDeck, AutoEventLog BeforeOwnLog, AutoEventLog BeforeOppLog);
     private sealed record MultiWorldOutcome(double? OwnWin, int? Winner, int? Turns, int? Steps,
-        string OppHiddenHash, string OwnDeckHash, string OwnDeckMultisetHash, string Error);
+        string OppHiddenHash, string OwnDeckHash, string OwnDeckMultisetHash, string Error)
+    {
+        [JsonIgnore] public AutoState HindsightState2 { get; init; }
+        [JsonIgnore] public AutoEvent[] HindsightEvents2 { get; init; }
+        [JsonIgnore] public AutoState HindsightState3 { get; init; }
+        [JsonIgnore] public AutoEvent[] HindsightEvents3 { get; init; }
+    }
     private sealed record MultiWorldReplicate(int W, int WorldSeed, string ContPolicy, bool ExecSwapped,
         double? OwnWinA, double? OwnWinB, int? WinnerA, int? WinnerB, int? TurnsA, int? TurnsB,
         int? StepsA, int? StepsB, string OppHiddenHashA, string OppHiddenHashB,
         string OwnDeckHashA, string OwnDeckHashB, string OwnDeckMultisetHashA, string OwnDeckMultisetHashB,
-        string ErrorA, string ErrorB, bool AaMismatch);
+        string ErrorA, string ErrorB, bool AaMismatch)
+    {
+        [JsonIgnore] public MultiWorldOutcome OutcomeA { get; init; }
+        [JsonIgnore] public MultiWorldOutcome OutcomeB { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? HindsightV2A { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? HindsightV2B { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? HindsightV3A { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? HindsightV3B { get; init; }
+    }
 
     private static string MultiWorldHash(object value) =>
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)).AsSpan(0, 16));
@@ -124,7 +139,7 @@ internal static partial class TurnValueExperiment
 
     private static MultiWorldOutcome MultiWorldContinue(MultiWorldEndpoint endpoint, MultiWorldCase item,
         ImportedDeck primary, ImportedDeck opponent, AutoRun run, CfPolicies pure, int worldSeed, string prior,
-        bool isolateEndpoint = false)
+        bool isolateEndpoint = false, bool captureHindsight = false)
     {
         int seat = item.Seat;
         string oppHash = null, ownHash = null, ownMultisetHash = null;
@@ -176,12 +191,36 @@ internal static partial class TurnValueExperiment
             ownHash = MultiWorldHash(ownDeckIds);
             ownMultisetHash = MultiWorldHash(ownDeckIds.OrderBy(id => id, StringComparer.Ordinal).ToArray());
             var learner = pure.Create(worldSeed, seat, primary, trace, learner: true);
+            int ownEotsAfterBranch = 0;
+            AutoState hs2 = null, hs3 = null;
+            AutoEvent[] he2 = null, he3 = null;
+            void CaptureHindsight(Game g, AutoMatchTrace history, List<PlayerTask> legal, PlayerTask task)
+            {
+                if (!captureHindsight || legal.Count == 0 || legal[0].Controller.PlayerId != seat ||
+                    task.PlayerTaskType != PlayerTaskType.END_TURN) return;
+                ownEotsAfterBranch++;
+                if (ownEotsAfterBranch == 2 && g.State != State.COMPLETE)
+                {
+                    hs2 = MultiWorldState(g, history, seat);
+                    he2 = history.Log(seat).Recent();
+                }
+                else if (ownEotsAfterBranch == 3 && g.State != State.COMPLETE)
+                {
+                    hs3 = MultiWorldState(g, history, seat);
+                    he3 = history.Log(seat).Recent();
+                }
+            }
             int steps = PlayCfGame(game, trace, worldSeed, seat, primary, opponent, run.Meta, run.Brain, pure,
-                endpoint.Step, (g, legal, _) => learner.Choose(g, legal, recordPolicy: false), otherRecordPolicy: false);
+                endpoint.Step, (g, legal, _) => learner.Choose(g, legal, recordPolicy: false), otherRecordPolicy: false,
+                onAfterApply: CaptureHindsight);
             if (game.State != State.COMPLETE) throw new InvalidOperationException("Incomplete multiworld continuation.");
             int winner = Winner(game);
             return new(winner == 0 ? .5 : winner == seat ? 1 : 0, winner, game.Turn,
-                endpoint.Step + steps, oppHash, ownHash, ownMultisetHash, null);
+                endpoint.Step + steps, oppHash, ownHash, ownMultisetHash, null)
+            {
+                HindsightState2 = hs2, HindsightEvents2 = he2,
+                HindsightState3 = hs3, HindsightEvents3 = he3
+            };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -528,6 +567,7 @@ internal static partial class TurnValueExperiment
         string pairPolicy = options.GetValueOrDefault("pair_policy", "mixed");
         bool captureDiv = SrbFlag(options, "capture_div", pairPolicy == "dual");
         bool aa = SrbFlag(options, "aa_check", false);
+        bool hindsightEval = SrbFlag(options, "hindsight_eval", false);
         int reps = V7Int(options, "replicates", 16), k = V7Int(options, "rollout_k", 16);
         int roots = V7Int(options, "roots_per_game", 3), minTurn = V7Int(options, "min_turn", 2);
         int gap = V7Int(options, "min_turn_gap", 2), maxPairs = V7Int(options, "max_pairs", 0);
@@ -721,15 +761,21 @@ internal static partial class TurnValueExperiment
                                         int worldSeed = Salt(seed, Salt(seat, turn, 0), w + 1);
                                         bool swapped = (w & 1) != 0;
                                         MultiWorldOutcome Continue(MultiWorldEndpoint ep) => MultiWorldContinue(ep, item,
-                                            ownDeck, oppDeck, run, continuation, worldSeed, prior, isolateEndpoint: batch != null);
+                                            ownDeck, oppDeck, run, continuation, worldSeed, prior, isolateEndpoint: batch != null, captureHindsight: hindsightEval);
                                         var x = Continue(swapped ? epB : epA);
                                         var y = Continue(swapped ? epA : epB);
                                         var (ra, rb) = swapped ? (y, x) : (x, y);
                                         Interlocked.Add(ref errors, (ra.Error != null ? 1 : 0) + (rb.Error != null ? 1 : 0));
-                                        return new(w, worldSeed, "r1_pure", swapped, ra.OwnWin, rb.OwnWin,
+                                        return new MultiWorldReplicate(w, worldSeed, "r1_pure", swapped, ra.OwnWin, rb.OwnWin,
                                             ra.Winner, rb.Winner, ra.Turns, rb.Turns, ra.Steps, rb.Steps,
                                             ra.OppHiddenHash, rb.OppHiddenHash, ra.OwnDeckHash, rb.OwnDeckHash,
-                                            ra.OwnDeckMultisetHash, rb.OwnDeckMultisetHash, ra.Error, rb.Error, aa && ra != rb);
+                                            ra.OwnDeckMultisetHash, rb.OwnDeckMultisetHash, ra.Error, rb.Error, aa && ra with { HindsightState2 = null, HindsightState3 = null, HindsightEvents2 = null, HindsightEvents3 = null }
+                                                != rb with { HindsightState2 = null, HindsightState3 = null, HindsightEvents2 = null, HindsightEvents3 = null })
+                                        {
+                                            OutcomeA = ra, OutcomeB = rb,
+                                            HindsightV2A = hindsightEval ? ra.OwnWin : null, HindsightV2B = hindsightEval ? rb.OwnWin : null,
+                                            HindsightV3A = hindsightEval ? ra.OwnWin : null, HindsightV3B = hindsightEval ? rb.OwnWin : null
+                                        };
                                     }
                                     MultiWorldReplicate[] worlds;
                                     bool mismatch = false;
@@ -755,6 +801,57 @@ internal static partial class TurnValueExperiment
                                         if (mismatch) Interlocked.Increment(ref aaMismatches);
                                     }
                                     var valid = worlds.Where(w => w.ErrorA == null && w.ErrorB == null).ToArray();
+                                    bool haveFiniteHindsight = false;
+                                    if (hindsightEval && valid.Length > 0)
+                                    {
+                                        var pending = new List<(int World, bool ArmA, int Horizon, AutoState State, AutoEvent[] Events)>();
+                                        foreach (var world in valid)
+                                        {
+                                            if (world.OutcomeA?.HindsightState2 != null)
+                                                pending.Add((world.W, true, 2, world.OutcomeA.HindsightState2, world.OutcomeA.HindsightEvents2));
+                                            if (world.OutcomeB?.HindsightState2 != null)
+                                                pending.Add((world.W, false, 2, world.OutcomeB.HindsightState2, world.OutcomeB.HindsightEvents2));
+                                            if (world.OutcomeA?.HindsightState3 != null)
+                                                pending.Add((world.W, true, 3, world.OutcomeA.HindsightState3, world.OutcomeA.HindsightEvents3));
+                                            if (world.OutcomeB?.HindsightState3 != null)
+                                                pending.Add((world.W, false, 3, world.OutcomeB.HindsightState3, world.OutcomeB.HindsightEvents3));
+                                        }
+                                        if (pending.Count > 0)
+                                        {
+                                            var logits = model.EvaluateValues(pending.Select(p => p.State).ToArray(),
+                                                pending.Select(p => p.Events).ToArray());
+                                            foreach (var item2 in pending.Select((p, i) => (p, i)))
+                                            {
+                                                var world = worlds[item2.p.World];
+                                                if (!float.IsFinite(logits[item2.i]))
+                                                {
+                                                    world = item2.p.Horizon == 2
+                                                        ? (item2.p.ArmA ? world with { HindsightV2A = null } : world with { HindsightV2B = null })
+                                                        : (item2.p.ArmA ? world with { HindsightV3A = null } : world with { HindsightV3B = null });
+                                                    worlds[item2.p.World] = world;
+                                                    continue;
+                                                }
+                                                double probability = 1.0 / (1.0 + Math.Exp(-logits[item2.i]));
+                                                world = item2.p.Horizon == 2
+                                                    ? (item2.p.ArmA ? world with { HindsightV2A = probability } : world with { HindsightV2B = probability })
+                                                    : (item2.p.ArmA ? world with { HindsightV3A = probability } : world with { HindsightV3B = probability });
+                                                worlds[item2.p.World] = world;
+                                            }
+                                        }
+                                        valid = worlds.Where(w => w.ErrorA == null && w.ErrorB == null).ToArray();
+                                        haveFiniteHindsight = valid.Any(w => w.HindsightV2A is double v2a && double.IsFinite(v2a) ||
+                                            w.HindsightV2B is double v2b && double.IsFinite(v2b) ||
+                                            w.HindsightV3A is double v3a && double.IsFinite(v3a) ||
+                                            w.HindsightV3B is double v3b && double.IsFinite(v3b));
+                                        bool hadMismatch = mismatch;
+                                        if (aa)
+                                            for (int wi = 0; wi < worlds.Length; wi++)
+                                                if (worlds[wi].HindsightV2A != worlds[wi].HindsightV2B ||
+                                                    worlds[wi].HindsightV3A != worlds[wi].HindsightV3B)
+                                                    worlds[wi] = worlds[wi] with { AaMismatch = true };
+                                        mismatch = worlds.Any(w => w.AaMismatch);
+                                        if (!hadMismatch && mismatch) Interlocked.Increment(ref aaMismatches);
+                                    }
                                     if (valid.Length == 0) Interlocked.Increment(ref noValidWorlds);
                                     else
                                     {
@@ -775,16 +872,38 @@ internal static partial class TurnValueExperiment
                                         {
                                             if (!Full())
                                             {
-                                                if (captureDiv)
+                                                if (captureDiv || hindsightEval)
                                                 {
                                                     var json = JsonSerializer.SerializeToNode(row).AsObject();
-                                                    json["DivValid"] = div != null;
-                                                    if (div != null)
-                                                        foreach (var field in JsonSerializer.SerializeToNode(div).AsObject())
-                                                            json[field.Key] = field.Value?.DeepClone();
+                                                    if (hindsightEval && haveFiniteHindsight)
+                                                    {
+                                                        double Mean(IEnumerable<double?> values) => values.Where(v => v.HasValue && double.IsFinite(v.Value)).Select(v => v.Value).DefaultIfEmpty(double.NaN).Average();
+                                                        double meanH2A = Mean(valid.Select(w => w.HindsightV2A));
+                                                        double meanH2B = Mean(valid.Select(w => w.HindsightV2B));
+                                                        double meanH3A = Mean(valid.Select(w => w.HindsightV3A));
+                                                        double meanH3B = Mean(valid.Select(w => w.HindsightV3B));
+                                                        if (double.IsFinite(meanH2A) && double.IsFinite(meanH2B))
+                                                        {
+                                                            json["MeanHindsight2A"] = meanH2A;
+                                                            json["MeanHindsight2B"] = meanH2B;
+                                                            json["DeltaHindsight2"] = meanH2A - meanH2B;
+                                                        }
+                                                        if (double.IsFinite(meanH3A) && double.IsFinite(meanH3B))
+                                                        {
+                                                            json["MeanHindsight3A"] = meanH3A;
+                                                            json["MeanHindsight3B"] = meanH3B;
+                                                            json["DeltaHindsight3"] = meanH3A - meanH3B;
+                                                        }
+                                                    }
+                                                    if (captureDiv)
+                                                    {
+                                                        json["DivValid"] = div != null;
+                                                        if (div != null)
+                                                            foreach (var field in JsonSerializer.SerializeToNode(div).AsObject())
+                                                                json[field.Key] = field.Value?.DeepClone();
+                                                    }
                                                     output.WriteLine(json.ToJsonString());
                                                 }
-                                                else output.WriteLine(JsonSerializer.Serialize(row));
                                                 semanticMatchSteps += semanticSteps;
                                                 if (semanticSteps > 0) semanticMatchPairs++;
                                                 if (replanned) replanPairs++;

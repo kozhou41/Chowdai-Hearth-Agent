@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from client.power_log_parser import PowerLogTracker
@@ -476,6 +477,74 @@ class LiveHistoryTests(unittest.TestCase):
         self.assertEqual(["JAIL_850e2", "JAIL_850e"], fire_fly["enchantments"])
         self.assertEqual(1, fire_fly["dormant"])
         self.assertEqual(1, fire_fly["dormantTurns"])
+
+    def test_dormant_crow_awakens_with_condition_still_attached(self):
+        self.entity(80, "EDR_840t1", 2, "PLAY", "MINION", ATK=3, HEALTH=3, DORMANT=1)
+        self.entity(81, "EDR_840t1e1", 2, "PLAY", "ENCHANTMENT", ATTACHED=80,
+                    DORMANT_AWAKEN_CONDITION_ENCHANT=1, SCORE_VALUE_1=1)
+        crow = self.tracker.build_advise_request()["enemyBoard"][0]
+        self.assertEqual((1, 1), (crow["dormant"], crow["dormantTurns"]))
+        self.power("TAG_CHANGE Entity=81 tag=SCORE_VALUE_2 value=1",
+                   "TAG_CHANGE Entity=80 tag=DORMANT value=0")
+        crow = self.tracker.build_advise_request()["enemyBoard"][0]
+        self.assertEqual((0, 0), (crow["dormant"], crow["dormantTurns"]))
+
+    def test_dormant_countdown_invalidates_both_board_signatures(self):
+        self.tracker.local_player_id = 1
+        self.begin_turn(5, 1)
+        for pid, side, card, enchant, turns, condition, total, elapsed in (
+            (1, "ownBoard", "EDR_840t", "EDR_840t1e", 2,
+             "DORMANT_AWAKEN_CONDITION_ENCHANT", "SCORE_VALUE_1", "SCORE_VALUE_2"),
+            (2, "enemyBoard", "EDR_840t2", "EDR_840t2e1", 3, "1512", "451", "452"),
+        ):
+            with self.subTest(card=card):
+                mid = 80 + pid * 2
+                self.entity(mid, card, pid, "PLAY", "MINION", ZONE_POSITION=1,
+                            ATK=2, HEALTH=2, DORMANT=1)
+                self.entity(mid + 1, enchant, pid, "PLAY", "ENCHANTMENT", ATTACHED=mid,
+                            **{condition: 1, total: turns})
+                snapshot = self.tracker.build_advise_request()
+                minion = snapshot[side][0]
+                self.assertEqual(turns, minion["dormantTurns"])
+                # The DTO can also project the timer into dormant. Isolate the timer field.
+                with patch.object(self.tracker, "build_advise_request", return_value=snapshot):
+                    before = self.tracker.state_signature()
+                    minion["dormantTurns"] -= 1
+                    self.assertNotEqual(before, self.tracker.state_signature())
+                self.tracker.dirty = False
+                self.power(f"TAG_CHANGE Entity={mid + 1} tag={elapsed} value=1")
+                self.assertTrue(self.tracker.dirty)
+                self.assertNotEqual(before, self.tracker.state_signature())
+                self.assertEqual(turns - 1, self.tracker.build_advise_request()[side][0]["dormantTurns"])
+                self.power(f"TAG_CHANGE Entity={mid + 1} tag={elapsed} value={turns}",
+                           f"TAG_CHANGE Entity={mid} tag=DORMANT value=0")
+                awake = self.tracker.build_advise_request()[side][0]
+                self.assertEqual((0, 0), (awake["dormant"], awake["dormantTurns"]))
+
+    def test_dormant_timer_tag_changes_mark_state_dirty(self):
+        self.entity(81, "EDR_840t1e", 1, "PLAY", "ENCHANTMENT", ATTACHED=80)
+        for tag in ("SCORE_VALUE_1", "SCORE_VALUE_2", "451", "452",
+                    "DORMANT_AWAKEN_CONDITION_ENCHANT", "1512"):
+            with self.subTest(tag=tag):
+                self.tracker.dirty = False
+                self.power(f"TAG_CHANGE Entity=81 tag={tag} value=1")
+                self.assertTrue(self.tracker.dirty)
+
+    def test_legacy_dormant_timer_fallback_and_completed_score(self):
+        self.entity(80, "CS2_182", 2, "PLAY", "MINION", HEALTH=5, DORMANT=1)
+        self.entity(81, "JAIL_997e3", 2, "PLAY", "ENCHANTMENT", ATTACHED=80,
+                    TAG_SCRIPT_DATA_NUM_1=2)
+        self.assertEqual(2, self.tracker.build_advise_request()["enemyBoard"][0]["dormantTurns"])
+        self.power("TAG_CHANGE Entity=81 tag=SCORE_VALUE_1 value=2",
+                   "TAG_CHANGE Entity=81 tag=SCORE_VALUE_2 value=3")
+        self.assertEqual(0, self.tracker.build_advise_request()["enemyBoard"][0]["dormantTurns"])
+
+    def test_untimed_dormant_condition_does_not_imply_one_turn(self):
+        self.entity(80, "EDR_469", 2, "PLAY", "MINION", HEALTH=3, DORMANT=1)
+        self.entity(81, "EDR_469e", 2, "PLAY", "ENCHANTMENT", ATTACHED=80,
+                    DORMANT_AWAKEN_CONDITION_ENCHANT=1)
+        minion = self.tracker.build_advise_request()["enemyBoard"][0]
+        self.assertEqual((1, 0), (minion["dormant"], minion["dormantTurns"]))
 
     def test_slime_em_tracks_captured_minions_and_excludes_deathrattle_or_dormant(self):
         self.tracker.local_player_id = 1

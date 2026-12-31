@@ -18,6 +18,7 @@ using System.Linq;
 using System.Text;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Loader;
+using SabberStoneCore.CardSets.Client.Sets;
 using static SabberStoneCore.Model.Cards;
 
 namespace SabberStoneCore.Model
@@ -339,7 +340,8 @@ namespace SabberStoneCore.Model
 		/// <returns></returns>
 		public static Card FromId(string cardId)
 		{
-			return Data.Cards[cardId];
+			if (Data.Cards.TryGetValue(cardId, out var printed)) return printed;
+			return LivePastMinionCatalog.ById(cardId) ?? Data.Cards[cardId];
 		}
 
 		/// <summary>
@@ -373,7 +375,7 @@ namespace SabberStoneCore.Model
 				foreach (var card in Data.Cards.Values) if (!index.ContainsKey(card.AssetId)) index.Add(card.AssetId, card);
 				_assetIndexCount = Data.Cards.Count; _assetIndex = index;
 			}
-			return index.TryGetValue(assetId, out var found) ? found : null;
+			return index.TryGetValue(assetId, out var found) ? found : LivePastMinionCatalog.ByAsset(assetId);
 		}
 		private static volatile Dictionary<int, Card> _assetIndex;
 		private static int _assetIndexCount;

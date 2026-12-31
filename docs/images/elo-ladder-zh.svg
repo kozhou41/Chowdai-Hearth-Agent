@@ -1,82 +1,123 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
-  <title id="title">HearthPilot Elo 天梯</title>
-  <desc id="desc">相对 GoldenPilot 的 Elo 提升：GoldenPilot 0，v5 +44，v6 +127，v6.2.3 R1 +156，v6.2.3 VP3 +166，S4 +175，S5 +197，v7 (S8) +213。约 95% 置信区间：v6 112 至 143，S5 179 至 215，v7 195 至 231。绿虚线表示根据 v7 起 106 局洁净实战估算的传说分段对手平均强度：+182 Elo（95% 置信区间 +115 至 +248），扣除实机折损后约为 +155 至 +170 Elo。</desc>
-  <rect width="1200" height="620" fill="#141619"/>
-
-  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, Segoe UI, Arial, sans-serif">
-    <g>
-      <text x="60" y="87" fill="#F3F5F7" font-size="43" font-weight="700">HearthPilot Elo 天梯</text>
-      <text x="62" y="117" fill="#ADB4BD" font-size="18">相对 GoldenPilot 的 Elo 提升</text>
-      <text x="1029" y="85" text-anchor="end" fill="#F1C777" font-size="30" font-weight="700">+85.7 Elo</text>
-      <text x="1140" y="85" text-anchor="end" fill="#C1C7CE" font-size="17">v7 vs v6</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="758" viewBox="0 0 1200 758" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">HearthPilot / Elo 天梯</title>
+  <desc id="desc">GoldenPilot 0, v5 +44, v6 +127, v6.2.3 R1 +156, v6.2.3 VP3 +166, S4 +175, S5 +197, v7 (S8) +213, B24 +274, v7.1 +293. 95% 置信区间：v6 112–143，S5 179–215，v7 195–231，v7.1 270–316。B24 对 v6 独立直测。传说天梯对手平均约 +182 Elo，修正后约 +155 至 +170。</desc>
+  <defs>
+    <linearGradient id="grid">
+      <stop stop-color="#34393e"/><stop offset=".55" stop-color="#20252a"/><stop offset="1" stop-color="#1b2025"/>
+    </linearGradient>
+    <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".10"/><stop offset="1" stop-color="#fff" stop-opacity=".01"/>
+    </linearGradient>
+    <circle id="node" r="3.2" fill="#fff" stroke="#000" stroke-width="1.4" paint-order="stroke"/>
+    <path id="diamond" d="M0 -8 8 0 0 8 -8 0Z" stroke="#e3edf6" stroke-width="2" fill="#000"/>
+  </defs>
+  <rect width="1200" height="758" fill="#000"/>
+  <g font-family="Arial, Helvetica, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" fill="#fff">
+    <text x="46" y="61" font-size="36" font-weight="700">HearthPilot <tspan fill="#75818b" font-weight="400">/</tspan> Elo 天梯</text>
+    <text x="1154" y="54" text-anchor="end" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="19" fill="#c2cbd2"><tspan fill="#a7dcff">v7.1</tspan>　/　开发评测 612 局　/　<tspan fill="#a7dcff">满搜</tspan></text>
+    <path d="M46 82H1154M436 101V188M792 101V188" stroke="#394148"/>
+    <text x="46" y="148" font-size="66" font-weight="700">+293<tspan font-size="32"> Elo</tspan></text>
+    <g font-size="54" font-weight="600">
+      <text x="482" y="148">+79.7<tspan font-size="26"> Elo</tspan></text>
+      <text x="838" y="148">−40.5%</text>
+    </g>
+    <g fill="#c2cbd2" font-size="19">
+      <text x="46" y="188">相对 GoldenPilot 的累计 Elo</text>
+      <text x="482" y="188">v7.1 vs v7</text>
+      <text x="838" y="188">参数量 · 8 网 → 3 网</text>
     </g>
 
-    <!-- Plot scale: y = 483 - 1.3 * Elo; versions are spaced 136 units apart. -->
-    <g fill="none" stroke="#282C31" stroke-width="1">
-      <path d="M95 158H1140 M95 223H1140 M95 288H1140 M95 353H1140 M95 418H1140"/>
-      <path d="M95 483H1140" stroke="#373C43"/>
-    </g>
+    <g transform="translate(0 34)">
+      <!-- x = 118 + 112i; y = 548 - Elo. Minor ticks every 50 Elo. -->
+      <path d="M82 248H1154M82 348H1154M82 448H1154" stroke="url(#grid)"/>
+      <path d="M82 298h9M82 398h9M82 498h9" stroke="#68717a"/>
+      <g text-anchor="end" font-size="17" fill="#9faab4">
+        <text x="70" y="254">300</text><text x="70" y="354">200</text>
+        <text x="70" y="454">100</text><text x="70" y="554">0</text>
+      </g>
 
-    <g fill="#6FD4A8">
-      <!-- Keep the +166 value legible where the reference line crosses it. -->
-      <clipPath id="legend-line">
-        <path d="M95 244H650V249H95Z M699 244H1140V249H699Z"/>
-      </clipPath>
-      <path d="M95 246.4H1140" stroke="#6FD4A8" stroke-width="1.5" stroke-dasharray="6 5" stroke-opacity="0.82" clip-path="url(#legend-line)"/>
-      <path d="M104 333.5V160.6 M100 333.5H108 M100 160.6H108" stroke="#6FD4A8" stroke-width="1.4" stroke-opacity="0.55"/>
-      <circle cx="104" cy="246.4" r="3.5" fill="#6FD4A8"/>
-      <text x="116" y="236" text-anchor="start" fill="#6FD4A8" font-size="14" font-weight="600">传说天梯实测对照 ≈ +182 Elo（95% CI +115~+248，N=106）</text>
-    </g>
+      <path d="M118 548 230 504 342 421 454 392 566 382 678 373 790 351 902 335 1126 255V548Z" fill="url(#area)"/>
 
-    <g fill="#9CA4AF" font-size="14" text-anchor="end">
-      <text x="80" y="163">250</text>
-      <text x="80" y="228">200</text>
-      <text x="80" y="293">150</text>
-      <text x="80" y="358">100</text>
-      <text x="80" y="423">50</text>
-      <text x="80" y="488">0</text>
-    </g>
+      <!-- Live opponent benchmark and its 95% interval -->
+      <path d="M82 366H700M740 366H1154" stroke="#879bab" stroke-width="1.5" stroke-dasharray="6 7"/>
+      <path d="M96 300V433M89 300H103M89 433H103" stroke="#a4b8c6" stroke-width="2"/>
+      <circle cx="96" cy="366" r="4" fill="#c8dbe8"/>
+      <text x="120" y="286" font-size="21" font-weight="600" fill="#dce7ef">传说天梯对手均值 ≈ +182 Elo</text>
+      <text x="120" y="315" font-size="18" fill="#afbeca">106 局洁净对局 · 95% CI +115 至 +248</text>
 
-    <g fill="none" stroke="#9098A3" stroke-width="1.25" stroke-linecap="round">
-      <path d="M402 297.1V337.4 M397 297.1H407 M397 337.4H407"/>
-      <path d="M946 203.5V250.3 M941 203.5H951 M941 250.3H951"/>
-      <path d="M1082 182.7V229.5 M1077 182.7H1087 M1077 229.5H1087"/>
-    </g>
+      <!-- The separate K80 check is not a step on the release line. -->
+      <g fill="none" stroke="#c5d1da" stroke-opacity=".55" stroke-width="1.25">
+        <circle cx="230" cy="504" r="5.2"/>
+        <circle cx="342" cy="421" r="8.4"/>
+        <circle cx="454" cy="392" r="10.1"/>
+        <circle cx="566" cy="382" r="10.1"/>
+        <circle cx="678" cy="373" r="19.4"/>
+        <circle cx="790" cy="351" r="18.6"/>
+        <circle cx="902" cy="335" r="19.8"/>
+        <circle cx="1014" cy="274" r="16.1"/>
+      </g>
+      <path d="M118 548 230 504 342 421 454 392 566 382 678 373 790 351 902 335 1126 255" fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>
+      <g stroke="#dae2e8" stroke-width="2" fill="none">
+        <path d="M342 405V436M334 405h16M334 436h16"/>
+        <path d="M790 333V369M782 333h16M782 369h16"/>
+        <path d="M902 317V353M894 317h16M894 353h16"/>
+        <path d="M1126 232V278M1118 232h16M1118 278h16" stroke="#99d9ff"/>
+      </g>
+      <use href="#node" x="118" y="548"/><use href="#node" x="230" y="504"/>
+      <use href="#node" x="342" y="421"/><use href="#node" x="454" y="392"/>
+      <use href="#node" x="566" y="382"/><use href="#node" x="678" y="373"/>
+      <use href="#node" x="790" y="351"/><use href="#node" x="902" y="335"/>
+      <use href="#diamond" x="1014" y="274"/>
+      <path d="M1014 256V247" stroke="#afbcc7" stroke-width="1.5"/>
+      <g transform="translate(1126 255)" stroke="#9bdcff" fill="none">
+        <circle r="16.1" stroke-width="1.6"/><circle r="7" fill="#000" stroke-width="2"/>
+        <circle r="3.5" fill="#bceaff" stroke="none"/>
+      </g>
+      <g text-anchor="middle" font-size="23" font-weight="700">
+        <text x="118" y="522">0</text><text x="230" y="478">+44</text>
+        <text x="342" y="468">+127</text><text x="454" y="433">+156</text>
+        <text x="566" y="423">+166</text><text x="678" y="414">+175</text>
+        <text x="790" y="295">+197</text><text x="902" y="279">+213</text>
+        <text x="1014" y="238">+274</text><text x="1126" y="199" fill="#a6e0ff" font-size="26">+293</text>
+      </g>
+      <g text-anchor="middle" font-size="16" fill="#b4c0ca">
+        <text x="342" y="490">112–143</text><text x="790" y="317">179–215</text>
+        <text x="902" y="301">195–231</text><text x="1126" y="221" fill="#aed7ee">270–316</text>
+      </g>
 
-    <polyline points="130,483 266,425.8 402,317.9 538,280.2 674,267.2 810,255.5 946,226.9 1082,206.1" fill="none" stroke="#A1CCF3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <g fill="#A1CCF3">
-      <circle cx="130" cy="483" r="4"/>
-      <circle cx="266" cy="425.8" r="4"/>
-      <circle cx="402" cy="317.9" r="4"/>
-      <circle cx="538" cy="280.2" r="4"/>
-      <circle cx="674" cy="267.2" r="4"/>
-      <circle cx="810" cy="255.5" r="4"/>
-      <circle cx="946" cy="226.9" r="4"/>
-      <circle cx="1082" cy="206.1" r="5" fill="#F1C777"/>
+      <!-- Version, total parameters and model count -->
+      <path d="M82 548H109M127 548H1154M118 556v3M230 548v8M342 548v8M454 548v8M566 548v8M678 548v8M790 548v8M902 548v8M1014 548v8M1126 548v8" stroke="#57616a"/>
+      <g text-anchor="middle">
+        <g font-size="18" font-weight="700">
+          <text x="118" y="586">GoldenPilot</text><text x="230" y="586">v5</text>
+          <text x="342" y="586">v6</text><text x="454" y="586">v6.2.3 R1</text>
+          <text x="566" y="586">v6.2.3 VP3</text><text x="678" y="586">S4</text>
+          <text x="790" y="586">S5</text><text x="902" y="586">v7 (S8)</text>
+          <text x="1014" y="586">B24</text><text x="1126" y="586" fill="#a6e0ff">v7.1</text>
+        </g>
+        <g font-size="16" fill="#bec8d0">
+          <text x="118" y="614">0M · 规则</text>
+          <text x="230" y="614">0.9M · 3网</text>
+          <text x="342" y="614">13.6M · 1网</text>
+          <text x="454" y="614">26.1M · 1网</text>
+          <text x="566" y="614">26.1M · 1网</text>
+          <text x="678" y="614">165.1M · 6网</text>
+          <text x="790" y="614">147.2M · 6网</text>
+          <text x="902" y="614">171.9M · 8网</text>
+          <text x="1014" y="614">102.4M · 3网</text>
+          <text x="1126" y="614">102.4M · 3网</text>
+        </g>
+      </g>
+      <path d="M46 637H1154" stroke="#394148"/>
+      <g font-size="18" fill="#c5cfd7">
+        <use href="#diamond" x="55" y="664"/>
+        <text x="76" y="670">B24 轻量搜索 K80 直测 v6　/　14 套重合牌组胜率 70.0%　·　全部 52 套 76.9%</text>
+        <circle cx="55" cy="697" r="8" fill="none" stroke="#c5d1da" stroke-opacity=".7" stroke-width="1.25"/>
+        <text x="76" y="703">外环大小表示参数量</text>
+        <path d="M399 688v18M393 688h12M393 706h12" stroke="#dae2e8" stroke-width="2"/>
+        <text x="420" y="703">误差棒为 95% 置信区间</text>
+        <text x="1154" y="703" text-anchor="end">扣除实机折损后，传说对手约 +155 至 +170 Elo</text>
+      </g>
     </g>
-
-    <g fill="#F3F5F7" font-size="17" font-weight="600" text-anchor="middle">
-      <text x="130" y="466">0</text>
-      <text x="266" y="409">+44</text>
-      <text x="402" y="286">+127</text>
-      <text x="538" y="264">+156</text>
-      <text x="674" y="251">+166</text>
-      <text x="810" y="241">+175</text>
-      <text x="946" y="192">+197</text>
-      <text x="1099" y="211" fill="#F1C777" font-size="20" font-weight="700" text-anchor="start">+213</text>
-    </g>
-
-    <g fill="#ADB4BD" font-size="16" text-anchor="middle">
-      <text x="130" y="522">GoldenPilot</text>
-      <text x="266" y="522">v5</text>
-      <text x="402" y="522">v6</text>
-      <text x="538" y="522">v6.2.3 R1</text>
-      <text x="674" y="522">v6.2.3 VP3</text>
-      <text x="810" y="522">S4</text>
-      <text x="946" y="522">S5</text>
-      <text x="1082" y="522" fill="#F1C777" font-weight="600">v7 (S8)</text>
-    </g>
-
-    <text x="60" y="579" fill="#9CA4AF" font-size="14">基线：GoldenPilot（0 Elo）· 误差棒为 v6、S5 与 v7 的 95% 置信区间 · 绿虚线为 v7 起 106 局洁净实战的传说分段估算（扣实机折损约 +155~+170）。</text>
   </g>
 </svg>

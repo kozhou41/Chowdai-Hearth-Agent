@@ -260,7 +260,8 @@ public sealed class LethalJob : INodeJob
         return OrderedActions(state)
             .Where(a => !Attack(a) || a.Target == facts.Opponent.Hero.EntityId
                 || facts.Opponent.Board.Any(c => c.EntityId == a.Target && c.Taunt))
-            .OrderBy(a => Attack(a) && a.Target == facts.Opponent.Hero.EntityId ? 0 : Attack(a) ? 2 : 1)
+            .OrderBy(a => Attack(a) ? (a.Target == facts.Opponent.Hero.EntityId ? 0 : 3)
+                : a.Type == PlayerTaskType.END_TURN && IsFatiguePassPlausible(facts) ? 1 : 2)
             .ThenBy(a => Attack(a) && a.Target == facts.Opponent.Hero.EntityId ? -(long)Damage(a) : Attack(a) ? Damage(a) : 0)
             .ToArray();
     }
@@ -268,9 +269,13 @@ public sealed class LethalJob : INodeJob
     internal static BotAction[] OrderedActions(FairBotState state) => state.Actions.OrderBy(a => Priority(a, state.Facts))
         .ThenBy(a => a.ToString(), StringComparer.Ordinal).ToArray();
 
+    private static bool IsFatiguePassPlausible(FairFacts facts, int attack = 0) =>
+        facts.Opponent.DeckCount == 0 && (long)facts.Opponent.Hero.Health + facts.Opponent.Hero.Armor - attack
+            <= (long)Math.Max(0, facts.Opponent.Fatigue) + 1;
+
     private static int Priority(BotAction action, FairFacts facts)
     {
-        if (action.Type == PlayerTaskType.END_TURN) return 100;
+        if (action.Type == PlayerTaskType.END_TURN) return IsFatiguePassPlausible(facts) ? -3 : 100;
         if (action.Type == PlayerTaskType.CHOOSE) return -2;
         var source = facts.Own.Hand.Concat(facts.Own.Board).Concat(facts.Own.Locations)
             .FirstOrDefault(c => c.EntityId == action.Source);
@@ -278,6 +283,9 @@ public sealed class LethalJob : INodeJob
         if (source?.CardId == "CATA_582") return -1;
         bool attack = action.Type == PlayerTaskType.MINION_ATTACK || action.Type == PlayerTaskType.HERO_ATTACK;
         if (attack && action.Target == facts.Opponent.Hero.EntityId) return 0;
+        // Try Charge into fatigue before branching on unrelated plays or Taunt trades.
+        if (action.Type == PlayerTaskType.PLAY_CARD && source?.CardId != null && source.Attack > 0 &&
+            IsFatiguePassPlausible(facts, source.Attack) && Cards.FromId(source.CardId)?.Charge == true) return 0;
         if (facts.Opponent.Board.Any(c => c.EntityId == action.Target && c.Taunt)) return 1;
         if (attack) return 2;
         if (action.Type == PlayerTaskType.PLAY_CARD && source != null)
@@ -333,6 +341,7 @@ internal static class LethalBound
         int mana = own.Mana + own.Hand.Count(c => c.CardId == "GAME_005");
         var castable = own.Hand.Where(c => c.Cost <= mana).ToArray();
         long board = 0, damage = 0;
+        if (f.Opponent.DeckCount == 0) damage += (long)Math.Max(0, f.Opponent.Fatigue) + 1;
         foreach (var minion in own.Board)
         {
             if (minion.Frozen || minion.Exhausted || Tag(minion, GameTag.CANT_ATTACK) != 0) continue;

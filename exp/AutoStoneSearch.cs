@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using SabberStoneCore.Actions;
+using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -146,6 +147,16 @@ internal static partial class TurnValueExperiment
     internal sealed record AutoRerankSummary(int LegalCount, int PolicyTopIdx, int EvTopIdx, int ChosenIdx,
         bool PolicyTopInFinalists, double? PolicyTopEvProb, double EvTopEvProb, double ChosenEvProb);
 
+    internal sealed record AutoRerankCandidate(int RootIndex, BotAction[] Path, bool Random, double Probability,
+        float RootLogit, double QScore, int Visits, bool InFinalists, bool IsBaseline, bool IsChosen,
+        bool IsEvTop, bool IsPolicyTop, string EndpointKey);
+    internal sealed record AutoRerankDetail(int LegalCount, int PolicyTopIdx, int EvTopIdx, int ChosenIdx,
+        bool PolicyTopInFinalists, AutoRerankCandidate[] Finalists, AutoRerankCandidate[] AllCompleted,
+        AutoRerankCandidate Chosen, BotAction[] LegalRootActions)
+    {
+        internal (int Index, float Logit)[] Unvisited { get; init; } = [];
+    }
+
     private static (string Type, string Src, string Tgt) DescribeAutoRerankAction(PlayerTask task)
     {
         var (source, target) = AutoEntities(task, AutoActionType(task.PlayerTaskType));
@@ -203,7 +214,8 @@ internal static partial class TurnValueExperiment
             foreach (var power in own.HeroPowers) powers++;
             key.Append(powers).Append('|');
             foreach (var power in own.HeroPowers)
-                key.Append(power.Card.Id).Append('|').Append(power.Cost).Append('|').Append(power.IsExhausted).Append('|');
+                key.Append(power.Card.Id).Append('|').Append(power.Cost).Append('|').Append(power.IsExhausted).Append('|')
+                    .Append(power[GameTag.TAG_SCRIPT_DATA_NUM_1]).Append('|').Append(power[(GameTag)31293]).Append('|');
             for (int i = 0; i < own.HandZone.Count; i++)
             {
                 var card = own.HandZone.ReadObservationSlot(i);
@@ -294,7 +306,15 @@ internal static partial class TurnValueExperiment
         IsStrictlyDominatingEnemyDamage(before, after, actor, actionType, false, out damageDealt);
 
     internal static bool IsStrictlyDominatingEnemyDamage(Game before, Game after, int actor,
-        PlayerTaskType actionType, bool realRootHasEnemySecrets, out int damageDealt)
+        PlayerTaskType actionType, bool realRootHasEnemySecrets, out int damageDealt) =>
+        StrictDamage(before, after, actor, actionType, realRootHasEnemySecrets, false, out damageDealt);
+
+    internal static bool IsStrictlyDominatingHeroPowerAttack(Game before, Game after, int actor,
+        bool realRootHasEnemySecrets, out int damageDealt) =>
+        StrictDamage(before, after, actor, PlayerTaskType.HERO_POWER, realRootHasEnemySecrets, true, out damageDealt);
+
+    private static bool StrictDamage(Game before, Game after, int actor, PlayerTaskType actionType,
+        bool realRootHasEnemySecrets, bool powerAttack, out int damageDealt, bool astraCompletion = false)
     {
         damageDealt = 0;
         if (before == null || after == null || before.CurrentPlayer?.Opponent?.SecretZone.Count > 0 || realRootHasEnemySecrets)
@@ -302,12 +322,15 @@ internal static partial class TurnValueExperiment
         if (after.State == State.COMPLETE)
         {
             if (Seat(after, actor).PlayState != PlayState.WON) return false;
+            if (!powerAttack)
+            {
             damageDealt = 999;
             return true;
         }
+        }
         var beforeOwn = Seat(before, actor);
         var afterOwn = Seat(after, actor);
-        if (after.CurrentPlayer?.PlayerId != actor || afterOwn.Choice != null) return false;
+        if ((after.State != State.COMPLETE && after.CurrentPlayer?.PlayerId != actor) || afterOwn.Choice != null) return false;
         var beforeEnemy = beforeOwn.Opponent;
         var afterEnemy = afterOwn.Opponent;
         bool heroPower = actionType == PlayerTaskType.HERO_POWER;
@@ -323,23 +346,26 @@ internal static partial class TurnValueExperiment
             !SameCount(beforeEnemy.AppliedEnchantments, afterEnemy.AppliedEnchantments) ||
             beforeEnemy.Hero.HeroPower.Card.Id != afterEnemy.Hero.HeroPower.Card.Id ||
             beforeEnemy.Hero.HeroPower.Cost != afterEnemy.Hero.HeroPower.Cost ||
-            !SameControllerZones(beforeEnemy, afterEnemy, compareHand: false, allowRemainingManaChange: false) ||
+            !SameControllerZones(beforeEnemy, afterEnemy, compareHand: powerAttack, allowRemainingManaChange: false) ||
             !SameBoard(beforeEnemy.BoardZone, afterEnemy.BoardZone, ignoreAttackState: false)) return false;
 
         if (beforeOwn.Hero.Health != afterOwn.Hero.Health || beforeOwn.Hero.BaseHealth != afterOwn.Hero.BaseHealth ||
-            beforeOwn.Hero.Armor != afterOwn.Hero.Armor || !SameHeroNonHp(beforeOwn.Hero, afterOwn.Hero) ||
+            (powerAttack ? afterOwn.Hero.Armor < beforeOwn.Hero.Armor : afterOwn.Hero.Armor != beforeOwn.Hero.Armor) ||
+            !SameHeroNonHp(beforeOwn.Hero, afterOwn.Hero, powerAttack) ||
+            (!astraCompletion && (beforeOwn.Hero.HeroPower.Card.Id != afterOwn.Hero.HeroPower.Card.Id ||
+                beforeOwn.Hero.HeroPower.Cost != afterOwn.Hero.HeroPower.Cost)) ||
             !SameWeapon(beforeOwn.Hero.Weapon, afterOwn.Hero.Weapon) ||
             !SameCount(beforeOwn.AppliedEnchantments, afterOwn.AppliedEnchantments) ||
             beforeOwn.HandZone.Count != afterOwn.HandZone.Count ||
             !beforeOwn.HandZone.Zip(afterOwn.HandZone, SameHandCard).All(x => x) ||
             !SameControllerZones(beforeOwn, afterOwn, compareHand: true, allowRemainingManaChange: heroPower) ||
-            !SameBoard(beforeOwn.BoardZone, afterOwn.BoardZone, ignoreAttackState: true)) return false;
+            !SameBoard(beforeOwn.BoardZone, afterOwn.BoardZone, ignoreAttackState: !powerAttack)) return false;
 
         if (!heroPower && (afterOwn.RemainingMana != beforeOwn.RemainingMana || afterOwn.BaseMana != beforeOwn.BaseMana))
             return false;
         if (heroPower && (afterOwn.BaseMana != beforeOwn.BaseMana ||
             (afterOwn.RemainingMana > beforeOwn.RemainingMana) ||
-            (afterOwn.RemainingMana != beforeOwn.RemainingMana && QuestCount(beforeOwn) != 0)))
+            ((powerAttack || afterOwn.RemainingMana != beforeOwn.RemainingMana) && QuestCount(beforeOwn) != 0)))
             return false;
         return true;
 
@@ -349,18 +375,40 @@ internal static partial class TurnValueExperiment
         static int QuestCount(Controller controller) => controller.SecretZone.ModernQuests.Count +
             (controller.SecretZone.Quest == null ? 0 : 1);
 
-        static bool SameHeroNonHp(Hero left, Hero right) => left.Id == right.Id && left.Card.Id == right.Card.Id &&
-            left.AttackDamage == right.AttackDamage && left.IsFrozen == right.IsFrozen &&
-            left.IsImmune == right.IsImmune && left.HasStealth == right.HasStealth &&
-            left.AppliedEnchantments?.Count == right.AppliedEnchantments?.Count;
+        static bool SameHeroNonHp(Hero left, Hero right, bool allowBuff = false)
+        {
+            if (left.Id != right.Id || left.Card.Id != right.Card.Id || left.IsFrozen != right.IsFrozen ||
+                left.IsImmune != right.IsImmune || left.HasStealth != right.HasStealth) return false;
+            if (!allowBuff) return left.AttackDamage == right.AttackDamage &&
+                left.AppliedEnchantments?.Count == right.AppliedEnchantments?.Count;
+            // With history off, Demon Claws and Shapeshift register only the inverse ATK effect.
+            static int TemporaryAttack(Hero hero) => hero.Game.OneTurnEffects
+                .Where(x => x.entityId == hero.Id && x.effect.Tag == GameTag.ATK && x.effect.Operator == EffectOperator.ADD)
+                .Sum(x => x.effect.Value);
+            int gain = right.AttackDamage - left.AttackDamage;
+            if (gain < 0 || gain != TemporaryAttack(right) - TemporaryAttack(left)) return false;
+            // Clones preserve entity IDs, not enchantment references. Only new temporary buffs may appear.
+            var existing = (left.AppliedEnchantments ?? []).ToDictionary(e => e.Id, e => e.Card.Id);
+            foreach (var e in right.AppliedEnchantments ?? [])
+            {
+                if (existing.Remove(e.Id, out var id))
+                {
+                    if (id != e.Card.Id) return false;
+                }
+                else if (e.Card.Power?.Enchant?.IsOneTurnEffect != true &&
+                    !right.Game.OneTurnEffectEnchantments.Contains(e)) return false;
+            }
+            return existing.Count == 0;
+        }
 
         static bool SameWeapon(Weapon left, Weapon right) => left == null || right == null
             ? left == null && right == null
             : left.Id == right.Id && left.Card.Id == right.Card.Id && left.AttackDamage == right.AttackDamage &&
               left.Durability == right.Durability && PayloadRules.WeaponSpellDbfId(left) == PayloadRules.WeaponSpellDbfId(right);
 
-        static bool SameHandCard(IPlayable left, IPlayable right) => left.Id == right.Id && left.Card.Id == right.Card.Id &&
-            left.Cost == right.Cost && (left as Character)?.AttackDamage == (right as Character)?.AttackDamage &&
+        bool SameHandCard(IPlayable left, IPlayable right) => left.Id == right.Id && left.Card.Id == right.Card.Id &&
+            (astraCompletion ? right.Cost == left.Cost : right.Cost <= left.Cost) &&
+            (left as Character)?.AttackDamage == (right as Character)?.AttackDamage &&
             (left as Character)?.Health == (right as Character)?.Health && (left as Weapon)?.Durability == (right as Weapon)?.Durability;
 
         static bool SameControllerZones(Controller left, Controller right, bool compareHand, bool allowRemainingManaChange)
@@ -578,6 +626,7 @@ internal static partial class TurnValueExperiment
         VerifyQAggregation();
         VerifyReplyGate();
         var (deck1, deck2) = run.First == 1 ? (primary, opponent) : (opponent, primary);
+        AutoStoneSeatPolicy.VerifyStrictDamage(game, deck1, deck2, run.Brain);
         var trace = new AutoMatchTrace(1, deck1, deck2, run.Brain, false, false);
         AutoStoneSeatPolicy.VerifyReplyBeam(game, trace);
         AutoStoneSeatPolicy.VerifyV63SwapParts(game, trace, game.CurrentPlayer.PlayerId == 1 ? deck1 : deck2, run.Brain);
@@ -657,6 +706,11 @@ internal static partial class TurnValueExperiment
     private sealed partial class AutoStoneSeatPolicy
     {
         internal bool TrackLastRerank { get; set; }
+        internal bool TrackLastRerankFinalists { get; set; }
+        internal AutoRerankDetail LastRerankDetail { get; private set; }
+        internal bool TrackLastSearchRoot { get; set; }
+        internal AutoSearchResult LastSearchResult { get; private set; }
+        internal float[] LastRootLogits { get; private set; }
         internal AutoRerankSummary LastRerank { get; private set; }
 
         private sealed record TurnPlan(int Turn, BotAction[] Moves, string[] Keys)
@@ -691,6 +745,126 @@ internal static partial class TurnValueExperiment
             cachedPlan = null;
             PlanReuseMisses++;
             return null;
+        }
+
+        public static void VerifyStrictDamage(Game original, ImportedDeck deck1, ImportedDeck deck2, BrainOptions brain)
+        {
+            Game Fixture(string power = "HERO_10bp")
+            {
+                var game = original.CloneExact(history: true);
+                var own = game.CurrentPlayer;
+                foreach (var card in own.HandZone.ToArray()) own.SetasideZone.Add(own.HandZone.Remove(card));
+                Power(own, power);
+                own.BaseMana = power == "CS2_017" ? 2 : 1;
+                own.Hero.IsExhausted = false;
+                own.Opponent.Hero.Health = 20;
+                if (power == "HERO_10bp") Add(own, "TIME_047", Zone.HAND);
+                return game;
+            }
+
+            static PlayerTask Face(Game game) => LegalTasks(game).Single(t =>
+                t.PlayerTaskType == PlayerTaskType.HERO_ATTACK && t.Target == game.CurrentPlayer.Opponent.Hero);
+
+            static Game Swing(Game before, bool usePower)
+            {
+                var after = before.CloneExact(history: true);
+                if (usePower) Apply(after, LegalTasks(after).Single(t => t.PlayerTaskType == PlayerTaskType.HERO_POWER));
+                Apply(after, Face(after));
+                return after;
+            }
+
+            var ready = Fixture();
+            ready.CurrentPlayer.HeroPowerDisabled = true;
+            ready.CurrentPlayer.Hero.AttackDamage = 1;
+            var swung = Swing(ready, false);
+            Require(ready.CurrentPlayer.HandZone.Single().Cost == 5 && swung.CurrentPlayer.HandZone.Single().Cost == 4 &&
+                IsStrictlyDominatingEnemyDamage(ready, swung, ready.CurrentPlayer.PlayerId, PlayerTaskType.HERO_ATTACK,
+                    out int hit) && hit == 1, "Coyote discount blocked a free swing.");
+            Require(!StrictDamage(ready, swung, ready.CurrentPlayer.PlayerId, PlayerTaskType.HERO_ATTACK,
+                false, false, out _, astraCompletion: true), "Strict completion accepted a changed hand cost.");
+            CostRules.SetCostThisTurn((Playable)swung.CurrentPlayer.HandZone.Single(), 7);
+            Require(swung.CurrentPlayer.HandZone.Single().Cost > 5 &&
+                !IsStrictlyDominatingEnemyDamage(ready, swung, ready.CurrentPlayer.PlayerId,
+                PlayerTaskType.HERO_ATTACK, out _), "Strict damage allowed a hand cost increase.");
+            VerifyCompletion(ready, false);
+
+            var dh = Fixture();
+            int actor = dh.CurrentPlayer.PlayerId;
+            var attacked = Swing(dh, true);
+            Require(attacked.CurrentPlayer.HandZone.Single().Cost == 4 &&
+                IsStrictlyDominatingHeroPowerAttack(dh, attacked, actor, false, out int damage) && damage == 1,
+                "Demon Claws into face damage failed strict dominance.");
+            Require(!IsStrictlyDominatingHeroPowerAttack(dh, attacked, actor, true, out _),
+                "A hidden real-root secret was ignored.");
+            attacked.CurrentPlayer.Hero.AttackDamage++;
+            Require(!IsStrictlyDominatingHeroPowerAttack(dh, attacked, actor, false, out _),
+                "Strict power attack accepted an untracked permanent attack buff.");
+            VerifyCompletion(dh, true);
+
+            var druid = Fixture("CS2_017");
+            var shifted = Swing(druid, true);
+            Require(shifted.CurrentPlayer.Hero.Armor == druid.CurrentPlayer.Hero.Armor + 1 &&
+                IsStrictlyDominatingHeroPowerAttack(druid, shifted, actor, false, out int druidDamage) && druidDamage == 1,
+                "Shapeshift armor blocked strict face damage.");
+            VerifyCompletion(druid, true);
+
+            var armed = Fixture();
+            var own = armed.CurrentPlayer;
+            own.Hero.Weapon = (Weapon)Entity.FromCard(own, Cards.FromId("CS2_106"), zone: own.SetasideZone);
+            var spent = Swing(armed, true);
+            Require(spent.CurrentPlayer.Hero.Weapon.Durability == own.Hero.Weapon.Durability - 1 &&
+                !IsStrictlyDominatingHeroPowerAttack(armed, spent, actor, false, out _),
+                "Strict power attack spent weapon durability.");
+            var secret = Fixture();
+            var enemy = secret.CurrentPlayer.Opponent;
+            Entity.FromCard(enemy, Cards.FromId("EX1_287"), zone: enemy.SecretZone);
+            Require(enemy.SecretZone.Count == 1 &&
+                !IsStrictlyDominatingHeroPowerAttack(secret, Swing(secret, true), actor, false, out _),
+                "Strict power attack ignored an enemy secret.");
+            VerifyCompletion(secret, true, blocked: true);
+
+            void VerifyCompletion(Game game, bool usePower, bool blocked = false)
+            {
+                var tasks = LegalTasks(game);
+                int pass = Array.FindIndex(tasks, t => t.PlayerTaskType == PlayerTaskType.END_TURN);
+                var model = new BeamVerifyEvaluator
+                {
+                    Prior = (_, _, a) => a.ActionType == AutoEnd ? 30 : 0,
+                    Value = (_, history) => history.Any(e => e.IsOwn &&
+                        e.EventType is AutoHeroAttack + 1 or AutoHeroPower + 1) ? -1 : 1
+                };
+                var config = AutoSearch(new Dictionary<string, string> { ["search_mode"] = "gumbel", ["rollout_k"] = "4",
+                    ["ev_rerank_top"] = "2", ["reply_mode"] = "ev_reply_crn" }) with
+                {
+                    RolloutK = tasks.Length, GumbelM = tasks.Length, GumbelScale = 0, RolloutTemp = 0,
+                    PlanReuse = true, EvWorlds = 2, ReplyTop = 2, ReplyGate = "always", ReplyBlend = 0.5,
+                    TruncPlies = 1, TruncWorlds = 2, TruncMargin = 1
+                };
+                var trace = new AutoMatchTrace(1, deck1, deck2, brain, false, false);
+                trace.BeforeDecision(game);
+                int seat = game.CurrentPlayer.PlayerId;
+                AutoStoneSeatPolicy Policy(bool completion) => new(model, 1, seat, seat == 1 ? deck1 : deck2,
+                    0, 0, config with { EndTurnCompletion = completion }, trace, 0, 1);
+                var logits = tasks.Select(t => t.PlayerTaskType == PlayerTaskType.END_TURN ? 30f : 0f).ToArray();
+                var baseline = Policy(false).ChooseGumbelSearch(game, tasks, 0, logits, false, false, capturePath: true);
+                Require(baseline.Chosen == pass && baseline.Path.Length == 1, "Expected a rigged pass before completion.");
+                var policy = Policy(true);
+                var result = policy.ChooseGumbelSearch(game, tasks, 0, logits, false, false, capturePath: true);
+                PlayerTaskType[] expected = blocked ? [PlayerTaskType.END_TURN] : usePower
+                    ? [PlayerTaskType.HERO_POWER, PlayerTaskType.HERO_ATTACK, PlayerTaskType.END_TURN]
+                    : [PlayerTaskType.HERO_ATTACK, PlayerTaskType.END_TURN];
+                Require(BotAction.From(tasks[result.Chosen]).Equals(result.Path[0]) &&
+                    result.Path.Select(a => a.Type).SequenceEqual(expected),
+                    $"Strict completion expected {string.Join(',', expected)}, got {string.Join(',', result.Path)}.");
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    var next = i == 0 ? tasks[result.Chosen] : policy.TryReusePlan(game, game.CurrentPlayer, LegalTasks(game), false);
+                    Require(next != null && BotAction.From(next).Equals(result.Path[i]) &&
+                        (expected[i] != PlayerTaskType.HERO_ATTACK || next.Target == game.CurrentPlayer.Opponent.Hero),
+                        $"Incorrect strict plan step {i}.");
+                    if (expected[i] != PlayerTaskType.END_TURN) Apply(game, next);
+                }
+            }
         }
 
         public static void VerifyPlan(Game game)
@@ -1332,6 +1506,7 @@ internal static partial class TurnValueExperiment
             Dictionary<int, double> evAdjustedScores = null;
             double? chosenEv = null;
             bool blendedReply = false;
+            int[] replyTopRoots = null;
             var collected = collect == null ? null : new Dictionary<string, SearchLane>(StringComparer.Ordinal);
             var siblingLanes = logSiblings ? new Dictionary<string, (SearchLane Lane, double Score)>(StringComparer.Ordinal) : null;
             var bestLanes = new SearchLane[legal.Length];
@@ -1650,14 +1825,13 @@ internal static partial class TurnValueExperiment
                 chosen = rescueLane.RootIndex;
                 bestLanes[chosen] = rescueLane;
             }
-            if (search.EndTurnCompletion && !blendedReply && !(runReply && batchedEvReply && !rerankEv) &&
-                chosen >= 0 && bestLanes[chosen] is { } winnerLane)
+            if (search.EndTurnCompletion && chosen >= 0 && bestLanes[chosen] is { } winnerLane)
             {
                 (SearchLane Lane, int RootIndex)? completed = null;
-                try { completed = CompleteEndTurn(winnerLane, chosen); }
+                try { completed = CompleteEndTurn(winnerLane, chosen, strictOnly: blendedReply); }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {
-                    // Optional completion must not discard the valid search winner.
+                    // Completion is optional; retain the already valid winner on a failed simulation.
                 }
                 if (completed != null)
                 {
@@ -1668,14 +1842,15 @@ internal static partial class TurnValueExperiment
             SavePlan(bestLanes[chosen]);
             return Finish(chosen);
 
-            (SearchLane Lane, int RootIndex)? CompleteEndTurn(SearchLane winnerLane, int oldChosen)
+            (SearchLane Lane, int RootIndex)? CompleteEndTurn(SearchLane winnerLane, int oldChosen, bool strictOnly)
             {
                 if (winnerLane.State.IsTerminal || winnerLane.Path.Count == 0 ||
                     winnerLane.Path[^1].Type != PlayerTaskType.END_TURN || winnerLane.BeforeEnd == null ||
                     winnerLane.PreEndLog == null) return null;
                 bool realRootHasEnemySecrets = game.CurrentPlayer.Opponent.SecretZone.Count > 0;
                 int prefixLength = winnerLane.Path.Count - 1;
-                double origEndProb = winnerLane.EvProbability > 0 && double.IsFinite(winnerLane.EvProbability)
+                double origEndProb = strictOnly && chosenEv.HasValue ? chosenEv.Value
+                    : winnerLane.EvProbability > 0 && double.IsFinite(winnerLane.EvProbability)
                     ? winnerLane.EvProbability : ScoreToProb(qStats.AggScore(oldChosen));
                 if (!double.IsFinite(origEndProb)) origEndProb = ScoreToProb(rootValue);
                 var prefix = winnerLane.Path.Take(prefixLength).ToArray();
@@ -1703,9 +1878,18 @@ internal static partial class TurnValueExperiment
                 for (int step = 0; step < 8; step++)
                 {
                     var action = StrictAction(worlds, out _);
-                    if (action == null) break;
-                    if (!ApplyAll(worlds, action, out worlds)) break;
-                    forced.Add(action);
+                    if (action != null)
+                    {
+                        if (!ApplyAll(worlds, action, out worlds)) break;
+                        forced.Add(action);
+                    }
+                    else if (StrictHeroPowerAttack(worlds, out var power, out var attack, out var attacked))
+                    {
+                        worlds = attacked;
+                        forced.Add(power);
+                        forced.Add(attack);
+                    }
+                    else break;
                     if (worlds[0].State.IsTerminal)
                     {
                         terminalWin = worlds.All(world => world.State.OwnPlayState == PlayState.WON);
@@ -1713,14 +1897,16 @@ internal static partial class TurnValueExperiment
                     }
                 }
 
+                if (strictOnly && forced.Count == 0) return null;
                 var baselineWorlds = FinishAll(worlds);
                 if (baselineWorlds == null) return null;
-                double baselineProb = double.NaN;
+                // One-ply EV cannot replace the reply blend, even for the forced endpoint.
+                double baselineProb = strictOnly ? origEndProb : double.NaN;
                 var chosenActions = forced.ToArray();
                 var chosenWorlds = baselineWorlds;
                 double completedProb = baselineProb;
                 bool addedByV = false;
-                if (!terminalWin)
+                if (!strictOnly && !terminalWin)
                 {
                     var candidates = V7SearchTasks(worlds[0].State)
                         .Where(task => task.PlayerTaskType != PlayerTaskType.END_TURN)
@@ -1765,7 +1951,7 @@ internal static partial class TurnValueExperiment
                     }
                     else baselineProb = EvaluateEndpoints([(Array.Empty<BotAction>(), baselineWorlds)])[0];
                 }
-                else baselineProb = EvaluateEndpoints([(Array.Empty<BotAction>(), baselineWorlds)])[0];
+                else if (!strictOnly) baselineProb = EvaluateEndpoints([(Array.Empty<BotAction>(), baselineWorlds)])[0];
                 if (!double.IsFinite(baselineProb)) baselineProb = origEndProb;
                 if (!double.IsFinite(completedProb)) completedProb = baselineProb;
                 if (forced.Count == 0 && !addedByV) return null;
@@ -1861,6 +2047,43 @@ internal static partial class TurnValueExperiment
                     return true;
                 }
 
+                bool StrictHeroPowerAttack((FairBotState State, AutoEventLog Log)[] source,
+                    out BotAction hpMove, out BotAction atkMove, out (FairBotState State, AutoEventLog Log)[] result)
+                {
+                    hpMove = atkMove = null;
+                    result = source;
+                    if (realRootHasEnemySecrets || source.Any(w =>
+                        w.State.FingerprintGame.CurrentPlayer?.Opponent?.SecretZone.Count != 0)) return false;
+
+                    var indices = Enumerable.Range(0, source.Length);
+                    foreach (var power in V7SearchTasks(source[0].State).Where(t => t.PlayerTaskType == PlayerTaskType.HERO_POWER))
+                    {
+                        var hp = BotAction.From(power);
+                        if (!ApplyAll(source, hp, out var powered) || !indices.All(i =>
+                            !powered[i].State.IsTerminal && powered[i].State.CurrentPlayerId == actor &&
+                            powered[i].State.FingerprintGame.CurrentPlayer.Choice == null &&
+                            powered[i].State.FingerprintGame.CurrentPlayer.Hero.AttackDamage >
+                                source[i].State.FingerprintGame.CurrentPlayer.Hero.AttackDamage)) continue;
+
+                        var face = powered[0].State.FingerprintGame.CurrentPlayer.Opponent.Hero;
+                        foreach (var swing in V7SearchTasks(powered[0].State).Where(t =>
+                            t.PlayerTaskType == PlayerTaskType.HERO_ATTACK && t.Target == face))
+                        {
+                            var attack = BotAction.From(swing);
+                            if (!ApplyAll(powered, attack, out var attacked) || !indices.All(i =>
+                                IsStrictlyDominatingHeroPowerAttack(source[i].State.FingerprintGame,
+                                    attacked[i].State.FingerprintGame, actor, realRootHasEnemySecrets, out int dealt) && dealt > 0))
+                                continue;
+                            // Commit the validated simulations, including both event log entries.
+                            hpMove = hp;
+                            atkMove = attack;
+                            result = attacked;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
                 BotAction StrictAction((FairBotState State, AutoEventLog Log)[] source, out int damage)
                 {
                     damage = 0;
@@ -1880,8 +2103,9 @@ internal static partial class TurnValueExperiment
                             FairBotState after;
                             try { after = world.State.ApplyLegal(move); }
                             catch (Exception error) when (error is not OutOfMemoryException) { valid = false; break; }
-                            if (!IsStrictlyDominatingEnemyDamage(world.State.FingerprintGame, after.FingerprintGame, actor,
-                                task.PlayerTaskType, realRootHasEnemySecrets, out int dealt)) { valid = false; break; }
+                            if (!StrictDamage(world.State.FingerprintGame, after.FingerprintGame, actor,
+                                task.PlayerTaskType, realRootHasEnemySecrets, false, out int dealt))
+                            { valid = false; break; }
                             total += dealt;
                         }
                         if (!valid) continue;
@@ -1986,16 +2210,21 @@ internal static partial class TurnValueExperiment
                 var baselineLine = groups.GetValueOrDefault(PathKey(baseline)) ?? Finalist([baseline]);
                 if (!finalists.Contains(baselineLine)) finalists.Add(baselineLine);
 
-                if (search.EvWorlds > 1 && finalists.Any(line => line.Random))
+                int evalWorldOffset = search.EvFreshWorlds ? worldCount : 0;
+                if (search.EvWorlds > (search.EvFreshWorlds ? 0 : 1) && finalists.Any(line => line.Random))
                 {
                     var crnWorlds = new FairBotState[search.EvWorlds];
-                    crnWorlds[0] = root;
-                    crnWorlds[1] = secondRoot;
-                    for (int world = 1; world < crnWorlds.Length; world++)
+                    if (!search.EvFreshWorlds)
                     {
-                        if (crnWorlds[world] != null) continue;
+                        crnWorlds[0] = root;
+                        crnWorlds[1] = secondRoot;
+                    }
+                    for (int w = search.EvFreshWorlds ? 0 : 1; w < crnWorlds.Length; w++)
+                    {
+                        if (crnWorlds[w] != null) continue;
+                        int world = evalWorldOffset + w;
                         ObserveBeamWorld?.Invoke(world);
-                        crnWorlds[world] = CreateRoot(Salt(seed, actor, game.Turn, world));
+                        crnWorlds[w] = CreateRoot(Salt(seed, actor, game.Turn, world));
                     }
 
                     var replays = new List<(int World, BeamReplay Lane)>();
@@ -2007,8 +2236,8 @@ internal static partial class TurnValueExperiment
                         for (int i = 0; i < finalists.Count; i++)
                         {
                             var line = finalists[i];
-                            if (!line.Random || line.Probabilities.ContainsKey(world)) continue;
-                            replays.Add((world, new BeamReplay(i, line.Representative.Path, worldRoot)));
+                            if (!line.Random || line.Probabilities.ContainsKey(evalWorldOffset + world)) continue;
+                            replays.Add((evalWorldOffset + world, new BeamReplay(i, line.Representative.Path, worldRoot)));
                         }
                     }
                     ReplayBeamPaths(replays.Select(item => item.Lane).ToArray());
@@ -2072,6 +2301,7 @@ internal static partial class TurnValueExperiment
                             if (ReferenceEquals(lane, bestLaneByRoot[lane.RootIndex]))
                                 evaluated[i].Probability = bestProbByRoot[lane.RootIndex];
                         }
+                        replyTopRoots = topRoots;
                         blendedReply = true;
                     }
                 }
@@ -2102,7 +2332,7 @@ internal static partial class TurnValueExperiment
                 }
                 else if (blendedReply)
                 {
-                    winRoot = RankEvRoots(combined: true).First();
+                    winRoot = RankEvRoots(combined: true, subset: replyTopRoots).First();
                     chosenEv = bestProbByRoot[winRoot];
                     bestLanes[winRoot] = bestLaneByRoot[winRoot];
                 }
@@ -2122,7 +2352,7 @@ internal static partial class TurnValueExperiment
                 if (rootActiveSnapshot != null || TrackLastRerank)
                 {
                     int policyTopIdx = Array.IndexOf(rootLogits, (float)maxRootLogit);
-                    int blendedEvTop = blendedReply ? RankEvRoots(combined: false).First() : -1;
+                    int blendedEvTop = blendedReply ? RankEvRoots(combined: false, subset: replyTopRoots).First() : -1;
                     var evTop = blendedReply
                         ? (Lane: bestLaneByRoot[blendedEvTop], Probability: bestProbByRoot[blendedEvTop])
                         : evaluated.OrderByDescending(line => line.Probability)
@@ -2185,6 +2415,29 @@ internal static partial class TurnValueExperiment
                     if (TrackLastRerank)
                         LastRerank = new(legal.Length, policyTopIdx, evTopIdx, winRoot, policyTopInFinalists,
                             policyTopInFinalists ? policyTopEvProb : null, evTop.Probability, chosenEvProb);
+                    if (TrackLastRerankFinalists)
+                    {
+                        // groups is keyed by PathKey; include a synthetic baseline exactly once.
+                        groups.TryAdd(PathKey(baseline), baselineLine);
+                        var completed = groups.Values.Select(line =>
+                        {
+                            var lane = line.Representative;
+                            int r = lane.RootIndex;
+                            double probability = blendedReply && bestLaneByRoot.TryGetValue(r, out var bestLane) && ReferenceEquals(lane, bestLane)
+                                ? bestProbByRoot[r] : ExpectedProbability(line);
+                            return new AutoRerankCandidate(r, lane.Path.ToArray(), line.Random, probability,
+                                rootLogits[r], qStats.AggScore(r), visits[r], finalists.Contains(line),
+                                line == baselineLine, lane == bestLanes[winRoot], lane == evTop.Lane, r == policyTopIdx,
+                                lane.State == null ? "" : V7EotKey(lane.State));
+                        }).ToArray();
+                        LastRerankDetail = new(legal.Length, policyTopIdx, evTopIdx, winRoot, policyTopInFinalists,
+                            completed.Where(c => c.InFinalists).ToArray(), completed, completed.Single(c => c.IsChosen),
+                            Array.ConvertAll(legal, BotAction.From))
+                        {
+                            Unvisited = Enumerable.Range(0, legal.Length).Where(i => visits[i] == 0)
+                                .Select(i => (i, rootLogits[i])).ToArray()
+                        };
+                    }
                 }
                 return winRoot;
 
@@ -2193,7 +2446,7 @@ internal static partial class TurnValueExperiment
                 double CombinedScore(double prob, int r) =>
                     search.EvPriorLambda > 0 ? prob + search.EvPriorLambda * PriorGap(r) : prob;
 
-                IOrderedEnumerable<int> RankEvRoots(bool combined) => bestProbByRoot.Keys
+                IOrderedEnumerable<int> RankEvRoots(bool combined, IEnumerable<int> subset = null) => (subset ?? bestProbByRoot.Keys)
                     .OrderByDescending(r => combined ? CombinedScore(bestProbByRoot[r], r) : bestProbByRoot[r])
                     .ThenByDescending(r => bestProbByRoot[r])
                     .ThenByDescending(r => qStats.AggScore(r))
@@ -2202,7 +2455,7 @@ internal static partial class TurnValueExperiment
                 double ExpectedProbability(EvFinalist line)
                 {
                     double first = line.Probabilities.Values.First();
-                    return line.Random ? line.Probabilities.Where(pair => pair.Key < search.EvWorlds)
+                    return line.Random ? line.Probabilities.Where(pair => pair.Key >= evalWorldOffset && pair.Key < evalWorldOffset + search.EvWorlds)
                         .Select(pair => pair.Value).DefaultIfEmpty(first).Average() : first;
                 }
 

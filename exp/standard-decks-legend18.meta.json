@@ -25,7 +25,8 @@
     },
     {
       "rank": 2,
-      "name": "吉兆萨",
+      "name": "随从萨（Zee）",
+      "legacy_name": "吉兆萨",
       "archetype": "zee-shaman",
       "class": "SHAMAN",
       "cards": 30,
@@ -129,7 +130,8 @@
     },
     {
       "rank": 10,
-      "name": "随从萨",
+      "name": "法术萨（Mug）",
+      "legacy_name": "随从萨",
       "archetype": "mug-shaman",
       "class": "SHAMAN",
       "cards": 30,

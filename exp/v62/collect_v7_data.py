@@ -105,7 +105,10 @@ def engine_options(a):
     if a.command == "multiworld":
         # The MW engine uses a fixed pure policy for outer games and continuations.
         # These options configure the candidate search, capture and validation.
-        return {key: getattr(a, key) for key in MW_OPTIONS}
+        opts = {key: getattr(a, key) for key in MW_OPTIONS}
+        if a.hindsight_eval == 1:
+            opts["hindsight_eval"] = 1
+        return opts
     opts = dict(S8, **{key: getattr(a, key) for key in SELFPLAY_SEARCH})
     opts.update(temp=a.temp, mull_temp=a.mull_temp, record=1, include_privileged=0,
                 report_full_opp_cfg=1, opp_mull_draws=a.mull_draws)
@@ -363,6 +366,7 @@ def parse_args(argv=None):
     mw.add_argument("--capture-div", action=argparse.BooleanOptionalAction, default=True)
     mw.add_argument("--pair-policy", choices=("dual", "mixed", "top2", "macro_close"), default="dual")
     mw.add_argument("--aa-check", action="store_true", help="Diagnostic only: force identical branches")
+    mw.add_argument("--hindsight-eval", type=int, choices=(0, 1), default=0)
     a = p.parse_args(argv)
     try:
         check_seed_range(a.first, a.seeds, seed_ranges(a.forbid_seeds))

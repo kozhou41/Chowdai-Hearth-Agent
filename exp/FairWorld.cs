@@ -80,11 +80,15 @@ internal static partial class TurnValueExperiment
     private static void MaterializeFair(Game game, Controller actor, Random random, string prior = null)
     {
         prior ??= WorldPrior;
+        var cls = actor.BaseClass;
+        if (!IsPlayableClass(cls)) cls = actor.HeroClass;
+        if (!IsPlayableClass(cls))
+            cls = actor.DeckCards.Select(card => card.Class).FirstOrDefault(IsPlayableClass, CardClass.WARRIOR);
         var table = prior == "pool"
-            ? DeckInference.Table(actor.BaseClass, PublicPlayed(actor), PoolBrain).Select(f => (f.CardId, f.Weight)).ToArray()
-            : PriorTable(actor.BaseClass, prior);
+            ? DeckInference.Table(cls, PublicPlayed(actor), PoolBrain).Select(f => (f.CardId, f.Weight)).ToArray()
+            : PriorTable(cls, prior);
         var pool = SampleList(table, random);
-        if (pool.Count == 0) throw new InvalidOperationException($"No fair prior for {actor.BaseClass}.");
+        if (pool.Count == 0) throw new InvalidOperationException($"No fair prior for {cls}.");
         var observed = actor.HandZone.Where(card => card is not Unknown).Concat(actor.BoardZone.Cast<IPlayable>())
             .Concat(actor.GraveyardZone).Concat(actor.SecretZone).Select(card => card.Card.Id);
         foreach (string card in observed) pool.Remove(card);

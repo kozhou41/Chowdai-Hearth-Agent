@@ -266,6 +266,7 @@ internal static partial class TurnValueExperiment
         {
             if (Decks == null) return null;
             if (!string.IsNullOrEmpty(deckLabel) && Decks.TryGetValue(deckLabel, out var plan)) return plan;
+            if (LegacyPlanName(deckLabel) is string legacy && Decks.TryGetValue(legacy, out plan)) return plan;
             return Decks.GetValueOrDefault("*");
         }
 
@@ -306,7 +307,7 @@ internal static partial class TurnValueExperiment
         }
         var meta = ExperimentMeta.Load("black-empire");
         var decks = LabReadDecks("all", meta, args[0]);
-        var deck = decks.FirstOrDefault(d => string.Equals(d.Label, args[1], StringComparison.Ordinal))
+        var deck = ResolveDeck(decks.ToDictionary(d => d.Label, StringComparer.Ordinal), args[1])
             ?? throw new KeyNotFoundException($"Deck not found: {args[1]}");
 
         string[] suffixes = ["t", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "a", "b", "c", "d", "e", "e1", "e2", "hp", "hp2", "t1t", "t2t", "t3t", "tt"];

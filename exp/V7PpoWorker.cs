@@ -6,6 +6,7 @@ using System.Text.Json;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
+using SabberStoneCore.Model.Decisions;
 using SabberStoneCore.Model.Entities;
 using SabberStoneCore.Tasks.PlayerTasks;
 using Simulation = simulator::HsSim.Simulation;
@@ -415,6 +416,20 @@ internal static partial class TurnValueExperiment
         task.PlayerTaskType is PlayerTaskType.MINION_ATTACK or PlayerTaskType.HERO_ATTACK
         && task.ActionTarget?.Id == heroId;
 
+    private static bool ResolveCthun(Game game, int actor, int source, string ability, int target)
+    {
+        var owner = Seat(game, actor);
+        if (!OldGodRules.Activate(owner, (Minion)game.IdEntityDic[source])) return false;
+        var choice = game.GetPendingDecisions().Single(d => d.ControllerId == owner.Id);
+        int id = choice.Options.Single(o => game.IdEntityDic[o.EntityId].Card.Id == ability).EntityId;
+        if (!game.TryAnswer(new DecisionAnswer(choice.Id, owner.Id, [id]), out _)) return false;
+        if (owner.Choice == null) return true;
+        if (ability is not ("BE_013t6" or "BE_013t3")) return false;
+        var glare = game.GetPendingDecisions().Single(d => d.ControllerId == owner.Id);
+        return glare.Options.Any(o => o.EntityId == target) &&
+            game.TryAnswer(new DecisionAnswer(glare.Id, owner.Id, [target]), out _) && owner.Choice == null;
+    }
+
     private static int V7Lethal(Game game, int actor, PlayerTask[] legal, int milliseconds, bool deterministicSearch = false)
     {
         const int attacksPerCandidate = 16;
@@ -427,6 +442,7 @@ internal static partial class TurnValueExperiment
             || enemy.Hero[GameTag.IMMUNE] != 0) return -1;
 
         int heroId = enemy.Hero.Id;
+        int fatigueCandidate = -1;
         var candidates = Enumerable.Range(0, legal.Length)
             .Where(i => IsV7FaceAttack(legal[i], heroId))
             .OrderByDescending(i => (legal[i].Source as ICharacter ?? own.Hero).AttackDamage)
@@ -437,10 +453,12 @@ internal static partial class TurnValueExperiment
             var first = BotAction.From(legal[candidate]);
             var copy = game.CloneExact();
             var task = Simulation.Legal(copy).FirstOrDefault(t => first.Equals(BotAction.From(t)));
+            bool attacked = false;
             for (int attacks = 0; task != null && attacks < attacksPerCandidate && !BudgetSpent(); attacks++)
             {
                 if (deterministicSearch) attemptsLeft--;
-                if (!Simulation.Process(copy, task)) break;
+                attacked = Simulation.Process(copy, task);
+                if (!attacked) break;
                 if (copy.State == State.COMPLETE)
                 {
                     if (Winner(copy) == actor) return candidate;
@@ -450,8 +468,82 @@ internal static partial class TurnValueExperiment
                 task = Simulation.Legal(copy).Where(t => IsV7FaceAttack(t, heroId))
                     .MaxBy(t => (t.Source as ICharacter ?? t.Controller.Hero).AttackDamage);
             }
+            if (fatigueCandidate < 0 && attacked && WinsByFatigueEndTurn(copy, clone: false))
+                fatigueCandidate = candidate;
+        }
+        if (fatigueCandidate >= 0) return fatigueCandidate;
+        if (FatigueEndTurnPlausible(game))
+        {
+            int endIdx = Array.FindIndex(legal, t => t.PlayerTaskType == PlayerTaskType.END_TURN);
+            if (endIdx >= 0 && WinsByFatigueEndTurn(game, clone: true)) return endIdx;
+        }
+        for (int i = 0; i < legal.Length && !BudgetSpent(); i++)
+        {
+            if (legal[i].PlayerTaskType != PlayerTaskType.ACTIVATE_OLD_GOD ||
+                legal[i].Source is not Minion body || body.Card.Id != "BE_013") continue;
+            int used = OldGodRules.UsedAbilities(body);
+            if ((used & 1) != 0) continue;
+            if (Wins(body.Id, ["BE_013t1"], 0)) return i;
+            int missing = 15 ^ CthunRules.Progress(own);
+            if (body.NumAttacksThisTurn != 0 || missing is not (2 or 4 or 8) || (used & missing) != 0) continue;
+            string first = missing switch { 2 => "BE_013t2", 4 => "BE_013t6", _ => "BE_013t4" };
+            var targets = missing == 4 ? CthunRules.LiveGlareTargets(game, own) : [];
+            foreach (int target in targets.Select(t => t.Id).DefaultIfEmpty())
+                if (Wins(body.Id, [first, "BE_013t1"], target)) return i;
         }
         return -1;
+
+        bool FatigueEndTurnPlausible(Game state)
+        {
+            if (state.State != State.RUNNING || state.CurrentPlayer.PlayerId != actor || state.CurrentPlayer.Choice != null)
+                return false;
+            var opp = state.CurrentPlayer.Opponent;
+            return opp.DeckZone.Count == 0 && (long)opp.Hero.Health + opp.Hero.Armor
+                <= (long)Math.Max(0, opp.Hero.Fatigue) + 1;
+        }
+
+        bool WinsByFatigueEndTurn(Game state, bool clone)
+        {
+            if (!FatigueEndTurnPlausible(state) || BudgetSpent()) return false;
+            if (deterministicSearch) attemptsLeft--;
+            var target = clone ? state.CloneExact(history: false) : state;
+            var pass = Simulation.Legal(target).FirstOrDefault(t => t.PlayerTaskType == PlayerTaskType.END_TURN);
+            return pass != null && Simulation.Process(target, pass) && target.State == State.COMPLETE && Winner(target) == actor;
+        }
+
+        bool Wins(int source, string[] abilities, int target)
+        {
+            try
+            {
+                int runs = enemy.BoardZone.Any(m => !m.IsDead && !m.Untouchable) ? 4 : 1;
+                for (int seed = 1; seed <= runs; seed++)
+                {
+                    if (BudgetSpent()) return false;
+                    var copy = game.CloneExact(history: false);
+                    copy.SetRandomSeed(seed);
+                    foreach (string ability in abilities)
+                    {
+                        if (BudgetSpent()) return false;
+                        if (deterministicSearch) attemptsLeft--;
+                        if (!ResolveCthun(copy, actor, source, ability, target)) return false;
+                        if (copy.State == State.COMPLETE) break;
+                    }
+                    for (int n = 0; n < attacksPerCandidate && copy.State == State.RUNNING &&
+                        copy.CurrentPlayer.PlayerId == actor && copy.CurrentPlayer.Choice == null && !BudgetSpent(); n++)
+                    {
+                        var attack = Simulation.Legal(copy).Where(t => IsV7FaceAttack(t, heroId))
+                            .MaxBy(t => (t.Source as ICharacter ?? t.Controller.Hero).AttackDamage);
+                        if (attack == null) break;
+                        if (deterministicSearch) attemptsLeft--;
+                        if (!Simulation.Process(copy, attack)) break;
+                    }
+                    if (copy.State != State.COMPLETE && WinsByFatigueEndTurn(copy, clone: false)) continue;
+                    if (copy.State != State.COMPLETE || Winner(copy) != actor) return false;
+                }
+                return true;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+        }
 
         bool BudgetSpent() => deterministicSearch ? attemptsLeft == 0
             : Stopwatch.GetElapsedTime(started).TotalMilliseconds >= milliseconds;

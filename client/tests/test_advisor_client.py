@@ -519,6 +519,16 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual(.5, self.tracker.mulligan_wait_remaining(121.0))
         self.assertEqual(0.0, self.tracker.mulligan_wait_remaining(121.5))
 
+    def test_overload_is_not_charged_twice(self):
+        power = "GameState.DebugPrintPower() - "
+        # At turn start the client reports the overloaded crystals in both tags.
+        for line in ("TAG_CHANGE Entity=2 tag=OVERLOAD_LOCKED value=1",
+                     "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=1"):
+            self.tracker.feed_line(power + line)
+        self.assertEqual(4, self.tracker._available_mana(1))
+        self.tracker.feed_line(power + "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=4")
+        self.assertEqual(1, self.tracker._available_mana(1))
+
     def test_setesh_countdown_syncs_into_advise_request(self):
         power = "GameState.DebugPrintPower() - "
         self.assertEqual(0, self.tracker.build_advise_request()["ownSeteshTurns"])
@@ -1334,6 +1344,42 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual("蛋战", name)
         self.assertEqual("lgbm:egg.json", egg["model"])
         self.assertEqual("AAECAePJBgb1", egg["deck_code"])
+
+
+    def test_general_choice_carries_source_entity_id_for_adapt_battlecries(self):
+        tracker = make_tracker()
+        tracker.player_names["Local"] = 1
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        for line in (
+            "FULL_ENTITY - Creating ID=111 CardID=TLC_246",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=PLAY",
+            "tag=CARDTYPE value=MINION",
+            "FULL_ENTITY - Creating ID=183 CardID=UNG_999t10",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+            "FULL_ENTITY - Creating ID=184 CardID=UNG_999t5",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+            "FULL_ENTITY - Creating ID=185 CardID=UNG_999t7",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+        ):
+            tracker.feed_line(power + line)
+        tracker.feed_line(choices + "id=11 Player=Local TaskList=776 ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Source=[entityName=远古翼手龙 id=111 zone=PLAY zonePos=4 cardId=TLC_246 player=1]")
+        tracker.feed_line(choices + "Entities[0]=[entityName=氤氲迷雾 id=183 zone=SETASIDE zonePos=0 cardId=UNG_999t10 player=1]")
+        tracker.feed_line(choices + "Entities[1]=[entityName=液态外膜 id=184 zone=SETASIDE zonePos=0 cardId=UNG_999t5 player=1]")
+        tracker.feed_line(choices + "Entities[2]=[entityName=闪电之速 id=185 zone=SETASIDE zonePos=0 cardId=UNG_999t7 player=1]")
+        req = tracker.build_choice_request()
+        self.assertEqual("TLC_246", req["choiceSource"])
+        self.assertEqual(111, req["choiceSourceEntityId"])
+        self.assertEqual(["UNG_999t10", "UNG_999t5", "UNG_999t7"],
+                         [o["cardId"] for o in req["choiceOptions"]])
 
 
 class OverlayTests(unittest.TestCase):

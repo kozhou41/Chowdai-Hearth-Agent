@@ -14,6 +14,12 @@ namespace SabberStoneCore.CardSets.Client.Sets
     {
         private static readonly OfflinePoolFilter SevenCostMinions =
             OfflinePoolFilter.Random(type: CardType.MINION, minCost: 7, maxCost: 7);
+
+        [OfflinePool("DMF_186a", 61668)]
+        private static PoolRequirement[] AuspiciousSpiritsPools() => new[] {
+            new PoolRequirement("7-cost-minion", SevenCostMinions, new[] { "PRIEST" }, destination: PoolDestination.Summon)
+        };
+
         private const string StageDiveBuff = "DMF_526e", MoontouchedBuff = "DMF_730e",
             NitroboostBuff = "YOP_015e", SoulFragment = "SCH_307t";
 

@@ -73,7 +73,7 @@ def _records(data, tok, path, max_events, missing_seed):
     if meta is not None and len(meta) != len(rows):
         raise ValueError(f"{path}: EOT metadata length mismatch")
     if data.get("oov"):
-        _merge_oov((SimpleNamespace(step=step) for step, _ in rows), data["oov"], tok)
+        _merge_oov((SimpleNamespace(step=step, trajectory=None) for step, _ in rows), data["oov"], tok)
     records = []
     for i, (step, y) in enumerate(rows):
         info = meta[i] if meta is not None else {}

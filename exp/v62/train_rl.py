@@ -1,8 +1,9 @@
-"""Pure-policy PPO with same-seed GRPO or GAE for v6.2.2 and v6.2.3."""
+"""Pure-policy PPO with same-seed GRPO or GAE for v6.2.2, v6.2.3, and v6.2.4."""
 import argparse
 import hashlib
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
+from copy import copy
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -25,8 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from exp.v62.encoder_v2 import V622Encoder, catalog, collate_steps_v2
 from exp.v62.eval_live import PYTHON, DOTNET, EXP, GAP, LEGACY, OPP, control_rpc, save as save_json
 from exp.v62.eval_live import DEFAULT_DECKS_FILE, DEFAULT_PRIMARY_DECKS, primary_filter, resolve_decks_file
-from exp.v62.eval_live import ZERO_ENGINE, ZERO_FLAGS, verify_zero
-from exp.v62.gpu_server import load_v62
+from exp.v62.eval_live import ZERO_ENGINE, ZERO_FLAGS, verify_zero, PURE, SEARCH_R12, SEARCH_NO_LETHAL
+from exp.v62 import goal60_eval, protected_seeds
+from exp.v62.gpu_server import V622_VERSIONS, load_v62
 from exp.v62.eot_mask import mask_v62_eot_jsonl
 from exp.v62.model_v2 import V622Config, V622Model
 from exp.v62.tokenizer import V62Tokenizer
@@ -71,8 +73,21 @@ SEARCH_DEFAULTS = dict(
     search_kl_weight=0.0, search_kl_tau=0.015, search_mse_decay_tau=0.0)
 
 
+RUN_DEFAULTS = dict(persistent_opt=False, const_lr=False, pre_update_kl_stop=False,
+                    recompute_values=False, eval2x=False, prune_old_ckpts=False,
+                    kl_decay_iters=0, pool_size=4, pool_every=2, v7_rollout_workers=0,
+                    v7_opp_frac=0.0, v7_pure_frac=0.0, v7_opp_mode="k8", eval_opp_preset="legacy")
+
+
 def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    modes = dict(v7_opp_mode=("pure", "k4", "k8", "k12", "full"), eval_opp_preset=("legacy", "v7"))
+    for key, default in RUN_DEFAULTS.items():
+        option = "--" + key.replace("_", "-")
+        if isinstance(default, bool):
+            p.add_argument(option, action=argparse.BooleanOptionalAction, default=default)
+        else:
+            p.add_argument(option, type=type(default), default=default, choices=modes.get(key))
     p.add_argument("--init-ckpt", required=True, type=Path)
     p.add_argument("--rl-algo", choices=[*PPO_ALGOS, "dueling_q", "self_search"], default="ppo")
     for key, default in Q_DEFAULTS.items():
@@ -135,6 +150,8 @@ def arguments(argv=None):
         p.add_argument("--" + name.replace("_", "-"), type=type(default), default=default)
     p.set_defaults(self_frac=None)
     a = p.parse_args(argv)
+    if not 0 <= a.opp_temp < math.inf:
+        p.error("--opp-temp must be finite and nonnegative")
     for key in Q_DEFAULTS:
         val = getattr(a, key)
         if key == "q_td_lam":
@@ -153,8 +170,14 @@ def arguments(argv=None):
         a.adv_mode = "gae" if a.zero_search or a.rl_algo == "vqp" else "grpo"
     if a.freeze_reader is None:
         a.freeze_reader = not a.zero_search
+    opponents = a.legacy_frac + a.v7_opp_frac + a.v7_pure_frac
     if a.self_frac is None:
-        a.self_frac = 1.0 - a.legacy_frac if a.zero_search else 0.60
+        a.self_frac = max(0., 1.0 - opponents) if a.zero_search else 0.60
+    if (not all(0 <= f <= 1 for f in (a.self_frac, a.legacy_frac, a.v7_opp_frac, a.v7_pure_frac))
+            or a.self_frac + opponents > 1 + 1e-6):
+        p.error("self, legacy, v7 opponent and v7 pure fractions must be nonnegative and sum to at most 1")
+    if min(a.pool_size, a.pool_every) <= 0 or min(a.kl_decay_iters, a.v7_rollout_workers) < 0:
+        p.error("pool size and cadence must be positive; KL decay iterations and v7 workers must be nonnegative")
     if a.eval_opp_is_v62 and a.eval_opp_ckpt is None:
         p.error("--eval-opp-is-v62 requires --eval-opp-ckpt")
     if a.zero_search:
@@ -164,6 +187,9 @@ def arguments(argv=None):
                 or a.search_replay_window != 1 or a.value_window != 1
                 or a.legacy_mode != "pure" or a.pool_mode != "pure" or a.eval_opp_mode == "search"):
             p.error("--zero-search requires pure play without search or replay")
+        if a.v7_opp_frac or a.v7_pure_frac or a.eval_opp_preset == "v7":
+            p.error("--zero-search overrides v7 opponent search and mulligan settings; "
+                    "v7 rollouts and evaluation are incompatible")
         a.engine_dll = a.engine_dll or ZERO_ENGINE
         a.eval_opp_mode = "pure"
         a.mull_temp = a.opp_temp = a.rollout_temp
@@ -199,7 +225,7 @@ def arguments(argv=None):
             a.eval_iter_set.add(int(item))
     legacy_frac = a.legacy_frac if a.legacy_opp_ckpt else 0
     if (a.primary_decks == "all" and a.self_decks == "mirror"
-            and (a.self_frac > 0 or 1 - legacy_frac - a.self_frac > 0)):
+            and (a.self_frac > 0 or 1 - legacy_frac - a.v7_opp_frac - a.v7_pure_frac - a.self_frac > 1e-6)):
         p.error("unfiltered self or pool play requires --self-decks standard")
     if not 1 <= a.group_k <= 8:
         p.error("--group-k must be between 1 and 8")
@@ -207,22 +233,23 @@ def arguments(argv=None):
         p.error("GRPO, grpo_pos and hybrid require --group-k >= 2; use --adv-mode gae for single games")
     if not 0 <= a.gae_mix <= 1 or a.turn0_repeat < 1 or not a.eot_weight >= 0:
         p.error("require 0 <= --gae-mix <= 1, --turn0-repeat >= 1 and --eot-weight >= 0")
-    assert a.start_seed + a.iters * a.seeds_per_iter <= 6999999
+    last_seed = a.start_seed + a.iters * a.seeds_per_iter - 1
+    if a.start_seed < 0 or any(a.start_seed <= hi and last_seed >= lo for lo, hi in
+                               protected_seeds.seed_ranges(protected_seeds.FORBID + ",9700000-9799999")):
+        p.error("training seed interval must be nonnegative and must not overlap protected seeds")
     if min(a.iters, a.seeds_per_iter, a.shard_seeds, a.rollout_workers, a.local_servers,
            a.local_slots, a.eval_workers, a.micro_batch, a.grad_accum, a.ppo_epochs, a.rollout_temp) <= 0:
         p.error("counts and rollout temperature must be positive")
-    if not (0 <= a.self_frac <= 1 - a.legacy_frac <= 1 and
-            0 <= a.lam_turn <= 1 and 0 <= a.td_weight <= 1):
-        p.error("invalid block fractions or GAE weights")
+    if not (0 <= a.lam_turn <= 1 and 0 <= a.td_weight <= 1):
+        p.error("invalid GAE weights")
     for name in ("init_ckpt", "out_dir", "legacy_opp_ckpt", "eval_opp_ckpt", "engine_dll", "eval_engine_dll"):
         if getattr(a, name):
             setattr(a, name, getattr(a, name).resolve())
     return a
 
 
-@contextmanager
 def server(cur, extra, device="cuda", max_batch=0, coalesce_ms=-1.0,
-           eot_mask=True, policy_logit_scale=1.0):
+           eot_mask=True, policy_logit_scale=1.0, *, eval2x=False):
     cmd = [PYTHON, EXP / "v62/gpu_server.py", "--port", "0", "--device", device,
            "--v62-ckpt0", cur, *extra, "--v62-eot-mask" if eot_mask else "--no-v62-eot-mask"]
     if policy_logit_scale != 1.0:
@@ -235,8 +262,31 @@ def server(cur, extra, device="cuda", max_batch=0, coalesce_ms=-1.0,
         cmd.extend(["--coalesce-ms", str(coalesce_ms)])
     if device == "cuda":
         cmd.append("--bf16")
-    proc = sp.Popen(cmd, stdout=sp.PIPE, cwd=EXP, env=ENV)
+    return _rollout_server(cmd, eval2x)
+
+
+def v7_server(a, device):
+    config = argparse.Namespace(opp_preset="v7", server_max_batch=a.server_max_batch or 32,
+                                server_coalesce_ms=a.server_coalesce_ms if a.server_coalesce_ms >= 0 else 1.0)
+    cmd = goal60_eval.server_command(config, "opponent")
+    # Only option names carry a slot suffix, including the turn0 switch (--...-turn01).
+    cmd = [s[:-1] + "0" if isinstance(s, str) and s.startswith("--") and s.endswith("1") else s
+           for s in cmd]
+    cmd[cmd.index("--device") + 1] = device
+    if device != "cuda":
+        cmd.remove("--bf16")
+    return _rollout_server(cmd, a.eval2x)
+
+
+@contextmanager
+def _rollout_server(cmd, eval2x):
+    env = ENV
+    if eval2x:
+        env = {k: v for k, v in ENV.items() if not k.startswith(("STONE_EVAL2X_", "MW_"))}
+        env.update(goal60_eval.eval2x_environment(True))
+    proc = sp.Popen(cmd, stdout=sp.PIPE, cwd=EXP, env=env)
     port = None
+    drain_thread = None
     try:
         for line in proc.stdout:
             if line.startswith(b"READY "):
@@ -244,17 +294,32 @@ def server(cur, extra, device="cuda", max_batch=0, coalesce_ms=-1.0,
                 break
         if not port:
             raise RuntimeError("GPU server exited before READY")
+
+        # Keep post-READY logs from filling the pipe and blocking the server.
+        def drain_stdout():
+            with suppress(ValueError, OSError):
+                for _ in proc.stdout:
+                    pass
+
+        thread = threading.Thread(target=drain_stdout, daemon=True)
+        thread.start()
+        drain_thread = thread
         yield port
     finally:
-        if port:
-            with suppress(OSError, RuntimeError, EOFError):
-                control_rpc(port, "shutdown")
         try:
-            proc.wait(timeout=15)
-        except sp.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
+            if port:
+                with suppress(OSError, RuntimeError, EOFError):
+                    control_rpc(port, "shutdown")
+        finally:
+            try:
+                proc.wait(timeout=15)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            finally:
+                if drain_thread is not None:
+                    drain_thread.join(timeout=1)
+                proc.stdout.close()
 
 
 def games(path):
@@ -300,14 +365,54 @@ def _digest(stream):
     return digest.hexdigest()
 
 
+def rollout_blocks(a):
+    n = a.seeds_per_iter
+    remaining = n
+    blocks = []
+    for kind, frac in (("self", a.self_frac), ("legacy", a.legacy_frac if a.legacy_opp_ckpt else 0),
+                       ("v7", a.v7_opp_frac), ("v7_pure", a.v7_pure_frac)):
+        # The CLI's fraction tolerance can amount to whole seeds in large runs.
+        size = min(remaining, int(n * frac))
+        blocks.append((kind, size))
+        remaining -= size
+    return [*blocks, ("pool", remaining)]
+
+
+def verify_v7(engine_dll):
+    if not goal60_eval.is_isolated_engine(engine_dll):
+        raise ValueError("The v7 opponent requires an isolated engine")
+    for entry in goal60_eval.V7_BASELINE["checkpoints"].values():
+        if goal60_eval.sha256_file(goal60_eval.resolve_v7_path(entry["path"])) != entry["sha256"]:
+            raise ValueError(f"v7 checkpoint SHA256 mismatch: {entry['path']}")
+
+
+def v7_opponent_flags(mode):
+    baseline = goal60_eval.V7_BASELINE["opponent_flags"]
+    if mode == "full":
+        return baseline.copy()
+    flags = dict(flag.split("=", 1) for flag in baseline)
+    if mode in ("pure", "k4"):
+        flags.update(flag.split("=", 1) for flag in (PURE_OPP if mode == "pure" else K4_OPP))
+        flags.update(opp_ev_worlds=0, opp_ev_prior_lambda=0, opp_ev_max_per_root=0,
+                     opp_ev_keep_policy_top=0, opp_end_turn_completion=0, opp_deterministic_search=1)
+    elif mode in ("k8", "k12"):
+        k, m, top, worlds = (8, 6, 4, 6) if mode == "k8" else (12, 8, 6, 8)
+        flags.update(opp_rollout_k=k, opp_gumbel_m=m, opp_ev_rerank_top=top, opp_ev_worlds=worlds)
+    else:
+        raise ValueError(f"Unknown v7 opponent mode: {mode}")
+    return [f"{key}={value}" for key, value in flags.items()]
+
+
 def collect_iteration(a, it, cur, pool, device_type="cuda"):
+    blocks = rollout_blocks(a)
     engine_dll = a.engine_dll or (GAP / "engine/Experiment.dll")
+    if any(size for kind, size in blocks if kind in ("v7", "v7_pure")):
+        engine_dll = a.engine_dll or goal60_eval.V7_ENGINE
+        verify_v7(engine_dll)
     folder = a.out_dir / f"rollout_{it:02d}"
     folder.mkdir(exist_ok=True)
     first = a.start_seed + (it - 1) * a.seeds_per_iter
-    own = int(a.seeds_per_iter * a.self_frac)
-    legacy = int(a.seeds_per_iter * a.legacy_frac) if a.legacy_opp_ckpt else 0
-    opponent = random.Random(a.seed + it).choice([a.init_ckpt, *pool[-4:]])
+    opponent = random.Random(a.seed + it).choice([a.init_ckpt, *pool])
     files, stats = [], {"rollout_errors": 0}
     if a.zero_search:
         stats["zero_search"] = True
@@ -315,18 +420,24 @@ def collect_iteration(a, it, cur, pool, device_type="cuda"):
         stats.update(gate_triggered=0, gate_skipped=0, gate_random_triggered=0)
     started = time.perf_counter()
 
-    def run(path, start, count, port):
+    def run(path, start, count, port, frozen_port):
         gpu = f"gpu:127.0.0.1:{port}"
+        opp_model = f"gpu:127.0.0.1:{frozen_port}/0" if frozen_port else f"{gpu}/1"
+        workers = (a.v7_rollout_workers if frozen_port else 0) or a.rollout_workers
         tmp = path.with_suffix(".partial.jsonl")
         tmp.unlink(missing_ok=True)
         cmd = [DOTNET, engine_dll, "autostone-rollout",
-               f"first={start}", f"seeds={count}", f"workers={a.rollout_workers}",
+               f"first={start}", f"seeds={count}", f"workers={workers}",
                f"decks={decks}", f"group_k={a.group_k}",
                *([] if a.primary_decks == "all" else [f"primary_decks={a.primary_decks}"]),
-               f"model={gpu}/0", "opp_model=self" if kind == "self" else f"opp_model={gpu}/1",
+               f"model={gpu}/0", "opp_model=self" if kind == "self" else f"opp_model={opp_model}",
                f"out={tmp}", f"temp={a.rollout_temp}",
-               *([] if a.zero_search else [f"mull_temp={a.mull_temp}"]), *learner_flags(a)]
+               *([] if a.zero_search else [f"mull_temp={a.mull_temp}"]), *play_flags]
         if kind != "self" and not a.zero_search:
+            cmd.append(f"opp_temp={a.opp_temp}")
+        if frozen_port:
+            cmd.extend(frozen_flags)
+        elif kind != "self" and not a.zero_search:
             pool_search = kind == "pool" and a.pool_mode == "search"
             cmd.extend(LEGACY_MODES[a.legacy_mode] if kind == "legacy" else
                        V62_SEARCH_OPP if pool_search else PURE_OPP)
@@ -353,10 +464,10 @@ def collect_iteration(a, it, cur, pool, device_type="cuda"):
         tmp.replace(path)
         return summary
 
-    for kind, size, extra in [
-        ("self", own, []), ("legacy", legacy, ["--legacy-ckpt1", a.legacy_opp_ckpt]),
-        ("pool", a.seeds_per_iter - own - legacy, ["--v62-ckpt1", opponent]),
-    ]:
+    for kind, size in blocks:
+        frozen = kind in ("v7", "v7_pure")
+        extra = {"legacy": ["--legacy-ckpt1", a.legacy_opp_ckpt],
+                 "pool": ["--v62-ckpt1", opponent]}.get(kind, [])
         decks = (GAP / "mirror.json" if kind in ("self", "pool") and a.self_decks == "mirror"
                  else resolve_decks_file(a.decks_file))
         end = first + size
@@ -382,13 +493,17 @@ def collect_iteration(a, it, cur, pool, device_type="cuda"):
                     raise ValueError(f"Incomplete cached shard: {path}")
                 errors += missing
         if pending:
+            play_flags = learner_flags(a)
+            if frozen:
+                frozen_flags = v7_opponent_flags("pure" if kind == "v7_pure" else a.v7_opp_mode)
             with ExitStack() as stack:
                 ports = [stack.enter_context(server(cur, extra, device_type, a.server_max_batch,
                                                     a.server_coalesce_ms, eot_mask=a.eot_mask,
-                                                    policy_logit_scale=a.policy_logit_scale))
+                                                    policy_logit_scale=a.policy_logit_scale, eval2x=a.eval2x))
                          for _ in range(a.local_servers)]
+                frozen_port = stack.enter_context(v7_server(a, device_type)) if frozen else None
                 with ThreadPoolExecutor(a.local_slots) as executor:
-                    futures = [executor.submit(run, *job, ports[i % len(ports)])
+                    futures = [executor.submit(run, *job, ports[i % len(ports)], frozen_port)
                                for i, job in enumerate(pending)]
                     for future in futures:
                         summary = future.result()
@@ -429,6 +544,8 @@ class Row:
     adv_target: np.ndarray | None = None
     adv_vis: np.ndarray | None = None
     target_q: float = -1.0
+    # Only the first policy row owns the outcome and reverse-time (state, turn end) list.
+    trajectory: tuple[float, list[tuple[object, bool]]] | None = None
 
     @property
     def q_target(self):
@@ -452,8 +569,23 @@ def outcome_games(path):
                 yield json.loads(line)
 
 
-def _encode_shard(file, enc, a):
+def _refresh_gae(a):
+    return getattr(a, "recompute_values", False) and a.rl_algo in PPO_ALGOS and a.adv_mode == "gae"
+
+
+def _gae_step(a, boundary, delta, gae, gae_v):
+    decay = a.gae_decay == "step" or boundary
     critic_lam = a.lam_turn if a.critic_lam < 0 else a.critic_lam
+    return (delta + (a.lam_turn if decay else 1.0) * gae,
+            delta + (critic_lam if decay else 1.0) * gae_v)
+
+
+def _value_target(a, z, estimate):
+    return min(1.0, max(0.0, (1 - a.td_weight) * z + a.td_weight * estimate))
+
+
+def _encode_shard(file, enc, a):
+    refresh = _refresh_gae(a)
     path, kind = file
     if isinstance(kind, bool):
         kind = "self" if kind else "pool"
@@ -501,6 +633,7 @@ def _encode_shard(file, enc, a):
         gae_q = 0.0
         gae_q_step = 0.0
         decisions = []
+        trajectory = [] if refresh else None
         for s in reversed(game["Steps"]):
             if s["Seat"] != seat:
                 continue
@@ -509,18 +642,20 @@ def _encode_shard(file, enc, a):
             boundary = valid and acts[idx]["ActionType"] == END_TURN
             v = s.get("OldValueProb")
             v = 0.5 if v is None else v
-            decay = a.lam_turn if (a.gae_decay == "step" or boundary) else 1.0
-            decay_v = critic_lam if (a.gae_decay == "step" or boundary) else 1.0
-            gae = next_v - v + decay * gae
-            gae_v = next_v - v + decay_v * gae_v
+            gae, gae_v = _gae_step(a, boundary, next_v - v, gae, gae_v)
             if a.q_td_lam >= 0:
                 decay_q = a.q_td_lam if (a.q_td_decay == "step" or boundary) else 1.0
                 gae_q = next_v - v + decay_q * gae_q
             if a.q_step_weight > 0:
                 gae_q_step = next_v - v + a.q_step_lam * gae_q_step
             next_v = v
-            if valid and len(acts) > 1 and s.get("OldLogProb") is not None:
-                target = min(1.0, max(0.0, (1 - a.td_weight) * z + a.td_weight * (v + gae_v)))
+            policy = valid and len(acts) > 1 and s.get("OldLogProb") is not None
+            if policy or refresh:
+                encoded = enc.encode_jsonl_step(game, s)
+                if refresh:
+                    trajectory.append((encoded, boundary))
+            if policy:
+                target = _value_target(a, z, v + gae_v)
                 adv = gae if a.adv_mode == "gae" else relative
                 adv_target = adv_vis = None
                 result = None
@@ -546,10 +681,12 @@ def _encode_shard(file, enc, a):
                     td_main = min(1.0, max(0.0, v + gae_q))
                     td_step = min(1.0, max(0.0, v + gae_q_step)) if a.q_step_weight > 0 else 0.0
                     target_q = min(1.0, max(0.0, mc_w * mc_val + a.q_td_weight * td_main + a.q_step_weight * td_step))
-                decisions.append(Row(enc.encode_jsonl_step(game, s), target, 0,
+                decisions.append(Row(encoded, target, 0,
                                      idx, s["OldLogProb"], adv, group_key=group,
                                      adv_target=adv_target, adv_vis=adv_vis,
                                      target_q=target_q))
+        if decisions and refresh:
+            decisions[-1].trajectory = (z, trajectory)
         rows.extend(reversed(decisions))
     return rows, len(means), mixed
 
@@ -559,7 +696,7 @@ def _init_encoder(merges, cards, cfg, args):
     tok = V62Tokenizer(merges, cards)
     _worker_enc = V622Encoder(tok, cfg.n_card_tokens, categorical=cfg.categorical,
                               max_events=getattr(cfg, "max_events", 64),
-                              canonical_hand_slot=cfg.canonical_hand_slot)
+                              canonical_hand_slot=cfg.canonical_hand_slot, comp_role_vocab=cfg.comp_role_vocab)
     _worker_args = args
 
 
@@ -580,11 +717,18 @@ def _merge_oov(rows, oov, tok):
         remap[gid] = cat.ids[card]
     if any(remap[gid] != gid for gid in oov.values()):
         seen = set()
-        for row in rows:
-            if id(row.step) not in seen:
-                seen.add(id(row.step))
-                for ids in (row.step.card_gid, row.step.src_gid, row.step.tgt_gid):
+
+        def remap_step(step):
+            if id(step) not in seen:
+                seen.add(id(step))
+                for ids in (step.card_gid, step.src_gid, step.tgt_gid):
                     ids[:] = remap[ids]
+
+        for row in rows:
+            remap_step(row.step)
+            if row.trajectory is not None:
+                for step, _ in row.trajectory[1]:
+                    remap_step(step)
 
 
 def _search_replay(a, it, rows, tok):
@@ -677,7 +821,7 @@ def extract_rl_rows(files, tok, cfg, a):
         if a.encode_workers <= 1 or len(files) <= 1:
             enc = V622Encoder(tok, cfg.n_card_tokens, categorical=cfg.categorical,
                               max_events=getattr(cfg, "max_events", 64),
-                              canonical_hand_slot=cfg.canonical_hand_slot)
+                              canonical_hand_slot=cfg.canonical_hand_slot, comp_role_vocab=cfg.comp_role_vocab)
             results = ((*_encode_shard(file, enc, a), {}) for file in files)
         else:
             pool = stack.enter_context(ProcessPoolExecutor(
@@ -691,11 +835,22 @@ def extract_rl_rows(files, tok, cfg, a):
             groups += n
             mixed += m
 
-    buckets, counts = {}, [0, 0, 0]
+    counts = [0, 0, 0]
     for row in rows:
         counts[row.row_kind] += 1
-        if a.rl_algo not in PPO_ALGOS:
-            continue
+    _normalize_advantages(rows, a)
+    return rows, dict(grpo_groups=groups, grpo_mixed_groups=mixed,
+                      grpo_mixed_frac=mixed / max(groups, 1), policy_rows=counts[0],
+                      search_q_rows=sum(r.adv_vis is not None for r in rows),
+                      turn0_rows=counts[1], eot_rows=counts[2],
+                      encode_wall_s=time.perf_counter() - started)
+
+
+def _normalize_advantages(rows, a):
+    if a.rl_algo not in PPO_ALGOS:
+        return
+    buckets = {}
+    for row in rows:
         if row.row_kind == 0 and (row.adv > 0 if a.adv_mode == "grpo_pos" else row.adv != 0):
             buckets.setdefault(row.group_key, []).append(row)
     for bucket in buckets.values():
@@ -707,11 +862,58 @@ def extract_rl_rows(files, tok, cfg, a):
             norm = np.clip((values - center) / max(values.std(), 1e-4), -5, 5)
         for row, value in zip(bucket, norm):
             row.adv = float(value)
-    return rows, dict(grpo_groups=groups, grpo_mixed_groups=mixed,
-                      grpo_mixed_frac=mixed / max(groups, 1), policy_rows=counts[0],
-                      search_q_rows=sum(r.adv_vis is not None for r in rows),
-                      turn0_rows=counts[1], eot_rows=counts[2],
-                      encode_wall_s=time.perf_counter() - started)
+
+
+def _value_batches(steps, a):
+    # Sorted lengths make the newest state the padded width of the batch.
+    group = []
+    for step in steps:
+        if group and (len(group) == a.micro_batch or
+                      (a.max_batch_tokens and (len(group) + 1) * len(step.token_ids) > a.max_batch_tokens)):
+            yield group
+            group = []
+        group.append(step)
+    if group:
+        yield group
+
+
+@torch.no_grad()
+def recompute_values(model, rows, tok, a):
+    trajectories = [r.trajectory for r in rows if r.trajectory is not None]
+    if not trajectories:
+        return
+    # The encoder shares each policy state with its row, also after worker pickling.
+    policy = {id(r.step): r for r in rows if r.row_kind == 0}
+    steps = sorted((s for _, trace in trajectories for s, _ in trace), key=lambda s: len(s.token_ids))
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    values = {}
+    try:
+        model.build_card_cache(tok)
+        for group in _value_batches(steps, a):
+            batch = collate_steps_v2(group, tok, device, use_cache=True)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                _, logits = model(batch, value_only=True)
+            values.update(zip(map(id, group), logits.float().sigmoid().tolist()))
+    finally:
+        model.train(was_training)
+
+    for z, trace in trajectories:
+        next_v, gae, gae_v = z, 0.0, 0.0
+        for step, boundary in trace:
+            v = values[id(step)]
+            gae, gae_v = _gae_step(a, boundary, next_v - v, gae, gae_v)
+            next_v = v
+            row = policy.get(id(step))
+            if row is not None:
+                row.adv = gae
+                row.target_v = _value_target(a, z, v + gae_v)
+                if a.q_td_lam < 0:
+                    row.target_q = row.target_v
+    _normalize_advantages(rows, a)
+    for row in rows:
+        row.trajectory = None
 
 
 def length(row):
@@ -1117,7 +1319,41 @@ def _epoch_groups(rows, a):
     return groups
 
 
-def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, it=1, logit_scale=1.0):
+def _iteration_args(a, it):
+    if a.kl_decay_iters <= 0:
+        return a
+    local = copy(a)
+    local.kl_coef *= max(0., 1 - (it - 1) / a.kl_decay_iters)
+    return local
+
+
+def _step_lr(a, step, horizon):
+    warmup = min(1., step / max(1, a.warmup_steps))
+    if a.const_lr:
+        return a.lr * warmup
+    progress = min(1., max(0, step - a.warmup_steps) / max(1, horizon - a.warmup_steps))
+    return warmup * (a.min_lr + (a.lr - a.min_lr) * (1 + math.cos(math.pi * progress)) / 2)
+
+
+def _optimizer_state(a, it, cur, checkpoint_id):
+    if it == 1:
+        return {}
+    state = json.loads((a.out_dir / "state.json").read_bytes())
+    clock = dict(global_step=state["global_step"], lr_horizon=state["lr_horizon"])
+    if not a.persistent_opt or state["rolled_back"]:
+        return clock
+    if not checkpoint_id or state["optimizer_id"] != checkpoint_id:
+        raise ValueError("Current checkpoint does not match the committed optimizer")
+    saved = torch.load(a.out_dir / "opt_state.pt", map_location="cpu", weights_only=True)
+    if (saved["rl_iter"] != it - 1 or saved["checkpoint"] != str(cur)
+            or saved["optimizer_id"] != checkpoint_id
+            or any(saved[k] != v for k, v in clock.items())):
+        raise ValueError("Optimizer state does not match the committed checkpoint")
+    return saved
+
+
+def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, it=1, logit_scale=1.0,
+                    optimizer_state=None):
     if not rows:
         raise ValueError("No training rows")
     replay_rows = replay_rows or []
@@ -1143,12 +1379,19 @@ def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, i
             if group_params:
                 param_groups.append(dict(params=group_params, weight_decay=weight_decay, lr_scale=scale))
     opt = torch.optim.AdamW(param_groups, lr=a.lr, fused=(dev.type == "cuda"))
+    if optimizer_state is None:
+        optimizer_state = {}
+    if a.persistent_opt and "optimizer" in optimizer_state:
+        opt.load_state_dict(optimizer_state.pop("optimizer"))
     epochs = (_epoch_groups(all_rows, a) for _ in range(a.ppo_epochs))
     if a.max_batch_tokens:
         epochs = list(epochs)
         total = sum(map(len, epochs))
     else:
         total = a.ppo_epochs * math.ceil(len(all_rows) / (a.micro_batch * a.grad_accum))
+    global_lr = a.persistent_opt or a.const_lr
+    offset = optimizer_state.get("global_step", 0) if global_lr else 0
+    horizon = optimizer_state.get("lr_horizon", total * a.iters) if global_lr else total
     step_log = _StepLog(step_log_path, total, started)
     steps = seen = count = stops = 0
     metric_dtype = torch.float32 if dev.type == "mps" else torch.float64
@@ -1169,6 +1412,9 @@ def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, i
             for group_num, group in enumerate(groups, 1):
                 size = sum(map(len, group))
                 opt.zero_grad(set_to_none=True)
+                guard = early_stop and a.pre_update_kl_stop
+                if guard:
+                    group_kl, group_n = sums[0].clone(), count
                 for _ in group:
                     batch = next(prefetched)
                     loss, metrics, values = ppo_loss(model, batch, a, pol_scale, adv_totals,
@@ -1179,10 +1425,12 @@ def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, i
                     loss_sum += loss.detach()
                     predictions.append(torch.stack((values, batch["target_v"], batch["row_kind"])))
                 seen += size
+                if guard and count > group_n and sums[0] - group_kl > 1.5 * a.target_kl * (count - group_n):
+                    opt.zero_grad(set_to_none=True)
+                    stops += 1
+                    break
                 steps += 1
-                progress = max(0, steps - a.warmup_steps) / max(1, total - a.warmup_steps)
-                lr = a.min_lr + (a.lr - a.min_lr) * (1 + math.cos(math.pi * progress)) / 2
-                lr *= min(1., steps / max(1, a.warmup_steps))
+                lr = _step_lr(a, offset + steps, horizon)
                 for param_group in opt.param_groups:
                     param_group["lr"] = lr * param_group["lr_scale"]
                 torch.nn.utils.clip_grad_norm_(params, a.grad_clip, error_if_nonfinite=True)
@@ -1206,7 +1454,12 @@ def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, i
             sq, absolute, visits = adv_totals[-3:].tolist()
             if visits:
                 stats.update(adv_mse=sq / visits, adv_mae_pp=100 * absolute / visits)
+    if global_lr:
+        stats.update(global_step=offset + steps, lr_horizon=horizon)
+        if a.persistent_opt:
+            optimizer_state["optimizer"] = opt.state_dict()
     stats.update(rows=len(rows), replay_rows=len(replay_rows), optimizer_steps=steps,
+                 skipped_update=steps == 0, kl_coef=a.kl_coef,
                  early_stops=stops, loss=loss_sum.item() / seen,
                  turn0_auc=auc(preds[kinds == 1], labels[kinds == 1]),
                  eot_auc=auc(preds[kinds == 2], labels[kinds == 2]))
@@ -1215,11 +1468,13 @@ def train_iteration(model, rows, tok, a, step_log_path=None, replay_rows=None, i
 
 
 def update(a, it, cur, pool, dest, device, rollout=None, executor=None):
+    run_args = a
+    a = _iteration_args(a, it)
     model, tok = load_v62(cur, None)
     cfg = model.config
     if a.rl_algo not in PPO_ALGOS and not getattr(cfg, "dueling_advantage", False):
         raise ValueError(f"--rl-algo {a.rl_algo} requires a checkpoint trained with --dueling-advantage")
-    if cfg.version not in ("v6.2.2", "v6.2.3"):
+    if cfg.version not in V622_VERSIONS:
         raise ValueError(cfg.version)
     if a.rl_algo == "vqp" and not getattr(cfg, "q_head", False):
         cfg = V622Config(**{**asdict(cfg), "q_head": True})
@@ -1233,7 +1488,10 @@ def update(a, it, cur, pool, dest, device, rollout=None, executor=None):
                 upgraded.q_head[-1].weight.mul_(scale)
                 upgraded.q_head[-1].bias.mul_(scale)
         model = upgraded
-    source = torch.load(cur, map_location="cpu", weights_only=False).get("tokenizer_path")
+    checkpoint = torch.load(cur, map_location="cpu", weights_only=False)
+    source = checkpoint.get("tokenizer_path")
+    checkpoint_id = checkpoint.get("rl_metrics", {}).get("optimizer_id")
+    del checkpoint
     if source and not str(source).lstrip().startswith("{"):
         source = Path(source)
         source = str((source if source.is_file() else cur.parent / source).resolve())
@@ -1255,17 +1513,30 @@ def update(a, it, cur, pool, dest, device, rollout=None, executor=None):
         precompute_ref_logp(train_rows, tok, cur, device, rl_algo=a.rl_algo, temp=ref_temp)
         stats["ref_wall_s"] = time.perf_counter() - started
     stats["search_replay_rows"] = len(search_rows)
+    if _refresh_gae(a):
+        recompute_values(model.to(device), rows, tok, a)
     replay_rows = _value_replay(a, it, rows, tok)
     q_rows = _q_replay(a, it, rows, tok)
     stats["q_replay_rows"] = len(q_rows)
     replay_rows.extend(q_rows)
     pending = None
     if executor is not None and it < a.iters and not (a.out_dir / f"iter_{it + 1:02d}.pt").exists():
-        pending = executor.submit(collect_iteration, a, it + 1, cur, list(pool), device.type)
+        pending = executor.submit(collect_iteration, run_args, it + 1, cur, list(pool), device.type)
+    opt_state = _optimizer_state(a, it, cur, checkpoint_id) if a.persistent_opt or a.const_lr else {}
     stats.update(train_iteration(model.to(device), train_rows, tok, a, a.out_dir / f"steps_{it:02d}.jsonl",
-                                 replay_rows=replay_rows, it=it, logit_scale=logit_scale))
+                                 replay_rows=replay_rows, it=it, logit_scale=logit_scale,
+                                 optimizer_state=opt_state))
+    if a.persistent_opt:
+        # Stage moments first. Until dest exists, the previous optimizer remains authoritative.
+        stats["optimizer_id"] = os.urandom(16).hex()
+        save(a.out_dir / "opt_state.pending.pt", dict(
+            opt_state, checkpoint=str(dest), rl_iter=it, optimizer_id=stats["optimizer_id"],
+            global_step=stats["global_step"], lr_horizon=stats["lr_horizon"]))
     save(dest, dict(version=cfg.version, config=asdict(cfg), model=model.cpu().state_dict(),
                     tokenizer_path=source, rl_iter=it, rl_metrics=stats))
+    if a.persistent_opt:
+        (a.out_dir / "opt_state.pending.pt").replace(a.out_dir / "opt_state.pt")
+    del opt_state
     del model
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -1281,11 +1552,36 @@ def publish(src, dst):
 
 def evaluate(a, it, ckpt, device_type="auto", stats=None):
     folder = a.out_dir / f"eval_iter_{it:02d}"
-    opp = a.eval_opp_ckpt or (LEGACY if LEGACY.is_file() else a.legacy_opp_ckpt)
-    if not opp or not opp.is_file():
-        raise FileNotFoundError(opp or LEGACY)
+    v7 = a.eval_opp_preset == "v7"
+    if v7:
+        engine = a.eval_engine_dll or (a.engine_dll if a.engine_dll and goal60_eval.is_isolated_engine(a.engine_dll)
+                                       else goal60_eval.V7_ENGINE)
+        verify_v7(engine)
+    else:
+        opp = a.eval_opp_ckpt or (LEGACY if LEGACY.is_file() else a.legacy_opp_ckpt)
+        if not opp or not opp.is_file():
+            raise FileNotFoundError(opp or LEGACY)
 
     def _run_eval(mode, folder):
+        if v7:
+            flags = PURE if mode == "pure" else SEARCH_R12 if a.eval_exact_lethal else SEARCH_NO_LETHAL
+            cmd = [PYTHON, EXP / "v62/goal60_eval.py", "--opp-preset", "v7", "--ckpt", ckpt,
+                   "--engine-dll", engine, "--out-dir", folder, "--first", str(a.eval_first),
+                   "--seeds", str(a.eval_seeds), "--primary-decks", a.eval_primary_decks,
+                   "--decks-file", a.decks_file, "--cross-decks" if a.eval_cross_decks else "--no-cross-decks",
+                   "--workers", str(a.eval_workers), "--local-slots", str(a.local_slots),
+                   "--split-model-servers", f"{a.local_servers}:{a.local_servers}",
+                   "--eval2x" if a.eval2x else "--no-eval2x",
+                   "--v62-eot-mask-mode0", "legacy" if a.eot_mask else "none",
+                   "--policy-logit-scale", str(a.eval_policy_logit_scale if mode == "search" else a.policy_logit_scale)]
+            for flag in flags:
+                cmd.extend(["--learner-flag", flag])
+            if a.server_max_batch > 0:
+                cmd.extend(["--server-max-batch", str(a.server_max_batch)])
+            if a.server_coalesce_ms >= 0:
+                cmd.extend(["--server-coalesce-ms", str(a.server_coalesce_ms)])
+            sp.run(cmd, cwd=EXP, env=ENV, check=True)
+            return float(json.loads((folder / "summary.json").read_bytes())["stats"]["overall"])
         flags = ["--mode", mode, "--v62-eot-mask" if a.eot_mask else "--no-v62-eot-mask"]
         if mode == "search":
             flags.extend(["--policy-logit-scale", str(a.eval_policy_logit_scale)])
@@ -1325,15 +1621,19 @@ def prepare_state(a, state_path, log):
     resume = state_path.exists()
     state = json.loads(state_path.read_bytes()) if resume else None
     if a.engine_dll is None:
-        if not resume:
-            if RULES_ENGINE.is_file() and not any(out.iterdir()):
-                a.engine_dll = RULES_ENGINE
-        elif state["settings"].get("engine_dll") == str(RULES_ENGINE):
-            if not RULES_ENGINE.is_file():
-                raise FileNotFoundError(RULES_ENGINE)
-            a.engine_dll = RULES_ENGINE
+        v7 = a.v7_opp_frac or a.v7_pure_frac
+        default_engine = goal60_eval.V7_ENGINE if v7 else RULES_ENGINE
+        if resume:
+            if state["settings"].get("engine_dll") == str(default_engine):
+                if not default_engine.is_file():
+                    raise FileNotFoundError(default_engine)
+                a.engine_dll = default_engine
+        elif v7 or (default_engine.is_file() and not any(out.iterdir())):
+            a.engine_dll = default_engine
     settings = {k: str(v) for k, v in vars(a).items() if k not in ("iters", "keep_rollouts")}
     if resume:
+        for key, default in RUN_DEFAULTS.items():
+            state["settings"].setdefault(key, str(default))
         state["settings"].setdefault("zero_search", "False")
         state["settings"].setdefault("max_batch_tokens", "0")
         state["settings"].setdefault("rl_algo", "ppo")
@@ -1420,10 +1720,20 @@ def main():
             executor.shutdown(wait=True)
 
 
+def _prune_checkpoints(out, state, dest):
+    keep = {Path(path).resolve() for path in [*state["pool"], state["cur_ckpt"], dest]}
+    for path in out.glob("iter_*.pt"):
+        if re.fullmatch(r"iter_\d+\.pt", path.name) and path.resolve() not in keep:
+            path.unlink(missing_ok=True)
+
+
 def _run_iterations(a, state, eval_iter_set, device, executor):
     out = a.out_dir
     state_path, log, best = out / "state.json", out / "metrics.jsonl", out / "best.pt"
     rollout = None
+    opt_path = out / "opt_state.pt"
+    if a.persistent_opt and state.get("rolled_back"):
+        opt_path.unlink(missing_ok=True)
     for it in range(state["rl_iter"] + 1, a.iters + 1):
         random.seed(a.seed + it)
         torch.manual_seed(a.seed + it)
@@ -1436,6 +1746,19 @@ def _run_iterations(a, state, eval_iter_set, device, executor):
         stats = torch.load(dest, map_location="cpu", weights_only=False)["rl_metrics"]
         if stats.get("zero_search", False) is not a.zero_search:
             raise ValueError("Iteration zero_search mismatch")
+        if a.persistent_opt:
+            # A crash between checkpoint publication and the optimizer rename leaves both files.
+            pending = out / "opt_state.pending.pt"
+            if pending.exists():
+                staged = torch.load(pending, map_location="cpu", weights_only=True)
+                if (staged["optimizer_id"] != stats["optimizer_id"] or staged["rl_iter"] != it
+                        or staged["checkpoint"] != str(dest)):
+                    raise ValueError("Staged optimizer does not match the interrupted checkpoint")
+                del staged
+                pending.replace(opt_path)
+            state["optimizer_id"] = stats["optimizer_id"]
+        if a.persistent_opt or a.const_lr:
+            state.update(global_step=stats["global_step"], lr_horizon=stats["lr_horizon"])
         publish(dest, out / "latest.pt")
         promoted = rolled_back = False
         scheduled = (it in eval_iter_set if eval_iter_set
@@ -1450,8 +1773,12 @@ def _run_iterations(a, state, eval_iter_set, device, executor):
                 rolled_back = True
         state["cur_ckpt"] = str(best if rolled_back else dest)
         stats.update(best_overall=state["best_overall"], rolled_back=rolled_back)
-        if promoted or it % 2 == 0:
-            state["pool"] = [*state["pool"], str(dest)][-4:]
+        if promoted or it % a.pool_every == 0:
+            state["pool"] = [*state["pool"], str(dest)][-a.pool_size:]
+        if a.persistent_opt or a.const_lr:
+            state["rolled_back"] = rolled_back
+            if rolled_back:
+                state.pop("optimizer_id", None)
         line = json.dumps(dict(rl_iter=it, promoted=promoted, **stats), allow_nan=False)
         with log.open("ab") as stream:
             stream.write((line + "\n").encode())
@@ -1459,14 +1786,15 @@ def _run_iterations(a, state, eval_iter_set, device, executor):
             os.fsync(stream.fileno())
             state.update(rl_iter=it, log_bytes=stream.tell())
         save_json(state_path, state)
+        if a.persistent_opt and rolled_back:
+            opt_path.unlink(missing_ok=True)
+        if a.prune_old_ckpts:
+            _prune_checkpoints(out, state, dest)
         print(line, flush=True)
         if not a.keep_rollouts:
             folder = out / f"rollout_{it:02d}"
             first = a.start_seed + (it - 1) * a.seeds_per_iter
-            own = int(a.seeds_per_iter * a.self_frac)
-            legacy = int(a.seeds_per_iter * a.legacy_frac) if a.legacy_opp_ckpt else 0
-            for kind, size in (("self", own), ("legacy", legacy),
-                               ("pool", a.seeds_per_iter - own - legacy)):
+            for kind, size in rollout_blocks(a):
                 for s in range(first, first + size, a.shard_seeds):
                     (folder / f"{kind}-{s}.jsonl").unlink(missing_ok=True)
                     if a.zero_search:

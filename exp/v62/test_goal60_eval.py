@@ -40,6 +40,17 @@ def evaluation(request, tmp_path, monkeypatch):
                      decks_file=file_record(decks), opp_ckpt=file_record(opponent))
 
 
+def test_v71_frozen_reply_budget_is_distinct_from_live():
+    baseline = goal.V71_BASELINE
+    assert "opp_reply_top=4" in baseline["opponent_flags"]
+    assert baseline["live_advisor_defaults"]["reply_top"] == 2
+    summary = dict(games=2, errors=0, opp_mull_draws=64, opp_cfg=dict(goal.V71_SEARCH, ReplyTop=4))
+    goal.verify_shard_summary(summary, 1, opp_preset="v71")
+    summary["opp_cfg"]["ReplyTop"] = 2
+    with pytest.raises(ValueError, match="Unexpected frozen opponent config"):
+        goal.verify_shard_summary(summary, 1, opp_preset="v71")
+
+
 def test_default_fingerprint_is_unchanged(evaluation):
     cli, files = evaluation
     a = goal.parse_args(cli)

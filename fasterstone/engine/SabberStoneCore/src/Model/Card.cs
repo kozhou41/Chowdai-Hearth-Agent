@@ -1200,7 +1200,17 @@ namespace SabberStoneCore.Model
             foreach (var tag in new[] { GameTag.TAUNT, GameTag.CHARGE, GameTag.RUSH, GameTag.STEALTH,
                 GameTag.DIVINE_SHIELD, GameTag.WINDFURY, GameTag.LIFESTEAL, GameTag.POISONOUS, GameTag.REBORN,
                 GameTag.SPELLPOWER, GameTag.CANT_BE_TARGETED_BY_SPELLS, GameTag.CANT_BE_TARGETED_BY_HERO_POWERS,
-                GameTag.BATTLECRY, GameTag.DEATHRATTLE, (GameTag)32, (GameTag)3744, (GameTag)4577 }) result.Tags[tag] = top[tag];
+                GameTag.BATTLECRY, GameTag.DEATHRATTLE, GameTag.COMBO, GameTag.OUTCAST, GameTag.TRADEABLE,
+                GameTag.PREPARE, GameTag.DECK_ACTION_COST, Actions.DeathContextRules.AttackObserver,
+                (GameTag)1211, (GameTag)4028,
+                (GameTag)32, (GameTag)3744, (GameTag)4577, (GameTag)4546, (GameTag)4548,
+                (GameTag)4578, (GameTag)4930, (GameTag)4931, (GameTag)4932, (GameTag)4975 })
+            {
+                if (top[tag] == 0) result.Tags.Remove(tag);
+                else result.Tags[tag] = top[tag];
+            }
+            result.Combo = top.Combo;
+            result.ConsumesHistory = top.ConsumesHistory || bottom.ConsumesHistory;
             result.Taunt = top.Taunt; result.Charge = top.Charge; result.Rush = top.Rush;
             result.Stealth = top.Stealth; result.DivineShield = top.DivineShield; result.Windfury = top.Windfury;
             result.LifeSteal = top.LifeSteal; result.Poisonous = top.Poisonous; result.SpellPower = top.SpellPower;

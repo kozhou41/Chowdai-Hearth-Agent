@@ -1,0 +1,117 @@
+{
+  "version": "v7.1",
+  "parameters_millions": 102.35,
+  "checkpoints": {
+    "v62_cardid_val": {
+      "path": "checkpoints/v7.1/v62_cardid_val/best_mw.pt",
+      "sha256": "b49da2abe64a318fd2b8f12f4325d0fa120270b1f30a3c81354b5a033c5c64ab"
+    },
+    "autonet_v4_pol": {
+      "path": "checkpoints/v7.1/autonet_v4_pol/best.pt",
+      "sha256": "158920c5926b2bce3014571b31ddf3a83171078ab56f5c1a8606214c6c60d7a9"
+    },
+    "autonet_v4_val": {
+      "path": "checkpoints/v7.1/autonet_v4_val/best.pt",
+      "sha256": "a86d02f7999eea60882159aa616e7dfd7cfc58a3a9f30ca6c8a0345540e616b6"
+    }
+  },
+  "ckpt": "v62_cardid_val",
+  "policy_ensemble": [
+    "v62_cardid_val"
+  ],
+  "policy_weights": [
+    1
+  ],
+  "policy_weights_input": [
+    1
+  ],
+  "value_ensemble": [
+    "v62_cardid_val"
+  ],
+  "value_weights": [
+    1
+  ],
+  "value_weights_input": [
+    1
+  ],
+  "value_mask_modes": [
+    "legacy"
+  ],
+  "eot_only_value": false,
+  "eot_mask_mode": "legacy",
+  "aux_autonet": [
+    "autonet_v4_val"
+  ],
+  "aux_autonet_alpha": 0.55,
+  "aux_autonet_turn0": true,
+  "aux_autonet_turn0_alpha": 1,
+  "aux_autonet_policy": [
+    "autonet_v4_pol"
+  ],
+  "aux_autonet_policy_alpha": 0.85,
+  "policy_logit_scale": 0,
+  "opponent_flags": [
+    "opp_search_mode=gumbel",
+    "opp_q_agg=world2max",
+    "opp_q_norm=minmax",
+    "opp_eot_eval=neural",
+    "opp_plan_reuse=1",
+    "opp_root_dedupe_pos=1",
+    "opp_anti_optimism=1",
+    "opp_deterministic_search=1",
+    "opp_choice_cover_max=4",
+    "opp_rollout_k=112",
+    "opp_gumbel_m=28",
+    "opp_ev_rerank_top=16",
+    "opp_ev_worlds=28",
+    "opp_ev_rerank_rollout=1",
+    "opp_ev_prior_lambda=0.002",
+    "opp_ev_max_per_root=2",
+    "opp_ev_keep_policy_top=1",
+    "opp_ev_fresh_worlds=1",
+    "opp_end_turn_completion=1",
+    "opp_reply_mode=ev_reply_crn",
+    "opp_trunc_plies=2",
+    "opp_trunc_worlds=12",
+    "opp_reply_top=4",
+    "opp_trunc_rollout_k=3",
+    "opp_trunc_lethal_k=64",
+    "opp_reply_blend=0.45",
+    "opp_reply_beta=0",
+    "opp_trunc_margin=0.08",
+    "opp_mull_draws=64",
+    "opp_two_layer=0",
+    "opp_exact_lethal=1",
+    "opp_lethal_k=64",
+    "opp_lethal_ms=15",
+    "opp_adv_spread_gate=0",
+    "opp_prior_temp=1",
+    "opp_search_random_prob=0"
+  ],
+  "live_advisor_defaults": {
+    "rollout_k": 80,
+    "gumbel_m": 24,
+    "ev_rerank_top": 14,
+    "ev_worlds": 20,
+    "ev_rerank_rollout": 1,
+    "ev_prior_lambda": 0.002,
+    "ev_max_per_root": 2,
+    "ev_keep_policy_top": 1,
+    "ev_fresh_worlds": 1,
+    "end_turn_completion": 1,
+    "reply_mode": "ev_reply_crn",
+    "trunc_plies": 2,
+    "trunc_worlds": 8,
+    "reply_top": 2,
+    "trunc_rollout_k": 2,
+    "trunc_lethal_k": 64,
+    "reply_blend": 0.45,
+    "reply_beta": 0,
+    "trunc_margin": 0.08,
+    "mull_draws": 64,
+    "two_layer": 0,
+    "exact_lethal": 1,
+    "lethal_k": 64,
+    "lethal_ms": 15
+  }
+}

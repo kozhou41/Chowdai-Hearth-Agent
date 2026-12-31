@@ -122,7 +122,7 @@ def test_shared_v62_checkpoint_registration(tmp_path, monkeypatch, mask, q, scal
         config = SimpleNamespace(dueling_advantage=dueling)
         q_head = object()
 
-    def load(path, *_):
+    def load(path, *_, **kwargs):
         loads.append(Path(path).resolve())
         return Model(), SimpleNamespace(card_tokens={Path(path).name})
 
@@ -238,7 +238,7 @@ def test_registration_and_member_mask_modes(monkeypatch):
 
     loaded = {}
 
-    def load(path, *_):
+    def load(path, *_, **kwargs):
         name = Path(path).name
         model = Model()
         loaded[name] = model

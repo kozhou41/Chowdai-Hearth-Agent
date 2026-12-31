@@ -32,6 +32,19 @@ namespace SabberStoneCore.Actions
                 ["EDR_492"] = ("EDR_492t", 3, SummonDucklings),
                 ["JAIL_440"] = ("HERO_11bpt", 2, SummonGhouls),
                 ["CATA_476"] = ("CATA_476t", 1, SummonBronzeDragon),
+                ["CORE_GVG_114"] = (null, 1, SummonLegendary),
+                ["CORE_BOT_256"] = (null, 1, SummonHandSize),
+                ["BE_349"] = ("BE_349t", 2, SummonRushers),
+                ["BE_873"] = ("BE_873t", 3, SummonShredclaws),
+                ["CATA_528"] = ("CATA_528t", 1, SummonNaga),
+                ["CORE_EX1_131"] = ("EX1_131t", 1, SummonBandit),
+                ["CORE_OG_031"] = ("OG_031a", 1, SummonElemental),
+                ["FIR_901"] = ("FIR_901t", 2, SummonDragons),
+                ["BE_270"] = ("CS2_033", 1, SummonWaterElemental),
+                ["TLC_232"] = ("TLC_237t", 3, SummonNextHatchlings),
+                ["TLC_429"] = ("TLC_429t", 2, SummonMurlocs),
+                ["TLC_443"] = ("TLC_443t", 1, SummonBeast),
+                ["TLC_833"] = ("TLC_903t", 1, SummonGrub),
             };
 
         internal static IEnumerable<(string Key, Action<Game, Controller, IEntity, IPlayable, TaskStack> Run)> SummonRecipes =>
@@ -47,6 +60,35 @@ namespace SabberStoneCore.Actions
         private static void SummonDucklings(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("EDR_492", g, c, s);
         private static void SummonGhouls(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("JAIL_440", g, c, s);
         private static void SummonBronzeDragon(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("CATA_476", g, c, s);
+
+        private static void SummonRushers(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("BE_349", g, c, s);
+        private static void SummonShredclaws(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("BE_873", g, c, s);
+        private static void SummonNaga(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("CATA_528", g, c, s);
+        private static void SummonBandit(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("CORE_EX1_131", g, c, s);
+        private static void SummonElemental(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("CORE_OG_031", g, c, s);
+        private static void SummonDragons(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("FIR_901", g, c, s);
+        private static void SummonWaterElemental(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("BE_270", g, c, s);
+        private static void SummonNextHatchlings(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("TLC_232", g, c, s);
+        private static void SummonMurlocs(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("TLC_429", g, c, s);
+        private static void SummonBeast(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("TLC_443", g, c, s);
+        private static void SummonGrub(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack) => ExecuteSummonPayload("TLC_833", g, c, s);
+
+        private static void SummonLegendary(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack)
+        {
+            if (c.BoardZone.IsFull) return;
+            // Use Sneed's normal match-pool roll, but place the result relative to the selected upper half.
+            var roll = new TaskStack { Number = EffectContext.DeathrattlePosition(c, s) + 1 };
+            if (new RandomMinionTask(GameTag.RARITY, (int)Rarity.LEGENDARY).Process(g, c, s, t, roll) == TaskState.COMPLETE)
+                new SummonTask(SummonSide.NUMBER).Process(g, c, s, t, roll);
+        }
+
+        private static void SummonHandSize(Game g, Controller c, IEntity s, IPlayable t, TaskStack stack)
+        {
+            if (c.BoardZone.IsFull) return;
+            var ctx = new EffectContext(g, c.Id, s.Id, stack: new TaskStack { Number = c.HandZone.Count });
+            var chosen = ctx.PickRandomCard(B14H4CorePools.Minion(), PoolCostBinding.StackNumber, recipeDbfId: 129846);
+            if (chosen != null) ctx.Summon(chosen.Id, EffectContext.DeathrattlePosition(c, s));
+        }
 
         private static void ExecuteSummonPayload(string payloadId, Game game, Controller controller, IEntity source)
         {
@@ -84,7 +126,7 @@ namespace SabberStoneCore.Actions
 
         public static bool PrimaryMatches(Card card, string recipe, CardClass heroClass)
         {
-            if (!AssembleCatalog.Supports(card)) return false;
+            if (card?.Type != CardType.MINION || !AssembleCatalog.Supports(card)) return false;
             if (recipe == "BE_004") return CardSets.Client.Sets.Rajh.Supports(card);
             bool own = card.Class == CardClass.NEUTRAL || CardClassRules.IsAllowedInDeck(card, heroClass);
             if (recipe == "BE_702")
@@ -109,7 +151,7 @@ namespace SabberStoneCore.Actions
         {
             if (recipe == "BE_004") return body.Id != donor.Id && CardSets.Client.Sets.Rajh.Supports(donor)
                 && (Changes(body, donor, true) || Changes(body, donor, false));
-            if (!AssembleCatalog.Supports(donor) || body.Id == donor.Id
+            if (donor?.Type != CardType.MINION || !AssembleCatalog.Supports(donor) || body.Id == donor.Id
                 || donor.Class != CardClass.NEUTRAL && !CardClassRules.IsAllowedInDeck(donor, heroClass)) return false;
             bool cost = recipe == "BE_045" ? donor.Cost >= 5 : body.Cost >= 9
                 ? donor.Cost >= 8 && donor.Cost <= 10 : donor.Cost >= body.Cost && donor.Cost <= body.Cost + 2;

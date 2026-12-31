@@ -20,7 +20,8 @@ namespace SabberStoneCore.Actions
             if (amount < 0) throw new ArgumentOutOfRangeException(nameof(amount));
             if (amount == 0 || !controller.Game.EnableCorpses) return;
             // Dying sources are excluded for the entire batch, including before their removal.
-            if (controller.BoardZone.Any(m => m.Card.Id == "CORE_EDR_003" && !m.IsSilenced && !m.Untouchable && !m.ToBeDestroyed))
+            if (controller.BoardZone.Any(m => (m.Card[AssembleRules.FirstHalf] > 1 ? m.Card[AssembleRules.FirstHalf] == 118765 : m.Card.Id == "CORE_EDR_003")
+                && !m.IsSilenced && !m.Untouchable && !m.ToBeDestroyed))
                 amount = checked(amount * 2);
             controller[GameTag.CORPSES] = checked(controller[GameTag.CORPSES] + amount);
         }

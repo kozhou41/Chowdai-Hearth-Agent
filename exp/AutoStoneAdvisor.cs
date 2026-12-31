@@ -3,26 +3,11 @@ using System.Text.Json;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
-using SabberStoneCore.Model.Decisions;
 using SabberStoneCore.Model.Entities;
 using SabberStoneCore.Tasks.PlayerTasks;
 
 internal static partial class TurnValueExperiment
 {
-    private static bool ResolveAdvisorCthun(Game game, int source, string ability, int target)
-    {
-        var owner = game.Player1;
-        if (!OldGodRules.Activate(owner, (Minion)game.IdEntityDic[source])) return false;
-        var choice = game.GetPendingDecisions().Single(d => d.ControllerId == owner.Id);
-        int id = choice.Options.Single(o => game.IdEntityDic[o.EntityId].Card.Id == ability).EntityId;
-        if (!game.TryAnswer(new DecisionAnswer(choice.Id, owner.Id, [id]), out _)) return false;
-        if (owner.Choice == null) return true;
-        if (ability is not ("BE_013t6" or "BE_013t3")) return false;
-        var glare = game.GetPendingDecisions().Single(d => d.ControllerId == owner.Id);
-        return glare.Options.Any(o => o.EntityId == target) &&
-            game.TryAnswer(new DecisionAnswer(glare.Id, owner.Id, [target]), out _) && owner.Choice == null;
-    }
-
     public static int AutoStoneAdvisorServe(string[] args)
     {
         Console.InputEncoding = Console.OutputEncoding = new System.Text.UTF8Encoding(false);
@@ -85,7 +70,7 @@ internal static partial class TurnValueExperiment
                 plan = null;
             var primary = !string.IsNullOrEmpty(req.DeckCode)
                 ? ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta)
-                : deckByName.GetValueOrDefault(req.DeckName ?? "", decks[0]);
+                : ResolveDeck(deckByName, req.DeckName ?? "") ?? decks[0];
             if (type == "mulligan")
             {
                 var offered = req.Offered.Select(c => new MulliganCard(c.EntityId, c.CardId, c.Cost)).ToArray();
@@ -105,7 +90,10 @@ internal static partial class TurnValueExperiment
             var enemyClass = ParseCardClass(req.EnemyHero.Class);
             var opponent = decks.FirstOrDefault(d => d.Hero.Class == enemyClass) ?? decks[0];
             if (type == "choose")
-                return AutoAdvisorChoose(req, meta, primary, opponent, brain, model.EvaluateValues, label, lethalMs, sw);
+                return AutoAdvisorChoose(req, meta, primary, opponent, brain, model.EvaluateValues, label, lethalMs, sw,
+                    model, search);
+            if (type == "choose" && req.ChoiceOptions is not { Length: > 0 })
+                return new { ok = true, type = "choose", options = Array.Empty<object>() };
 
             var posterior = DeckInference.Posterior(enemyClass, played, brain.ExcludedDecks)
                 .OrderByDescending(p => p.Value).Take(3)
@@ -128,6 +116,14 @@ internal static partial class TurnValueExperiment
             trace.BeforeDecision(game);
             var facts = trace.Facts(game, own);
             var deck = AutoAdvisorDeck(req);
+            if (type == "choose")
+            {
+                var log = trace.Log(own.PlayerId);
+                var state = EncodeAutoState(game, own, facts, played,
+                    req.Temporal12 is { Length: >= 12 } ? req.Temporal12 : trace.Temporal(game, own, facts, played),
+                    log.TurnStep, out var pointers, deck);
+                return DirectAdvisorChoice(req, model, state, log.Recent(), game, liveIds, pointers, label, sw);
+            }
             if (valueOnly)
             {
                 if (plan != null && !choiceRequest && !BindLivePlan(plan, game, liveIds, out _)) plan = null;
@@ -146,14 +142,24 @@ internal static partial class TurnValueExperiment
             if (tasks.Length == 0) throw new InvalidOperationException("No legal AutoStone actions.");
             bool plausible = LethalBound.Plausible(facts);
             int chosen = lethalMs > 0 && plausible && tasks.Length > 1 ? V7Lethal(game, own.PlayerId, tasks, lethalMs) : -1;
+            AutoStoneSeatPolicy CreatePolicy() => new(model, seed, own.PlayerId, primary, 0, lethalMs, search, trace, 0,
+                mullDraws, v63, deck?.ToDictionary(c => c.Id, c => c.Count, StringComparer.Ordinal), played,
+                req.Temporal12 is { Length: >= 12 } ? req.Temporal12 : null);
+            AutoStoneSeatPolicy policy = null;
+            FairBotState exactRoot = null;
+            BotAction[] exactLine = null;
+            if (chosen < 0 && plausible && lethalMs > 0 && tasks.Length > 1 && search.ExactLethal)
+            {
+                policy = CreatePolicy();
+                chosen = policy.TryExactFairLethal(game, tasks, Math.Max(lethalMs, 60), out exactRoot, out exactLine);
+            }
             bool lethal = chosen >= 0;
             if (lethal) plan = null;
             if (plan != null && !choiceRequest && BindLivePlan(plan, game, liveIds, out var bound) &&
                 ResolveLivePlanStep(plan.Actions[0], tasks, liveIds, bound) is { } reused)
             {
                 var cached = plan;
-                var cachedLabels = bound.Where(p => liveIds.ContainsValue(p.Value))
-                    .ToDictionary(p => p.Key, p => labels[liveIds.First(id => id.Value == p.Value).Key]);
+                var cachedLabels = BuildCachedLabels(bound, liveIds, labels);
                 var renderedPlan = DescribeLine(cached.NextRoot, cached.Actions, cachedLabels, bound, 12);
                 var step = DescribeStep(game, reused, labels, liveIds);
                 if (renderedPlan.Length == 0) renderedPlan = [step];
@@ -172,9 +178,7 @@ internal static partial class TurnValueExperiment
                 };
             }
             plan = null;
-            var policy = new AutoStoneSeatPolicy(model, seed, own.PlayerId, primary, 0, lethalMs, search, trace, 0,
-                mullDraws, v63, deck?.ToDictionary(c => c.Id, c => c.Count, StringComparer.Ordinal), played,
-                req.Temporal12 is { Length: >= 12 } ? req.Temporal12 : null);
+            policy ??= CreatePolicy();
             var (rootValue, logits) = policy.EvaluateRoot(game, own, facts, tasks, out var rootSample);
             double neuralWinProb = ScoreToProb(rootValue);
             AutoSearchResult result = null;
@@ -205,7 +209,12 @@ internal static partial class TurnValueExperiment
             if (rootAction.Type == PlayerTaskType.ACTIVATE_OLD_GOD)
                 rendered = DescribeLine(game, [rootAction], labels, liveIds, 1);
             if (rendered.Length == 0) rendered = [firstStep];
-            if (result?.Path is { Length: > 1 } path && rootAction.Equals(path[0]))
+            if (exactLine is { Length: > 1 } && exactRoot != null && rootAction.Equals(exactLine[0]))
+            {
+                rendered = DescribeLine(exactRoot, exactLine, labels, liveIds, 12);
+                if (rendered.Length == 0) rendered = [firstStep];
+            }
+            else if (result?.Path is { Length: > 1 } path && rootAction.Equals(path[0]))
             {
                 rendered = DescribeLine(result.PathRoot, path, labels, liveIds, 12);
                 // Old God actions can fold the following ability/target choice into the first step.
@@ -226,7 +235,7 @@ internal static partial class TurnValueExperiment
             var candidates = ranked.Select(i =>
             {
                 double score = Score(i);
-                double prob = deltaMode ? ScoreToProb(rootValue + score - top) : ScoreToProb(score);
+                double prob = lethal && i == chosen ? 1 : deltaMode ? ScoreToProb(rootValue + score - top) : ScoreToProb(score);
                 return new { step = DescribeStep(game, BotAction.From(tasks[i]), labels, liveIds),
                     score = Math.Round(score, 4), delta = Math.Round(score - top, 4),
                     winProb = Math.Round(prob, 4), winrateDelta = Math.Round(prob - winProb, 4) };
@@ -267,11 +276,28 @@ internal static partial class TurnValueExperiment
             liveIds, score, rootValue, winProb, activation);
     }
 
+    private static Dictionary<int, string> BuildCachedLabels(Dictionary<int, int> bound,
+        Dictionary<int, int> liveIds, Dictionary<int, string> labels)
+    {
+        var labelByLive = new Dictionary<int, string>();
+        foreach (var pair in liveIds)
+            if (pair.Value > 0 && labels.TryGetValue(pair.Key, out var label))
+                labelByLive.TryAdd(pair.Value, label);
+
+        var cachedLabels = new Dictionary<int, string>();
+        foreach (var pair in bound)
+            if (pair.Value > 0 && labelByLive.TryGetValue(pair.Value, out var label))
+                cachedLabels[pair.Key] = label;
+        return cachedLabels;
+    }
+
     private static BotAction ResolveLivePlanStep(BotAction queued, PlayerTask[] legal,
         Dictionary<int, int> currentIds, Dictionary<int, int> bound)
     {
         if (queued.Type == PlayerTaskType.CHOOSE) return null;
-        var simByLive = currentIds.Where(p => p.Value > 0).ToDictionary(p => p.Value, p => p.Key);
+        var simByLive = new Dictionary<int, int>();
+        foreach (var pair in currentIds)
+            if (pair.Value > 0) simByLive.TryAdd(pair.Value, pair.Key);
         int Resolve(int id) => id == 0 ? 0 : simByLive.GetValueOrDefault(bound.GetValueOrDefault(id), -1);
         int source = Resolve(queued.Source), target = Resolve(queued.Target);
         if (source < 0 || target < 0) return null;
@@ -366,7 +392,7 @@ internal static partial class TurnValueExperiment
         return string.Join("|", game.Turn, game.CurrentPlayer.PlayerId, own.Choice != null,
             own.RemainingMana, own.BaseMana, own.OverloadOwed, own.OverloadLocked, own.NumCardsPlayedThisTurn,
             own.Hero.Armor, enemy.Hero.Armor, own.HeroPowerDisabled, own.DeckZone.Count, enemy.DeckZone.Count,
-            enemy.HandZone.Count, own[GameTag.FATIGUE], enemy[GameTag.FATIGUE], own[GameTag.CORPSES],
+            enemy.HandZone.Count, own.Hero.Fatigue, enemy.Hero.Fatigue, own[GameTag.CORPSES],
             own.Hero.Weapon == null ? "" : LivePlanEntityKey(own.Hero.Weapon),
             enemy.Hero.Weapon == null ? "" : LivePlanEntityKey(enemy.Hero.Weapon),
             string.Join(";", own.HeroPowers.Select(LivePlanEntityKey)),
@@ -392,9 +418,46 @@ internal static partial class TurnValueExperiment
     private static CountAtom[] AutoAdvisorDeck(AdvisorRequest req) => req?.OwnDeckRemaining == null ? null :
         AutoCounts(req.OwnDeckRemaining.Select(id => id?.Trim()));
 
+    private static object DirectAdvisorChoice(AdvisorRequest req, IAutoStoneEvaluator model, AutoState state,
+        AutoEvent[] history, Game game, Dictionary<int, int> liveIds, Dictionary<int, int> pointers,
+        string label, Stopwatch sw)
+    {
+        var options = req.ChoiceOptions;
+        string source = req.ChoiceSource ?? "";
+        // The request identifies the source by card only. Never guess between duplicate copies.
+        var sources = pointers.Keys.Where(id => source.Length > 0 && AutoCardId(ReadEntity(game, id)) == source)
+            .Take(2).ToArray();
+        int src = sources.Length == 1 ? pointers[sources[0]] : -1;
+        var actions = options.Select(option =>
+        {
+            int id = option.EntityId > 0 ? liveIds.FirstOrDefault(p => p.Value == option.EntityId).Key : 0;
+            int dst = id > 0 ? pointers.GetValueOrDefault(id, -1) : -1;
+            string card = id > 0 ? AutoCardId(ReadEntity(game, id)) : "";
+            return new AutoAction(AutoChoose, src, dst, source, card.Length > 0 ? card : option.CardId ?? "",
+                -1, -1, true, dst == 1, dst == 2, false);
+        }).ToArray();
+        var (value, scores) = model.EvaluateStep(state, history, actions);
+        if (scores.Length != options.Length || !float.IsFinite(value) || scores.Any(x => !float.IsFinite(x)))
+            throw new InvalidDataException("Invalid choice evaluation.");
+        var ordered = Enumerable.Range(0, options.Length).OrderByDescending(i => scores[i]).ToArray();
+        double top = scores[ordered[0]];
+        double prob = Math.Round(ScoreToProb(value), 4);
+        return new
+        {
+            ok = true, type = "choose", model = label, source, elapsedMs = sw.ElapsedMilliseconds, winProb = prob,
+            options = ordered.Select((i, rank) => new
+            {
+                entityId = options[i].EntityId, cardId = options[i].CardId, cost = options[i].Cost,
+                score = Math.Round(scores[i], 4), delta = Math.Round(scores[i] - top, 4),
+                winProb = prob, winrateDelta = 0d, lethal = false, recommended = rank == 0
+            }).ToArray()
+        };
+    }
+
     private static object AutoAdvisorChoose(AdvisorRequest req, ExperimentMeta meta, ImportedDeck primary,
         ImportedDeck opponent, BrainOptions brain, Func<AutoState[], AutoEvent[][], float[]> evaluateValues,
-        string label, int lethalMs, Stopwatch sw)
+        string label, int lethalMs, Stopwatch sw, IAutoStoneEvaluator model = null,
+        AutoSearchOptions? search = null)
     {
         var options = req.ChoiceOptions ?? [];
         if (options.Length == 0) return new { ok = true, type = "choose", options = Array.Empty<object>() };
@@ -413,6 +476,7 @@ internal static partial class TurnValueExperiment
         var lethal = new bool[options.Length];
         var playable = new bool[options.Length];
         var samples = new List<(AutoState State, AutoEvent[] History, float? Terminal)>();
+        List<AbilityBranch> branches = null;
 
         int AddSample(Game game, AdvisorRequest snapshot, bool checkLethal, int option, out bool canWin)
         {
@@ -440,6 +504,8 @@ internal static partial class TurnValueExperiment
                 _ => 0
             } : null;
             samples.Add((state, log.Recent(), terminal));
+            if (branches != null && !canWin && game.State == State.RUNNING && game.CurrentPlayer == own)
+                branches.Add(new AbilityBranch(samples.Count - 1, option, game, trace));
             return samples.Count - 1;
         }
 
@@ -486,7 +552,7 @@ internal static partial class TurnValueExperiment
                 {
                     var ids = new Dictionary<int, int>();
                     var game = BuildLiveSnapshot(req, meta, [], out _, ids);
-                    if (TrySimulateTargetChoice(game, ids, options[i].EntityId, req.ChoiceSource, req.ChoiceEffect))
+                    if (TrySimulateTargetChoice(game, ids, options[i].EntityId, req.ChoiceSource, req.ChoiceEffect, req.ChoiceSourceEntityId))
                     {
                         slots[i] = AddSample(game, req, true, i, out lethal[i]);
                         continue;
@@ -539,11 +605,15 @@ internal static partial class TurnValueExperiment
         }
         else if (!isTargetChoice && options.Length > 1 && options.All(o => CthunRules.IsAbility(o.CardId)))
         {
-            const int worlds = 8;
+            int worlds = model == null ? 8 : 4;
+            if (model != null) branches = [];
             Game baseGame;
+            int sourceSimId = 0;
             try
             {
-                baseGame = BuildLiveSnapshot(req, meta, [], out _);
+                var liveIds = new Dictionary<int, int>();
+                baseGame = BuildLiveSnapshot(req, meta, [], out _, liveIds);
+                sourceSimId = CthunSourceId(baseGame, liveIds, req.ChoiceSource, req.ChoiceSourceEntityId);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { baseGame = null; }
             int seed = unchecked(9173 * (baseGame?.Turn ?? 0) + (req.OwnHand?.Length ?? 0) * 37 + 17);
@@ -571,6 +641,12 @@ internal static partial class TurnValueExperiment
                 }
             }
 
+            var endpoints = branches == null ? [] : RollAbilityTurn(branches, 1, 12, model, req, lethalMs, sw);
+            foreach (var end in endpoints)
+            {
+                var fallback = samples[end.Index];
+                samples[end.Index] = (end.State ?? fallback.State, end.History, end.Terminal);
+            }
             var values = Evaluate();
             for (int i = 0; i < scores.Length; i++)
             {
@@ -578,6 +654,40 @@ internal static partial class TurnValueExperiment
                 var best = worldGroups[i].Select(g => (double)values.Skip(g.Start).Take(g.Count).Max());
                 scores[i] = worldGroups[i].Count == 0 ? 0 :
                     options[i].CardId is "BE_013t1" or "BE_013t2" ? best.Average() : best.Max();
+            }
+
+            if (model != null && search is { ReplyMode: "ev_reply_crn", TruncPlies: >= 2, ReplyBlend: > 0 } reply)
+            {
+                int replyWorlds = Math.Clamp(reply.TruncWorlds, 1, 4);
+                var planned = new List<(AbilityEnd End, int FirstWorld, int Count)>();
+                for (int i = 0; i < options.Length; i++)
+                {
+                    if (lethal[i] || worldGroups[i].Count == 0) continue;
+                    bool random = options[i].CardId is "BE_013t1" or "BE_013t2";
+                    if (!random)
+                    {
+                        int index = worldGroups[i].SelectMany(g => Enumerable.Range(g.Start, g.Count)).MaxBy(j => values[j]);
+                        var end = endpoints.Find(e => e.Index == index);
+                        if (end != null && end.Terminal == null) planned.Add((end, 0, replyWorlds));
+                        continue;
+                    }
+
+                    // A player can choose an expansion, not the random outcome it follows.
+                    int start = planned.Count;
+                    for (int w = 0; w < worldGroups[i].Count; w++)
+                    {
+                        var g = worldGroups[i][w];
+                        int index = Enumerable.Range(g.Start, g.Count).MaxBy(j => values[j]);
+                        var end = endpoints.Find(e => e.Index == index);
+                        if (end == null)
+                        {
+                            planned.RemoveRange(start, planned.Count - start);
+                            break;
+                        }
+                        planned.Add((end, w % replyWorlds, 1));
+                    }
+                }
+                BlendAbilityReplies(planned, scores, reply, model, evaluateValues, primary, seed, lethalMs, sw);
             }
 
             bool QueueAbility(int option, int targetId = 0, int? randomSeed = null)
@@ -588,7 +698,7 @@ internal static partial class TurnValueExperiment
                     var clone = baseGame.CloneExact(history: false);
                     if (randomSeed is int worldSeed) clone.SetRandomSeed(worldSeed);
                     var target = targetId == 0 ? null : clone.IdEntityDic[targetId];
-                    if (!CthunRules.TrySimulateLiveAbility(clone, clone.Player1, options[option].CardId, target))
+                    if (!SimulateCthunChoice(clone, req.ChoiceSource, sourceSimId, options[option].CardId, target))
                         return false;
                     int groupStart = samples.Count;
                     AddSample(clone, req, true, option, out bool canWin);
@@ -640,7 +750,7 @@ internal static partial class TurnValueExperiment
                                             {
                                                 var copy = parent.CloneExact(history: false);
                                                 if (ability is "BE_013t1" or "BE_013t2") copy.SetRandomSeed(roll);
-                                                return ResolveAdvisorCthun(copy, body.Id, ability, id) ? copy : null;
+                                                return ResolveCthun(copy, 1, body.Id, ability, id) ? copy : null;
                                             }
                                         }
                                         catch (Exception ex) when (ex is not OutOfMemoryException) { }
@@ -720,6 +830,24 @@ internal static partial class TurnValueExperiment
             scores[keep] = slots[keep] < 0 ? 0 : values[slots[keep]];
             scores[reroll] = rolls.Count == 0 ? scores[keep] - 0.1 : rolls.Average(i => (double)values[i]) - 0.005;
             lethal[reroll] = rolls.Count > 0 && allWins;
+        }
+        else if (!isTargetChoice && options.Length > 1 &&
+            TryResolveAdaptChoice(req.OwnBoard, req, options, out var adaptSource))
+        {
+            for (int i = 0; i < options.Length; i++)
+            {
+                try
+                {
+                    var game = BuildAdaptChoiceSnapshot(req, adaptSource, options[i], meta, warnings);
+                    slots[i] = AddSample(game, req, true, i, out lethal[i]);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    warnings.Add($"Adapt choice {options[i].EntityId}: {ex.Message}");
+                    slots[i] = Fallback(i);
+                }
+            }
+            scores = Array.ConvertAll(OptionValues(), v => (double)v);
         }
         else if (!isTargetChoice && options.Length > 1)
         {
@@ -815,6 +943,159 @@ internal static partial class TurnValueExperiment
                 lethal = lethal[i], recommended = rank == 0
             }).ToArray()
         };
+    }
+
+    private sealed record AbilityBranch(int Index, int Option, Game Game, AutoMatchTrace Trace);
+    private sealed record AbilityEnd(AbilityBranch Branch, AutoState State, AutoEvent[] History, float? Terminal)
+    {
+        public int Index => Branch.Index;
+    }
+
+    private static List<AbilityEnd> RollAbilityTurn(List<AbilityBranch> active, int seat, int maxSteps,
+        IAutoStoneEvaluator model, AdvisorRequest req, int lethalMs, Stopwatch sw)
+    {
+        var ends = new List<AbilityEnd>();
+        // Reserve time for the value batch and live response. Never score a capped pending choice as EOT.
+        for (int step = 0; active.Count > 0 && step <= maxSteps + 1; step++)
+        {
+            var next = new List<AbilityBranch>();
+            var pending = new List<(AbilityBranch Branch, List<PlayerTask> Legal, PlayerTask[] Tasks,
+                AutoState State, AutoEvent[] History, AutoAction[] Actions)>();
+            foreach (var b in active)
+            {
+                try
+                {
+                    var game = b.Game;
+                    var trace = b.Trace;
+                    var ctrl = Seat(game, seat);
+                    if (game.State == State.COMPLETE)
+                    {
+                        ends.Add(new(b, null, [], ctrl.PlayState switch
+                        {
+                            PlayState.WON => 12, PlayState.LOST => -12, _ => 0
+                        }));
+                        continue;
+                    }
+                    trace.BeforeDecision(game);
+                    var facts = trace.Facts(game, ctrl);
+                    var log = trace.Log(seat);
+                    var played = seat == 1 ? req.OppPlayed ?? [] : AutoPublicPlays(game, ctrl);
+                    if (game.CurrentPlayer != ctrl)
+                    {
+                        var state = EncodeAutoState(game, ctrl, facts, played, trace.Temporal(game, ctrl, facts, played),
+                            log.TurnStep, out _);
+                        ends.Add(new(b, state, log.Recent(), null));
+                        continue;
+                    }
+                    if (step > maxSteps) continue;
+                    var legal = Legal(game, 0);
+                    var tasks = AutoFilterActions(legal, facts, ctrl.Choice != null);
+                    if (tasks.Length == 0 || step == maxSteps || sw.ElapsedMilliseconds >= 9000)
+                    {
+                        var pass = legal.FirstOrDefault(t => t.PlayerTaskType == PlayerTaskType.END_TURN);
+                        if (pass == null || ctrl.Choice != null) continue;
+                        ComboApply(game, trace, legal, pass);
+                        next.Add(b);
+                        continue;
+                    }
+                    int chosen = tasks.Length == 1 ? 0 :
+                        lethalMs > 0 && LethalBound.Plausible(facts)
+                        ? V7Lethal(game, seat, tasks, Math.Min(4, lethalMs)) : -1;
+                    if (chosen >= 0)
+                    {
+                        ComboApply(game, trace, legal, tasks[chosen]);
+                        next.Add(b);
+                        continue;
+                    }
+                    var input = EncodeAutoState(game, ctrl, facts, played, trace.Temporal(game, ctrl, facts, played),
+                        log.TurnStep, out var pointers);
+                    pending.Add((b, legal, tasks, input, log.Recent(),
+                        Array.ConvertAll(tasks, t => DescribeAutoAction(t, pointers))));
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { /* Retain this branch's original sample. */ }
+            }
+            if (pending.Count > 0)
+            {
+                try
+                {
+                    var batch = model.EvaluateSteps(pending.Select(p => p.State).ToArray(),
+                        pending.Select(p => p.History).ToArray(), pending.Select(p => p.Actions).ToArray());
+                    for (int i = 0; i < pending.Count; i++)
+                    {
+                        var p = pending[i];
+                        try
+                        {
+                            var logits = batch[i].Item2;
+                            var task = p.Tasks[Array.IndexOf(logits, logits.Max())];
+                            ComboApply(p.Branch.Game, p.Branch.Trace, p.Legal, task);
+                            next.Add(p.Branch);
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException) { }
+                    }
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { }
+            }
+            active = next;
+        }
+        return ends;
+    }
+
+    private static void BlendAbilityReplies(List<(AbilityEnd End, int FirstWorld, int Count)> planned, double[] scores,
+        AutoSearchOptions search, IAutoStoneEvaluator model, Func<AutoState[], AutoEvent[][], float[]> evaluateValues,
+        ImportedDeck primary, int seed, int lethalMs, Stopwatch sw)
+    {
+        if (sw.ElapsedMilliseconds >= 6000) return;
+        var expectedCount = new int[scores.Length];
+        var completedCount = new int[scores.Length];
+        var sumOwnWinProb = new double[scores.Length];
+        var replies = new List<AbilityBranch>();
+        foreach (var (end, firstWorld, count) in planned)
+        {
+            var b = end.Branch;
+            expectedCount[b.Option] += count;
+            if (end.Terminal is float terminal)
+            {
+                sumOwnWinProb[b.Option] += 0.5 + 0.5 * Math.Sign(terminal);
+                completedCount[b.Option]++;
+                continue;
+            }
+            try
+            {
+                var view = SrbFair(b.Game, 1, seed, b.Trace.Ledger(1));
+                for (int w = firstWorld; w < firstWorld + count; w++)
+                {
+                    int worldSeed = Salt(seed, w, 9001);
+                    var game = TruncatedFairWorld(view, primary, 1, worldSeed);
+                    var trace = AutoMatchTrace.ForFairTruncatedRollout(b.Trace, game, worldSeed, 1,
+                        b.Trace.Log(1), b.Trace.Log(2), view.Facts.OwnDeckKnowledge);
+                    replies.Add(new(replies.Count, b.Option, game, trace));
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { }
+        }
+        try
+        {
+            var finished = replies.Count == 0 ? [] : RollAbilityTurn(replies, 2, 10, model, null, lethalMs, sw);
+            var live = finished.Where(e => e.Terminal == null).ToArray();
+            var logits = live.Length == 0 ? [] : evaluateValues(live.Select(e => e.State).ToArray(),
+                live.Select(e => e.History).ToArray());
+            if (logits.Length != live.Length || logits.Any(v => !float.IsFinite(v))) return;
+            int j = 0;
+            foreach (var e in finished)
+            {
+                int i = e.Branch.Option;
+                sumOwnWinProb[i] += e.Terminal is float terminal
+                    ? 0.5 - 0.5 * Math.Sign(terminal) : 1 - ScoreToProb(logits[j++]);
+                completedCount[i]++;
+            }
+            for (int i = 0; i < scores.Length; i++)
+            {
+                if (expectedCount[i] == 0 || completedCount[i] != expectedCount[i]) continue;
+                double ownReplyProb = sumOwnWinProb[i] / expectedCount[i];
+                scores[i] = ProbToLogit((1 - search.ReplyBlend) * ScoreToProb(scores[i]) + search.ReplyBlend * ownReplyProb);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { /* Keep the own-turn scores. */ }
     }
 
     private static LiveHandCardDto BuildAssembleChoiceCard(LiveHandCardDto target, LiveHandCardDto option)

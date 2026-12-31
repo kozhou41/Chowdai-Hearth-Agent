@@ -449,7 +449,8 @@ namespace SabberStoneCore.Actions
 				using (game.Resolution.Enter(ResolutionKind.Battlecry))
 				{
 					game.TaskQueue.StartEvent();
-                    if (minion.Card.Id == "TLC_522")
+                    if (minion.Card[AssembleRules.FirstHalf] > 1
+                        ? minion.Card[AssembleRules.FirstHalf] == 119532 : minion.Card.Id == "TLC_522")
                     {
                         // Opu's Combo is an additional effect, not the legacy replacement branch.
                         int repeats = DarkGifts.DoublesBattlecry(minion) || c.ExtraBattlecry ? 2 : 1;

@@ -3,7 +3,9 @@ from dataclasses import asdict, replace
 import gzip
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 import pytest
@@ -180,7 +182,7 @@ def test_optimizer_groups_aux_targets_and_warmup(corpus):
     assert model.card_delta.weight.grad.abs().sum() > 0
 
 
-def test_v8_value_card_delta_split_and_schedule(corpus):
+def test_v71_value_card_delta_split_and_schedule(corpus):
     args, _, _ = corpus
     assert trainer.seed_ranges(trainer.parse_args(args).forbid_seeds)[-1] == (9700000, 9719999)
     model = auto.AutoStoneNet(3, TINY)
@@ -203,7 +205,7 @@ def test_v8_value_card_delta_split_and_schedule(corpus):
             schedule.step()
 
 
-def test_v8_init_config_preserved_for_anchor_and_mw(tmp_path, monkeypatch):
+def test_v71_init_config_preserved_for_anchor_and_mw(tmp_path, monkeypatch):
     cfg = replace(TINY, sem_dim=512, d_model=384, comp_role_vocab=9, value_dropout=.17,
                   use_omniscient_critic=True)
     model = auto.AutoStoneNet(2, cfg)
@@ -232,7 +234,10 @@ def test_v8_init_config_preserved_for_anchor_and_mw(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flag,value", [("--aux-weight", "-1"), ("--value-dropout", "1"),
-                                        ("--warmup-frac", ".5"), ("--mw-logit-temp", "0")])
+                                        ("--warmup-frac", ".5"), ("--mw-logit-temp", "0"),
+                                        ("--progress-sample-weight", ".9"), ("--progress-sample-weight", "nan"),
+                                        ("--future-aux-weight", "-1"), ("--future-aux-weight", "inf"),
+                                        ("--future-aux-horizon", "0")])
 def test_invalid_training_options(corpus, flag, value):
     args, _, _ = corpus
     with pytest.raises(SystemExit):
@@ -374,6 +379,539 @@ def mw_pair(seed, pa=.8, pb=.2, worlds=16):
     return dict(Seed=seed, ValidWorlds=worlds, MeanWinA=pa, MeanWinB=pb,
                 EotStateA=state("A", step=3, value=3.), EotStateB=state("B", step=3, value=1.),
                 EotEventsA=g["EventsSeat1"], EotEventsB=g["EventsSeat2"][:1])
+
+
+def test_packed_progress_remapping_and_quest():
+    data = trainer.ValueDataset(TINY)
+    vocab = {"GLOBAL_RAFAAM_PROGRESS": 1, "A": 2, "Q": 3}
+    for i in range(9):
+        g = game(101 + i)
+        g["Turn0Samples"] = []
+        st = g["EotSamples"][0]["State"]
+        st["Tokens"] = [token("A")]
+        if i < 4:
+            st["Dense128"][108+i] = .1
+        elif i == 4:
+            st["Tokens"] = [token("GLOBAL_RAFAAM_PROGRESS", 6)]
+        elif i in (5, 6, 7):
+            quest = token("Q", 7 if i == 5 else 6)
+            quest["Attrs"][2] = float(i != 7)
+            st["Tokens"] = [quest]
+        data.add_game(g, vocab, include_sot=False)
+    data.finish()
+    expected = [True, True, False, False, True, True, True, False, False]
+    assert trainer.progress_rows(data.states, vocab).tolist() == expected
+    lut = np.array([0, 2, 1, 0], np.int32)
+    assert trainer.progress_rows(data.states, {"GLOBAL_RAFAAM_PROGRESS": 2}, lut).tolist() == expected
+
+
+@pytest.mark.parametrize("card,expected", [
+    ("TIME_020t2", 0.), ("TIME_020t3", .25), ("TIME_020t4", .5),
+    ("TIME_020t5", .75), ("TIME_020", 1.),
+])
+def test_portal_scalars_and_sampling(card, expected):
+    st = state(card)
+    st["Tokens"] = [token(card, 3)]
+    assert trainer.public_progress_scalars(dict(State=st)) == (expected, 0., 0.)
+    st["Tokens"] = []
+    st["OwnDeck"] = [dict(Id=card, Count=1)]
+    assert trainer.public_progress_scalars(dict(State=st))[0] == (0. if card == "TIME_020" else expected)
+    assert card in trainer.PROGRESS_TOKEN_NAMES
+
+
+def test_new_public_progress_and_remapped_rows():
+    data = trainer.ValueDataset(TINY)
+    names = ("TIME_020t2", "TIME_020t5", "BE_017", "BE_703", "GLOBAL_NZOTH_DR_POOL",
+             "GLOBAL_COMPLETED_RITUALS", "B")
+    vocab = {name: i for i, name in enumerate(names, 1)}
+    cases = [
+        # deck, token, zone, dense index, own scalar, active
+        ("TIME_020t2", None, 0, None, 0., True),
+        (None, "TIME_020t5", 4, None, .75, True),
+        (None, None, 0, 112, .25, True),
+        (None, None, 0, 113, 0., True),
+        (None, "GLOBAL_NZOTH_DR_POOL", 6, 114, 0., False),
+        ("BE_017", None, 0, 114, .25, True),
+        (None, "BE_703", 3, 114, .25, True),
+        (None, "BE_017", 5, 114, 0., False),
+        ("BE_703", None, 0, None, 0., False),
+        ("BE_017", "GLOBAL_NZOTH_DR_POOL", 6, None, .25, False),
+        (None, "GLOBAL_COMPLETED_RITUALS", 6, None, .4, True),
+    ]
+    for i, (deck, card, zone, index, scalar, _) in enumerate(cases):
+        g = game(301 + i)
+        g["Turn0Samples"] = []
+        st = g["EotSamples"][0]["State"]
+        st["OwnDeck"] = [dict(Id=deck, Count=1)] if deck else []
+        st["Tokens"] = [token(card, zone)] if card else []
+        if card:
+            st["Tokens"][0]["Attrs"][2] = float(card == "GLOBAL_NZOTH_DR_POOL")
+            st["Tokens"][0]["Attrs"][8] = 1/3 if card == "GLOBAL_COMPLETED_RITUALS" else .5
+        if index is not None:
+            st["Dense128"][index] = .5
+        assert trainer.public_progress_scalars(dict(State=st))[0] == pytest.approx(scalar)
+        data.add_game(g, vocab, include_sot=False)
+    data.finish()
+    expected = [case[-1] for case in cases]
+    assert trainer.progress_rows(data.states, vocab).tolist() == expected
+    lut = np.array([0, *reversed(range(1, len(vocab) + 1))], np.int32)
+    remapped = {name: lut[idx] for name, idx in vocab.items()}
+    assert trainer.progress_rows(data.states, remapped, lut).tolist() == expected
+
+
+def test_progress_divergent_pairs():
+    data = trainer.ValueDataset(TINY)
+    vocab = {name: i for i, name in enumerate(("Q", "GLOBAL_RAFAAM_PROGRESS", "TIME_020t2",
+                                                "TIME_020t5", "BE_017", "GLOBAL_NZOTH_DR_POOL"), 1)}
+
+    def row(index=None, value=.5, card=None, deck=None):
+        g = game(400 + len(data.states))
+        g["Turn0Samples"] = []
+        st = g["EotSamples"][0]["State"]
+        st["Tokens"] = [token(card, 7)] if card else []
+        st["OwnDeck"] = [dict(Id=deck, Count=1)] if deck else []
+        if card:
+            st["Tokens"][0]["Attrs"][2] = float(card != "GLOBAL_RAFAAM_PROGRESS")
+            st["Tokens"][0]["Attrs"][8] = value
+        if index is not None:
+            st["Dense128"][index] = value
+        data.add_game(g, vocab, include_sot=False)
+
+    for index in (108, 110, 112):
+        row(index)
+        row(index)
+        row(index)
+        row(index, .25)
+    for card in ("Q", "GLOBAL_RAFAAM_PROGRESS", "GLOBAL_NZOTH_DR_POOL"):
+        row(card=card)
+        row(card=card, value=.6)
+    row(deck="TIME_020t2")
+    row(deck="TIME_020t5")
+    row(114)
+    row()
+    row(114)
+    row(deck="BE_017")
+    data.finish()
+    assert trainer.progress_divergent_pairs(data.states, vocab).tolist() == [
+        False, True, False, True, False, True, True, True, False, True, False, True]
+
+
+def test_future_targets_by_seat_and_public_progress():
+    g = game(21)
+    samples = []
+    for turn in (4, 1, 5, 2, 3):
+        st = state("A")
+        st["Tokens"] = []
+        st["Turn"] = turn
+        st["Dense128"][108:112] = [turn / 10, -.2, .25, 2.]
+        samples.append(dict(Seat=1, State=st, OwnHp=30, OppHp=turn * 3))
+    samples.insert(2, dict(Seat=2, State=state("B")))
+    samples[2]["State"]["Tokens"] = [token("GLOBAL_RAFAAM_PROGRESS", 6),
+                                     token("GLOBAL_PENDING_QUEST_REWARD", 7), token("Q", 6)]
+    for t, amount in zip(samples[2]["State"]["Tokens"], (.2, .5, .4)):
+        t["Attrs"][8] = amount
+    g["EotSamples"] = samples
+    data = trainer.ValueDataset(TINY, future_horizon=3)
+    data.add_game(g, {}, include_sot=True)
+    data.finish()
+    np.testing.assert_array_equal(data.future_mask, data.kind == trainer.EOT)
+    np.testing.assert_allclose(data.future_targets[:6], [
+        [.625, .5, .5, .1], [.525, .5, .6, .3], [.6, 1, 0, 0],
+        [.625, .5, .5, 0], [.625, .5, .5, .3], [.625, .5, .5, .2]], atol=1e-6)
+    assert not data.future_targets[6:].any()
+
+
+def test_future_loss_masks_non_eot_and_uses_global_weights(corpus):
+    args, _, _ = corpus
+    a = trainer.parse_args(args + ["--aux-weight", "0", "--future-aux-weight", ".25"])
+    data = trainer.ValueDataset(TINY, future_horizon=3)
+    data.add_game(game(21), {}, include_sot=True)
+    data.finish()
+    ix = np.arange(len(data))
+    w = np.full(len(data), 2., np.float32)
+    w[0] = 3.5
+    shared = torch.ones(len(data), 4, requires_grad=True)
+
+    def model(batch, *, return_aux, return_rep):
+        assert return_rep and not return_aux
+        return dict(value_logit=torch.zeros(len(ix)), state_rep=shared)
+
+    head = torch.nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(4))
+    data.future_targets[:] = 0
+    loss, bce = trainer.anchor_loss(model, data, ix, torch.device("cpu"), a, w, w.mean(), future_head=head)
+    torch.testing.assert_close(loss, (bce + .25 * .5 * 3.5) / w.sum())
+    loss.backward()
+    assert head.weight.grad.abs().sum() > 0 and shared.grad[0].abs().sum() > 0
+    assert not shared.grad[1:].any()
+
+
+def test_future_training_and_legacy_cache(corpus, tmp_path, monkeypatch):
+    args, games, val = corpus
+    cache = tmp_path / "cache"
+    args += ["--cache-dir", str(cache), "--epochs", "1"]
+    first = games[0]["EotSamples"][0]
+    first["State"]["Tokens"] = []
+    games[0]["EotSamples"] = [deepcopy(first) for _ in range(5)]
+    for i, sample in enumerate(games[0]["EotSamples"]):
+        sample["State"]["Turn"] = i + 1
+        sample["State"]["Dense128"][108] = i / 4
+    write_games(tmp_path / "rollouts/a/data.jsonl", games + val)
+    trainer.main(args + ["--prepare-only"], config=TINY)
+    old = json.loads((cache / "meta.json").read_text())
+    assert "future_aux_horizon" not in old["manifest"]
+    assert not list((cache / old["generation"]).glob("*future*"))
+    with monkeypatch.context() as m:
+        m.setattr(trainer, "parse_datasets", lambda *a, **kw: pytest.fail("legacy cache miss"))
+        a = trainer.parse_args(without_inputs(args) + ["--future-aux-weight", "0", "--progress-sample-weight", "3.5"])
+        train, *_ = trainer.load_datasets(a, TINY)
+        assert not train.future_horizon
+
+    args += ["--future-aux-weight", ".25", "--future-aux-horizon", "3", "--progress-sample-weight", "3.5"]
+    trainer.main(args, config=TINY)
+    a = trainer.parse_args(without_inputs(args))
+    train, _, vocab, _, _ = trainer.load_datasets(a, TINY)
+    assert isinstance(train.future_targets, np.memmap)
+    np.testing.assert_allclose(train.future_targets[:5, 0], [.75, 1., 1., 1., 1.])
+    np.testing.assert_array_equal(train.future_mask, train.kind == trainer.EOT)
+    saved = torch.load(a.out_dir / "last.pt", map_location="cpu", weights_only=True)
+    fresh = auto.AutoStoneNet(len(vocab) + 1, TINY)
+    fresh.load_state_dict(saved["state_dict"], strict=True)
+    worker = wire.InferenceWorker("cpu", False, False)
+    try:
+        assert worker.reload(0, str(a.out_dir / "last.pt")) == vocab
+    finally:
+        worker.close()
+    assert saved["autonet_value_meta"]["progress_active_rows"] > 0
+    assert saved["autonet_value_meta"]["future_aux_horizon"] == 3
+
+
+def test_progress_training_weights(corpus, tmp_path, monkeypatch):
+    args, games, val = corpus
+    for g in games + val:
+        for sample in g["EotSamples"] + g["Turn0Samples"] + g["Steps"]:
+            sample["State"]["Tokens"] = [token("A")]
+    games[0]["EotSamples"][0]["State"]["Dense128"][112] = .5
+    games[1]["Turn0Samples"][0]["State"]["Dense128"][109] = .5
+    write_games(tmp_path / "rollouts/a/data.jsonl", games + val)
+    pairs = [mw_pair(i) for i in (101, 102, 103)]
+    for pair in pairs:
+        for side in ("A", "B"):
+            pair["EotState" + side]["Tokens"] = [token("A")]
+    pairs[0]["EotStateA"]["Dense128"][108] = 1
+    pairs[1]["EotStateB"]["Dense128"][110] = 1
+    for side in ("A", "B"):
+        pairs[2]["EotState" + side]["Dense128"][108] = .5
+    path = tmp_path / "pairs.jsonl"
+    write_games(path, pairs)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps(asdict(TINY)))
+    args += ["--config", str(cfg), "--mw-train-pairs", str(path), "--mw-train-weights", "2",
+             "--epochs", "1", "--batch-size", "8", "--turn0-weight", ".5", "--progress-sample-weight", "3.5"]
+    anchor, multi = trainer.anchor_loss, trainer.multiworld_loss
+    seen = []
+
+    def check_rows(model, data, ix, device, a, w, mean, *rest):
+        np.testing.assert_array_equal(sorted(w), [.5] * 3 + [1.] * 3 + [1.75, 3.5])
+        assert mean == pytest.approx(w.mean())
+        seen.append("rows")
+        return anchor(model, data, ix, device, a, w, mean, *rest)
+
+    def check_pairs(va, vb, pa, pb, a, w):
+        assert sorted(w.tolist()) == [2., 7., 7.]
+        seen.append("pairs")
+        return multi(va, vb, pa, pb, a, w)
+
+    monkeypatch.setattr(trainer, "anchor_loss", check_rows)
+    monkeypatch.setattr(trainer, "multiworld_loss", check_pairs)
+    trainer.main(args)
+    assert seen == ["pairs", "rows"]
+    meta = torch.load(tmp_path / "trained/last.pt", weights_only=True)["autonet_value_meta"]
+    assert meta["progress_active_rows"] == meta["progress_active_pairs"] == 2
+
+
+def test_distill_options(corpus):
+    args, _, _ = corpus
+    base = trainer.parse_args(args)
+    assert base.teacher_ckpts == [] and base.teacher_weights is None
+    assert (base.distill_weight, base.distill_temp, base.mw_distill_weight) == (0., 1., 0.)
+    teachers = ["--teacher-ckpts", "a.pt", "b.pt", "--distill-weight", ".5"]
+    for invalid in (["--teacher-ckpts", "a.pt"], ["--distill-weight", ".1"],
+                    ["--teacher-weights", "1"], ["--config", "x", "--init-ckpt", "y"],
+                    ["--mw-distill-weight", ".5", "--mw-train-pairs", "x", "--config", "y"],
+                    teachers + ["--mw-distill-weight", ".5"], teachers + ["--teacher-weights", "1"],
+                    teachers + ["--teacher-weights", "1", "2", "3"]):
+        with pytest.raises(SystemExit):
+            trainer.parse_args(args + invalid)
+    for bad in ("0", "-1", "nan", "inf"):
+        for flags in (["--teacher-weights", "1", bad], ["--distill-temp", bad]):
+            with pytest.raises(SystemExit):
+                trainer.parse_args(args + teachers + flags)
+    joint = teachers + ["--config", "wide.json", "--mw-train-pairs", "train.jsonl"]
+    for flag in ("--distill-weight", "--mw-distill-weight"):
+        for bad in ("-.01", "1.1", "nan", "inf"):
+            with pytest.raises(SystemExit):
+                trainer.parse_args(args + joint + [flag, bad])
+    parsed = trainer.parse_args(args + joint + ["--mw-distill-weight", "1"])
+    assert parsed.teacher_ckpts == [Path("a.pt"), Path("b.pt")]
+    assert parsed.config == Path("wide.json") and parsed.teacher_weights == [.5, .5]
+    assert trainer.parse_args(args + teachers + ["--teacher-weights", "1e308", "1e308"]).teacher_weights == [.5, .5]
+
+
+@pytest.mark.parametrize("student_roles", [8, 9])
+def test_teacher_ensemble_exact_inputs_and_logits(tmp_path, corpus, monkeypatch, student_roles):
+    args, _, _ = corpus
+    sample = game(21)
+    pair = mw_pair(201)
+    for state_row in (sample["EotSamples"][0]["State"], pair["EotStateA"]):
+        state_row["Tokens"][0]["CompRoles"] = [8]
+        state_row["OppPlayed"] = [dict(Id="PLAY", Count=3)]
+    path, pairs = tmp_path / "anchor.jsonl", tmp_path / "pairs.jsonl"
+    write_games(path, [sample, game(20)])
+    write_games(pairs, [pair])
+    cfg = replace(TINY, comp_role_vocab=student_roles)
+    paths = [tmp_path / "legacy.pt", tmp_path / "new.pt"]
+    a = trainer.parse_args(without_inputs(args) + [
+        "--jsonl-files", str(path), "--teacher-ckpts", *map(str, paths), "--teacher-weights", "1", "3",
+        "--distill-weight", ".4", "--distill-temp", "2", "--mw-distill-weight", ".5",
+        "--config", "student.json", "--mw-train-pairs", str(pairs), "--batch-size", "1", "--mw-batch-size", "1"])
+    train, _, vocab, sem, meta = trainer.load_datasets(a, cfg)
+    mw = trainer.load_mw_pairs([pairs], vocab, cfg, trainer.FORBID)
+    originals = [{k: v.copy() for k, v in data.row(0).items()} for data in (train, mw)]
+    expected, inputs_by_path = [], {}
+    for i, (cards, roles, window, version) in enumerate([
+            (["EVENT", "A", "PLAY", "COMP", "B", "TAG_406", "TAG_394"], 8, 1, 3),
+            (["B", "TAG_394", "EVENT", "TAG_406", "COMP"], 9, 3, 2)]):
+        teacher_vocab = {card: j for j, card in enumerate(cards, 1)}
+        tc = replace(TINY, comp_role_vocab=roles, max_events=window, eot_mask_version=version)
+        model = auto.AutoStoneNet(len(cards) + 1, tc).eval()
+        auto.save_checkpoint(paths[i], model, teacher_vocab)
+        # Independent oracle: encode directly in each teacher's vocabulary.
+        direct = trainer.ValueDataset(tc)
+        direct.add_game(sample, teacher_vocab, include_sot=True)
+        direct.finish()
+        direct_mw = trainer.load_mw_pairs([pairs], teacher_vocab, tc, trainer.FORBID)
+        batches = [direct.batch([j], "cpu") for j in range(len(direct))] + [direct_mw.batch([0], "cpu")]
+        assert batches[0]["tok_comp_roles"][0, 0, 0] == (2 if roles == 8 else 8)
+        assert batches[-1]["ev_lengths"].tolist() == [window, 1]
+        with torch.inference_mode():
+            expected.append([model(batch)["value_logit"].double() for batch in batches])
+        inputs_by_path[paths[i]] = batches
+    loaded, released, calls = [], [], []
+    load = auto.load_checkpoint
+
+    def spy_load(path, device):
+        assert len(released) == len(loaded)
+        model, tv = load(path, device)
+        loaded.append(weakref.ref(model))
+        batches = iter(inputs_by_path[path])
+
+        def check(module, inputs):
+            assert not module.training and torch.is_inference_mode_enabled()
+            assert inputs[0]["dense"].device.type == "cpu"
+            reference = next(batches)
+            assert reference.keys() == inputs[0].keys()
+            for key, tensor in reference.items():
+                torch.testing.assert_close(inputs[0][key], tensor, rtol=0, atol=0, msg=key)
+            calls.append(path)
+
+        model.register_forward_pre_hook(check)
+        return model, tv
+
+    def cleared():
+        assert loaded[-1]() is None
+        released.append(True)
+
+    monkeypatch.setattr(auto, "load_checkpoint", spy_load)
+    monkeypatch.setattr(torch.cuda, "empty_cache", cleared)
+    probs, mw_probs = trainer.precompute_teachers(a, vocab, train, mw, torch.device("cpu"), sem,
+                                                 dict(meta, excluded=set()))
+    assert calls == [p for p in paths for _ in range(len(train) + 1)] and len(released) == 2
+    logits = [torch.cat(parts) for parts in expected]
+    result = torch.sigmoid((.25 * logits[0] + .75 * logits[1]) / 2).float().numpy()
+    np.testing.assert_array_equal(probs, result[:-2])
+    np.testing.assert_array_equal(mw_probs, result[-2:].reshape(1, 2))
+    for data, original in zip((train, mw), originals):
+        for key, values in data.row(0).items():
+            np.testing.assert_array_equal(values, original[key])
+
+
+def test_anchor_only_distillation_and_config_validation(tmp_path, corpus, monkeypatch):
+    args, _, _ = corpus
+    config = tmp_path / "student.json"
+    for bad in ([], {"arch_version": 2}, {"comp_role_vocab": 7}):
+        config.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            trainer.main(args + ["--config", str(config)])
+    path = tmp_path / "teacher.pt"
+    auto.save_checkpoint(path, auto.AutoStoneNet(2, TINY), {"A": 1})
+    calls = []
+    original = trainer.precompute_teachers
+
+    def once(a, vocab, train, pairs, *rest):
+        assert pairs is None
+        probs, mw_probs = original(a, vocab, train, pairs, *rest)
+        assert probs.shape == train.y.shape and mw_probs is None
+        calls.append(len(train))
+        return probs, mw_probs
+
+    monkeypatch.setattr(trainer, "precompute_teachers", once)
+    records = trainer.main(args + ["--teacher-ckpts", str(path), "--distill-weight", "1"], config=TINY)
+    assert len(records) == 2 and calls == [16]
+    meta = torch.load(trainer.parse_args(args).out_dir / "last.pt", map_location="cpu",
+                      weights_only=True)["autonet_value_meta"]
+    assert meta["teacher_weights"] == [1.] and meta["mw_distill_weight"] == 0.
+
+
+def test_joint_fresh_wide_distillation_targets_and_validation(tmp_path, corpus, monkeypatch):
+    args, _, _ = corpus
+    cfg = replace(TINY, d_model=32, ffn_dim=64, comp_role_vocab=9, value_dropout=.17)
+    config_path = tmp_path / "wide.json"
+    config_path.write_text(json.dumps(asdict(cfg)))
+    train_path, val_path = tmp_path / "mw_train.jsonl", tmp_path / "mw_val.jsonl"
+    write_games(train_path, [mw_pair(201), mw_pair(202, .3, .55), mw_pair(203, .1, .9)])
+    write_games(val_path, [mw_pair(101, .6, .3), mw_pair(102, .25, .85)])
+    paths = [tmp_path / "teacher1.pt", tmp_path / "teacher2.pt"]
+    for path, bias in zip(paths, (-3., 1.)):
+        teacher = auto.AutoStoneNet(3, TINY)
+        with torch.no_grad():
+            for param in teacher.parameters():
+                param.zero_()
+            teacher.value_head[-1].bias.fill_(bias)
+        auto.save_checkpoint(path, teacher, {"B": 1, "A": 2})
+    cli = args + ["--config", str(config_path), "--epochs", "1", "--mw-train-pairs", str(train_path),
+                  "--mw-val-pairs", str(val_path), "--mw-batch-size", "2", "--teacher-ckpts", *map(str, paths),
+                  "--teacher-weights", "3", "1", "--distill-weight", ".4", "--distill-temp", "2",
+                  "--mw-distill-weight", ".7"]
+    a = trainer.parse_args(cli)
+    train, val, vocab, _, _ = trainer.load_datasets(a, cfg)
+    mw = trainer.load_mw_pairs([train_path], vocab, cfg, a.forbid_seeds)
+    val_mw = trainer.load_mw_pairs([val_path], vocab, cfg, a.forbid_seeds)
+    prob = torch.sigmoid(torch.tensor(-1.)).item()
+    original_anchor, original_pairs = trainer.anchor_loss, trainer.multiworld_loss
+    original_bce = trainer.F.binary_cross_entropy_with_logits
+    original_metrics = trainer.multiworld_metrics
+    seen = dict(anchor=0, pair=0, val=0, mw_val=0)
+    rng = np.random.default_rng(a.seed)
+    permutation = rng.permutation(len(mw))
+    active = np.flatnonzero(train.kind != trainer.SOT)
+
+    def check_anchor(model, data, ix, *rest):
+        np.testing.assert_array_equal(ix, rng.choice(active, size=a.batch_size, replace=False))
+        np.testing.assert_array_equal(data.y, train.y)
+        np.testing.assert_array_equal(data.hp, train.hp)
+        np.testing.assert_array_equal(data.turns, train.turns)
+        expected = .6 * train.y[ix] + .4 * prob
+
+        def bce(logits, target, **kwargs):
+            assert logits.requires_grad
+            np.testing.assert_allclose(target.numpy(), expected, atol=1e-7)
+            seen["anchor"] += 1
+            return original_bce(logits, target, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(trainer.F, "binary_cross_entropy_with_logits", bce)
+            return original_anchor(model, data, ix, *rest)
+
+    def check_pairs(va, vb, pa, pb, options, sample_weight):
+        start = seen["pair"]
+        ix = permutation[start:start + len(pa)]
+        np.testing.assert_allclose(torch.stack((pa, pb), dim=1).numpy(), .3 * mw.p[ix] + .7 * prob, atol=1e-7)
+        np.testing.assert_array_equal(sample_weight.numpy(), mw.sample_weight[ix])
+        seen["pair"] += len(pa)
+        return original_pairs(va, vb, pa, pb, options, sample_weight)
+
+    def check_validation(logits, target, **kwargs):
+        if not torch.is_grad_enabled() and kwargs.get("reduction") is None:
+            kind = (trainer.EOT, trainer.TURN0)[seen["val"]]
+            np.testing.assert_array_equal(target.numpy(), val.y[val.kind == kind])
+            seen["val"] += 1
+        return original_bce(logits, target, **kwargs)
+
+    def check_mw_validation(va, vb, pa, pb):
+        np.testing.assert_array_equal(torch.stack((pa, pb), dim=1).numpy(), val_mw.p)
+        seen["mw_val"] += 1
+        return original_metrics(va, vb, pa, pb)
+
+    with monkeypatch.context() as m:
+        m.setattr(trainer, "anchor_loss", check_anchor)
+        m.setattr(trainer, "multiworld_loss", check_pairs)
+        m.setattr(trainer.F, "binary_cross_entropy_with_logits", check_validation)
+        m.setattr(trainer, "multiworld_metrics", check_mw_validation)
+        records = trainer.main(cli)
+    assert seen == dict(anchor=2, pair=3, val=2, mw_val=1)
+    assert [rec["epoch"] for rec in records] == [1]
+    assert all(math.isfinite(records[0][key]) for key in ("train_bce", "train_mw_loss", "eot_bce", "mw_pair_mse"))
+    result = a.out_dir / "last.pt"
+    checkpoint, saved_cfg, _, _ = trainer.load_initial_checkpoint(result)
+    assert saved_cfg == cfg
+    meta = checkpoint["autonet_value_meta"]
+    assert meta["stage"] == 1 and meta["init_ckpt"] is None
+    assert {k: meta[k] for k in trainer.DISTILL_FIELDS} == dict(
+        teacher_ckpts=[str(p.resolve()) for p in paths], teacher_weights=[.75, .25],
+        distill_weight=.4, distill_temp=2., mw_distill_weight=.7)
+    # An ordinary follow-up run must not inherit stale distillation settings.
+    out = tmp_path / "plain"
+    trainer.main(args + ["--init-ckpt", str(result), "--out-dir", str(out), "--epochs", "1"])
+    plain = torch.load(out / "last.pt", map_location="cpu", weights_only=True)
+    assert set(trainer.DISTILL_FIELDS).isdisjoint(plain["autonet_value_meta"])
+
+
+@pytest.mark.parametrize("weights", [["1"], ["1", "2", "3"], ["0", "1"], ["1", "-1"],
+                                     ["nan", "1"], ["1", "inf"]])
+def test_mw_train_weights_validation(weights):
+    cli = ["--out-dir", "out", "--init-ckpt", "init.pt", "--mw-train-pairs", "b", "a"]
+    with pytest.raises(SystemExit):
+        trainer.parse_args(cli + ["--mw-train-weights", *weights])
+
+
+def test_mw_train_weights_follow_paths_and_batch_order(tmp_path):
+    first, last = tmp_path / "a.jsonl", tmp_path / "z.jsonl"
+    write_games(first, [mw_pair(201), mw_pair(202, .3, .4), mw_pair(203, .7, .4)])
+    write_games(last, [mw_pair(204, worlds=0), mw_pair(205, .1, .9)])
+    alias = tmp_path / "sub" / ".." / last.name
+    cli = ["--out-dir", str(tmp_path), "--init-ckpt", "init.pt", "--mw-train-pairs",
+           str(last), str(first), str(alias)]
+    assert trainer.parse_args(cli).mw_train_weights is None
+    with pytest.raises(SystemExit):
+        trainer.parse_args(cli + ["--mw-train-weights", "3", ".5", "2"])
+    with pytest.raises(SystemExit):
+        trainer.parse_args(["--cache-dir", "cache", "--out-dir", "out", "--mw-train-weights", "1"])
+    a = trainer.parse_args(cli + ["--mw-train-weights", "3", ".5", "3"])
+    vocab = {"A": 1, "B": 2, "COMP": 3}
+    data = trainer.load_mw_pairs(a.mw_train_pairs, vocab, TINY, trainer.FORBID,
+                                 excluded_seeds={202}, weights=a.mw_train_weights)
+    assert data.sample_weight.dtype == np.float32
+    np.testing.assert_array_equal(data.sample_weight, [.5, .5, 3.])
+    pa, pb, weight = data.batch_targets(np.array([2, 0, 2]), torch.device("cpu"))
+    torch.testing.assert_close(pa, torch.tensor([.1, .8, .1]))
+    torch.testing.assert_close(pb, torch.tensor([.9, .2, .9]))
+    torch.testing.assert_close(weight, torch.tensor([3., .5, 3.]))
+    default = trainer.load_mw_pairs(a.mw_train_pairs, vocab, TINY, trainer.FORBID, excluded_seeds={202})
+    np.testing.assert_array_equal(default.p, data.p)
+    np.testing.assert_array_equal(default.sample_weight, np.ones(3, dtype=np.float32))
+
+
+def test_multiworld_loss_combines_source_and_delta_weights():
+    a = trainer.parse_args(["--cache-dir", "cache", "--out-dir", "out", "--mw-delta-power", ".5"])
+    va = torch.tensor([.2, -1., 2.], requires_grad=True)
+    vb = torch.tensor([-.6, .4, .5], requires_grad=True)
+    pa, pb = torch.tensor([.8, .6, .5]), torch.tensor([.2, .7, .5])
+    per_pair = torch.stack([trainer.multiworld_loss(*[x[i:i+1] for x in (va, vb, pa, pb)], a)
+                            for i in range(3)]).detach()
+    delta = (pa - pb).abs().clamp_min(.02).sqrt()
+    original = trainer.multiworld_loss(va, vb, pa, pb, a)
+    torch.testing.assert_close(original, (per_pair * delta).sum() / delta.sum())
+    torch.testing.assert_close(trainer.multiworld_loss(va, vb, pa, pb, a, torch.ones(3)),
+                               original, rtol=0, atol=0)
+    weights = torch.tensor([.5, 4., 2.])
+    actual = trainer.multiworld_loss(va, vb, pa, pb, a, sample_weight=weights)
+    combined = delta * weights
+    torch.testing.assert_close(actual, (per_pair * combined).sum() / combined.sum())
+    assert not torch.isclose(actual, original)
+    actual.backward()
+    assert torch.isfinite(va.grad).all() and torch.isfinite(vb.grad).all()
 
 
 @pytest.fixture
@@ -788,7 +1326,11 @@ def test_hybrid_policy_cpu(tmp_path, monkeypatch, alpha):
             actual = worker.predict(model, len(vocab), wire_cfg, opcode, rows)
             wire.validate_results(actual, True)
             for i, ((value, logits), (base_value, base_logits)) in enumerate(zip(actual, base_preds, strict=True)):
-                assert value == base_value
+                # Full auxiliary policy uses the ensemble for both outputs, bypassing the base model.
+                if alpha == 1.:
+                    assert value == sum(float(p[i][0]) for p in oracle) / len(oracle)
+                else:
+                    assert value == base_value
                 assert logits.dtype == np.float32 and logits.shape == (len(rows[i]["act_ids"]),)
                 if alpha:
                     expected = (1 - alpha) * logp(base_logits) + alpha * np.mean([logp(p[i][1]) for p in oracle], axis=0)

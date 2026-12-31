@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 from statistics import mean
 import subprocess as sp
@@ -25,16 +26,23 @@ from exp.v62.eval_live import (compact, stats, cross_pair_stats, save, control_r
                                positive, split_servers, primary_filter)
 from exp.v62.gpu_server import (AUTONET_VALUE_BUCKETS, EOT_MASK_MODES, add_autonet_value_args, autonet_alpha,
                                 csv_items, ensemble_weights, ensemble_mask_modes, resolve_autonet_value_routes)
-from exp.v62.v7_manifest import V7_BASELINE, resolve_v7_path, sha256_file
+from exp.v62.process_utils import _stop_process
+from exp.v62.v7_manifest import V7_BASELINE, V71_BASELINE, resolve_v7_path, sha256_file
 
 
 ENGINE = EXP / "bin/fasterstone-sparse-search-1218/Experiment.dll"
+V71_ENGINE = EXP / "bin/Release/net10.0/Experiment.dll"
+FROZEN = ("v7", "v71")
 V7_ENGINE = resolve_v7_path(V7_BASELINE["engine_dll"]["path"])
 V7_SEARCH = dict(SEARCH, **GATE_DEFAULTS, RolloutK=48, GumbelM=20, EvRerankTop=10, EvWorlds=16,
                  QAgg="world2max", QNorm="minmax", EvRerankRollout=True, EotEval="neural",
                  RootDedupePos=True, AntiOptimism=True, EvPriorLambda=.004, EndTurnCompletion=True,
                  DeterministicSearch=True, TwoLayer=False, ReplyMode="none", ChoiceCoverMax=4,
                  EvMaxPerRoot=2, EvKeepPolicyTop=True)
+V71_SEARCH = dict(V7_SEARCH, RolloutK=112, GumbelM=28, EvRerankTop=16, EvWorlds=28,
+                  EvPriorLambda=.002, EvFreshWorlds=True, ReplyMode="ev_reply_crn",
+                  ReplyTop=4, ReplyBlend=.45, ReplyBeta=0., TruncPlies=2, TruncWorlds=12,
+                  TruncRolloutK=3, TruncLethalK=64, TruncMargin=.08)
 EVAL2X_PLAN = ROOT / "v6.2/v6.2.3/value-lab/v3-scale12k/audit_7993000_20261223/queue_plan.json"
 EVAL2X_PATHS = {"TRITON_CACHE_DIR", "PYTHONPATH", "STONE_EVAL2X_NATIVE_ENCODER"}
 # ResolveOpponentSearch inherits these from the learner unless explicitly set.
@@ -50,17 +58,21 @@ reply_beta reply_gate trunc_plies trunc_worlds trunc_rollout_k trunc_temp trunc_
 trunc_margin beam_w beam_boost_w beam_branch beam_top_k""".split())
 
 
+def baseline_for(preset):
+    return {"v7": V7_BASELINE, "v71": V71_BASELINE}[preset]
+
+
 def is_isolated_engine(engine_dll):
     directory = Path(engine_dll).resolve().parent
-    return (directory.name.lower().startswith(("v7-", "v8-")) or
+    return (Path(engine_dll).resolve() == V71_ENGINE.resolve() or re.match(r"v[0-9]+(?:[.][0-9]+)?-", directory.name.lower()) is not None or
             any(part.lower().startswith("goal60-search") for part in directory.parts))
 
 
 def opponent_flags(engine_dll, opp_preset="r5-3722"):
-    if opp_preset == "v7":
+    if opp_preset in FROZEN:
         if not is_isolated_engine(engine_dll):
-            raise ValueError("The v7 opponent requires an isolated engine")
-        return V7_BASELINE["opponent_flags"].copy()
+            raise ValueError(f"The {opp_preset} opponent requires an isolated engine")
+        return baseline_for(opp_preset)["opponent_flags"].copy()
     if not is_isolated_engine(engine_dll):
         return OPP_FLAGS
     return ["opp_reply_mode=none" if flag == "opp_reply_mode=neural" else flag for flag in OPP_FLAGS] + [
@@ -91,7 +103,11 @@ def verify_shard_summary(summary, count, max_shard_errors=0, swap=None, *, opp_p
         raise ValueError(f"Invalid shard game/error count: {summary}")
     if summary.get("include_privileged", 0) != 0 or summary.get("zero_search", False):
         raise ValueError("Privileged or zero-search rollout is forbidden")
-    if opp_preset == "v7":
+    if opp_preset == "v71":
+        valid_cfg = summary["opp_cfg"] == V71_SEARCH
+        draws = summary.get("opp_mull_draws")
+        expected_draws = 64
+    elif opp_preset == "v7":
         valid_cfg = summary["opp_cfg"] == V7_SEARCH
         draws = summary.get("opp_mull_draws")
         expected_draws = 32
@@ -173,12 +189,13 @@ def fingerprint(a, flags, env):
     preset = getattr(a, "opp_preset", "r5-3722")
     pinned = {}
     opp_path = a.opp_ckpt
-    if preset == "v7":
-        for entry in V7_BASELINE["checkpoints"].values():
+    if preset in FROZEN:
+        b = baseline_for(preset)
+        for entry in b["checkpoints"].values():
             if file(resolve_v7_path(entry["path"]))["sha256"] != entry["sha256"]:
-                raise ValueError(f"v7 checkpoint SHA256 mismatch: {entry['path']}")
-        pinned = dict(opp_preset=preset, opp_baseline=V7_BASELINE)
-        opp_path = resolve_v7_path(V7_BASELINE["checkpoints"][V7_BASELINE["ckpt"]]["path"])
+                raise ValueError(f"{preset} checkpoint SHA256 mismatch: {entry['path']}")
+        pinned = dict(opp_preset=preset, opp_baseline=b)
+        opp_path = resolve_v7_path(b["checkpoints"][b["ckpt"]]["path"])
     return dict(ckpt=file(a.ckpt), opp_ckpt=file(opp_path), value_ckpt=file(a.value_ckpt),
                 policy_ensemble=policy, policy_weights=ensemble_weights(policy, a.v62_policy_weights),
                 value_ensemble=values, value_weights=ensemble_weights(values, a.v62_value_weights),
@@ -195,9 +212,16 @@ def fingerprint(a, flags, env):
 def server_command(a, role):
     cmd = [PYTHON, EXP / "v62/gpu_server.py", "--port", "0", "--device", "cuda", "--bf16",
            "--max-batch", str(a.server_max_batch), "--coalesce-ms", str(a.server_coalesce_ms)]
+    if role == "shared":
+        return cmd + model_arguments(a, "learner") + model_arguments(a, "opponent")
+    return cmd + model_arguments(a, role)
+
+
+def model_arguments(a, role):
+    cmd = []
     if role == "opponent":
-        if getattr(a, "opp_preset", "r5-3722") == "v7":
-            b = V7_BASELINE
+        if getattr(a, "opp_preset", "r5-3722") in FROZEN:
+            b = baseline_for(a.opp_preset)
 
             def path(name):
                 return str(resolve_v7_path(b["checkpoints"][name]["path"]).resolve())
@@ -214,12 +238,15 @@ def server_command(a, role):
                 "--v62-policy-ensemble1", members("policy_ensemble"), "--v62-policy-weights1", weights("policy_weights"),
                 "--v62-value-ensemble1", members("value_ensemble"), "--v62-value-weights1", weights("value_weights"),
                 "--v62-value-mask-modes1", ",".join(b["value_mask_modes"]),
-                "--v62-eot-only-value", "--v62-eot-mask-mode1", b["eot_mask_mode"],
+                *(["--v62-eot-only-value"] if b["eot_only_value"] else []), "--v62-eot-mask-mode1", b["eot_mask_mode"],
                 "--v62-aux-autonet-ckpt1", members("aux_autonet"),
                 "--v62-aux-autonet-alpha1", str(b["aux_autonet_alpha"]), "--v62-aux-autonet-turn01",
                 "--v62-aux-autonet-policy-ckpt1", members("aux_autonet_policy"),
                 "--v62-aux-autonet-policy-alpha1", str(b["aux_autonet_policy_alpha"]),
                 "--policy-logit-scale1", str(b["policy_logit_scale"]),
+                *(["--v62-aux-autonet-turn0-ckpt1", members("aux_autonet"),
+                   "--v62-aux-autonet-turn0-alpha1", str(b["aux_autonet_turn0_alpha"])]
+                  if "aux_autonet_turn0_alpha" in b else []),
             ]
         return cmd + ["--legacy-ckpt1", a.opp_ckpt.resolve()]
     cmd += ["--v62-ckpt0", a.ckpt.resolve(), "--policy-logit-scale0", str(a.policy_logit_scale),
@@ -286,9 +313,7 @@ def server(a, role, index, env):
                     control_rpc(port, "shutdown")
                     proc.wait(timeout=10)
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+                _stop_process(proc)
 
 
 def rollout(a, flags, ports, first, count, swap):
@@ -299,11 +324,12 @@ def rollout(a, flags, ports, first, count, swap):
                f"workers={a.workers}", f"decks={resolve_decks_file(a.decks_file)}",
                f"model=gpu:127.0.0.1:{ports[0]}/0", f"opp_model=gpu:127.0.0.1:{ports[1]}/1",
                f"out={out}", "temp=0", "record=0", f"swap_decks={int(swap)}", *flags, *opponent_flags(a.engine_dll, preset)]
-        if preset == "v7":
+        if preset in FROZEN:
             cmd.append("report_full_opp_cfg=1")
         if a.primary_decks != "all":
             cmd.append(f"primary_decks={a.primary_decks}")
-        run = sp.run(cmd, cwd=EXP, capture_output=True, env=dict(os.environ, DOTNET_gcServer="0"))
+        run = sp.run(cmd, cwd=EXP, capture_output=True,
+                     env=dict(os.environ, DOTNET_gcServer="0", AUTOSTONE_EXACT_CACHE=str(int(getattr(a, "exact_client_cache", False)))))
         lines = [line for line in run.stdout.splitlines() if line.lstrip().startswith(b"{")]
         if run.returncode or not lines:
             raise RuntimeError((run.stdout + run.stderr)[-4000:].decode(errors="replace"))
@@ -376,7 +402,7 @@ def load_comparison(directory, max_errors=0, matchup=None):
             job = (first, count, meta.get("swap_decks", False))
             identity = {k: v for k, v in meta.items() if k not in (
                 "first", "count", "start", "end", "rollout_summary", "sha256", "rows", "swap_decks", "record")}
-            if matchup is not None and (matchup.get("opp_preset") == "v7" or meta.get("opp_is_v62", False) or
+            if matchup is not None and (matchup.get("opp_preset") in FROZEN or meta.get("opp_is_v62", False) or
                     (meta.get("opp_ckpt") and Path(meta["opp_ckpt"]).resolve() != Path(matchup["opp_ckpt"]["path"]))):
                 raise ValueError(f"Comparison opponent checkpoint mismatch: {path}")
         if reference is not None and reference != identity:
@@ -464,7 +490,7 @@ def report(result):
 
     s, cross = result["stats"], result["cross_stats"]
     matchup = result["matchup"]
-    k, m = (48, 20) if matchup.get("opp_preset") == "v7" else (16, 12)
+    k, m = {"v7": (48, 20), "v71": (112, 28)}.get(matchup.get("opp_preset"), (16, 12))
     lines = ["# Goal60 paired evaluation", "", f"Learner: `{matchup['ckpt']['path']}`",
              f"Opponent: `{matchup['opp_ckpt']['path']}` (K={k}, M={m}, exact_lethal=1)", "",
              f"Games: {s['games']}; win rate (draws count half): **{fmt(s['overall'], 100)}%**; "
@@ -518,9 +544,15 @@ def evaluate(a):
     refs = {str(path.resolve()): load_comparison(path, a.max_shard_errors, matchup) for path in a.compare_dir}
     if pending:
         with ExitStack() as stack:
-            learners, opponents = split_servers(a.split_model_servers)
-            ports = [[stack.enter_context(server(a, role, i, env)) for i in range(n)]
-                     for role, n in (("learner", learners), ("opponent", opponents))]
+            capacity = min(a.local_slots, len(pending))
+            if a.shared_model_servers:
+                shared = [stack.enter_context(server(a, "shared", i, env))
+                          for i in range(min(capacity, a.shared_model_servers))]
+                ports = [shared, shared]
+            else:
+                learners, opponents = split_servers(a.split_model_servers)
+                ports = [[stack.enter_context(server(a, role, i, env)) for i in range(min(capacity, n))]
+                         for role, n in (("learner", learners), ("opponent", opponents))]
             active = defaultdict(int)
             lock = Lock()
 
@@ -570,7 +602,10 @@ def evaluate(a):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--ckpt", type=Path, required=True)
+    learner = parser.add_mutually_exclusive_group(required=True)
+    learner.add_argument("--ckpt", type=Path)
+    learner.add_argument("--legacy-ckpt", type=Path)
+    parser.add_argument("--legacy-value-ckpt")
     parser.add_argument("--out-dir", type=Path, required=True)
     value = parser.add_mutually_exclusive_group()
     value.add_argument("--value-ckpt", type=Path)
@@ -578,18 +613,18 @@ def parse_args(argv=None):
     for key in ("policy-ensemble", "policy-weights", "value-weights", "value-mask-modes0", "mulligan-ckpt"):
         parser.add_argument("--v62-" + key)
     parser.add_argument("--v62-aux-autonet-ckpt")
-    parser.add_argument("--v62-aux-autonet-alpha", type=float, default=0.5)
-    parser.add_argument("--v62-aux-autonet-turn0", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--v62-aux-autonet-alpha", type=float)
+    parser.add_argument("--v62-aux-autonet-turn0", action=argparse.BooleanOptionalAction)
     add_autonet_value_args(parser)
     parser.add_argument("--v62-aux-autonet-policy-ckpt")
-    parser.add_argument("--v62-aux-autonet-policy-alpha", type=float, default=0.0)
-    parser.add_argument("--v62-eot-only-value", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--v62-eot-mask-mode0", choices=EOT_MASK_MODES, default="legacy")
-    parser.add_argument("--policy-logit-scale", type=float, default=0.0)
+    parser.add_argument("--v62-aux-autonet-policy-alpha", type=float)
+    parser.add_argument("--v62-eot-only-value", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--v62-eot-mask-mode0", choices=EOT_MASK_MODES)
+    parser.add_argument("--policy-logit-scale", type=float)
     parser.add_argument("--learner-flag", action="append", default=[])
     parser.add_argument("--engine-dll", type=Path)
     parser.add_argument("--opp-ckpt", type=Path)
-    parser.add_argument("--opp-preset", choices=("r5-3722", "v7"), default="r5-3722")
+    parser.add_argument("--opp-preset", choices=("r5-3722", "v7", "v71"), default="r5-3722")
     parser.add_argument("--first", type=int, default=7120000)
     parser.add_argument("--seeds", type=positive, default=153)
     parser.add_argument("--decks-file", default="standard-decks-legend18.json")
@@ -599,21 +634,45 @@ def parse_args(argv=None):
     parser.add_argument("--local-slots", type=positive, default=16)
     parser.add_argument("--shard-seeds", type=positive, default=2)
     parser.add_argument("--server-max-batch", type=positive, default=128)
-    parser.add_argument("--server-coalesce-ms", type=float, default=0.5)
-    parser.add_argument("--split-model-servers", default="2:2")
+    parser.add_argument("--server-coalesce-ms", type=float, help="Default: 0 for a single game worker, 0.5 otherwise")
+    parser.add_argument("--exact-client-cache", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--compact-graphs", action=argparse.BooleanOptionalAction,
+                        help="Bound graph retention and share eval2x workspace (on for new runs; inherit on resume)")
+    servers = parser.add_mutually_exclusive_group()
+    servers.add_argument("--split-model-servers", default="2:2")
+    servers.add_argument("--shared-model-servers", type=positive)
     parser.add_argument("--max-shard-errors", type=int, default=0)
     parser.add_argument("--eval2x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--compare-dir", action="append", type=Path, default=[])
     a = parser.parse_args(argv)
-    if a.opp_preset == "v7" and a.opp_ckpt is not None:
-        parser.error("--opp-ckpt cannot override the pinned v7 ensemble")
-    a.engine_dll = a.engine_dll or (V7_ENGINE if a.opp_preset == "v7" else ENGINE)
-    a.opp_ckpt = (resolve_v7_path(V7_BASELINE["checkpoints"][V7_BASELINE["ckpt"]]["path"])
-                  if a.opp_preset == "v7" else a.opp_ckpt or LEGACY)
+    if a.server_coalesce_ms is None:
+        # AutoRun.Play blocks on every inference. There is no second producer to wait for at 1:1.
+        a.server_coalesce_ms = 0.0 if a.local_slots == a.workers == 1 else 0.5
+    if a.legacy_ckpt is not None:
+        for key, value in vars(a).items():
+            if value is not None and (key.startswith("v62_") or key in ("value_ckpt", "policy_logit_scale")):
+                parser.error(f"--{key.replace('_', '-')} cannot be used with --legacy-ckpt")
+    elif a.legacy_value_ckpt is not None:
+        parser.error("--legacy-value-ckpt requires --legacy-ckpt")
+    elif a.shared_model_servers:
+        parser.error("--shared-model-servers requires --legacy-ckpt")
+    # Apply V62 defaults only after checking for explicitly supplied options.
+    for key, default in dict(v62_aux_autonet_alpha=0.5, v62_aux_autonet_turn0=False,
+                             v62_aux_autonet_policy_alpha=0.0, v62_eot_only_value=False,
+                             v62_eot_mask_mode0="legacy", policy_logit_scale=0.0).items():
+        if getattr(a, key) is None:
+            setattr(a, key, default)
+    if a.opp_preset in FROZEN and a.opp_ckpt is not None:
+        parser.error("--opp-ckpt cannot override a pinned ensemble")
+    a.engine_dll = a.engine_dll or {"v7": V7_ENGINE, "v71": V71_ENGINE}.get(a.opp_preset, ENGINE)
+    b = baseline_for(a.opp_preset) if a.opp_preset in FROZEN else None
+    a.opp_ckpt = (resolve_v7_path(b["checkpoints"][b["ckpt"]]["path"])
+                  if b else a.opp_ckpt or LEGACY)
     try:
         opponent_flags(a.engine_dll, a.opp_preset)
         merge_learner_flags(a.learner_flag, isolated_engine=is_isolated_engine(a.engine_dll))
         split_servers(a.split_model_servers)
+        csv_items(a.legacy_value_ckpt)
         ensemble_weights(csv_items(a.v62_policy_ensemble), a.v62_policy_weights)
         values = csv_items(a.v62_value_ensemble)
         ensemble_weights(values, a.v62_value_weights)

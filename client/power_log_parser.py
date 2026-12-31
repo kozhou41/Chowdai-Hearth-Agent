@@ -107,7 +107,8 @@ SPELL_SCHOOLS = {name: i for i, name in enumerate(
     ("ARCANE", "FIRE", "FROST", "NATURE", "HOLY", "SHADOW", "FEL"), 1)}
 PROGRESS_TAGS = frozenset({"HERALD_PROGRESS", "4327", "HERALD_PROFILE", "4534", "IMBUE", "3626",
                            "CORPSES_SPENT_THIS_GAME", "2639", "4717"})
-PROGRESS_FIELDS = ("CthunUsedAbilities", "CthunDiscount", "HeraldProgress", "HeraldProfile", "Imbue",
+RAFAAM_MINIONS = frozenset(f"TIME_005t{i}" for i in range(1, 10))
+PROGRESS_FIELDS = ("CthunUsedAbilities", "CthunDiscount", "PlayedRafaams", "HeraldProgress", "HeraldProfile", "Imbue",
                    "CorpsesSpent", "HeroPortal", "SpellSchools", "DrSummons", "DeadMinions")
 
 ARRIVAL_LOCKS = {"BE_EVENT_100e": "MINION", "BE_EVENT_101e": "SPELL"}
@@ -261,6 +262,8 @@ class PowerLogTracker:
         self.cthun_used_abilities: dict[int, set[str]] = {1: set(), 2: set()}
         self.cthun_discount: dict[int, int] = {1: 0, 2: 0}
         self._cthun_attack_discounts = Counter()
+        self._cthun_discount_entities: dict[int, set[int]] = {1: set(), 2: set()}
+        self._lash_triggers: dict[int, tuple[int, bool]] = {}
         self._cthun_attack = None
         self.spell_schools: dict[int, set[int]] = {1: set(), 2: set()}
         self._spell_casts = {}
@@ -453,8 +456,26 @@ class PowerLogTracker:
             self.cthun_discount[pid] = discount
             self.dirty = True
 
+    def _observe_lash(self, pid=0, eid=0):
+        depth = next((d for d in reversed(self._lash_triggers)
+                      if not pid or self._lash_triggers[d][0] == pid), None)
+        if depth is not None:
+            pid, counted = self._lash_triggers[depth]
+            self._lash_triggers[depth] = (pid, True)
+        elif not eid or pid not in (1, 2):
+            return
+        if eid:
+            if eid in self._cthun_discount_entities[pid]:
+                return
+            self._cthun_discount_entities[pid].add(eid)
+        # A choice/cast can precede the enchantment, or replace it in partial logs.
+        if depth is None or not counted:
+            self._cthun_attack_discounts[pid] += 1
+            self._record_cthun_discount(pid, self._cthun_attack_discounts[pid])
+
     def _record_cthun_cast(self, pid, card):
         self._record_cthun_abilities(pid, (card,))
+        self._observe_lash(pid)
         if self._cthun_attack is not None and self._cthun_attack[1] == pid:
             self._cthun_attack = None  # Nested block and entity lines can describe the same cast.
             self._cthun_attack_discounts[pid] += 1
@@ -464,6 +485,11 @@ class PowerLogTracker:
         pid = entity.itag("CONTROLLER") or ref_player
         zone = (ref_zone if not tag else "") or entity.tag("ZONE") or ref_zone
         card = entity.card_id or ref_card
+        if card == "BE_771e" and entity.id:
+            self._observe_lash(pid, entity.id)
+        elif not tag and card in CTHUN_ABILITIES and self._lash_triggers:
+            # Some captures only contain the creation of the four choice cards.
+            self._observe_lash(pid)
         if zone == "PLAY":
             entity.was_on_board = True
             if not entity.play_entry_controller:
@@ -513,6 +539,8 @@ class PowerLogTracker:
         progress_card = src_fields.get("cardId") or src.card_id
         if block == "ATTACK" and progress_card in CTHUN_ATTACK_SOURCES and source_player in (1, 2):
             self._cthun_attack = (self.block_depth, source_player)
+        if block == "TRIGGER" and progress_card == "BE_771" and source_player in (1, 2):
+            self._lash_triggers[self.block_depth] = (source_player, False)
         if block in ("PLAY", "POWER", "TRIGGER", "ACTION") and progress_card in CTHUN_ABILITIES:
             self._record_cthun_cast(source_player, progress_card)
         if block == "PLAY" and progress_card == "CAP_805" and self._slime_em_block is None:
@@ -651,6 +679,7 @@ class PowerLogTracker:
         action = self._active_action_block
         if self._slime_em_block is not None and self._slime_em_block["depth"] == self.block_depth:
             self._finish_slime_em_block()
+        self._lash_triggers.pop(self.block_depth, None)
         if self._cthun_attack is not None and self._cthun_attack[0] == self.block_depth:
             self._cthun_attack = None
         cast = self._spell_casts.pop(self.block_depth, None)
@@ -1072,6 +1101,7 @@ class PowerLogTracker:
                     elif tag == "POWERED_UP" and e.card_id == "BE_559" and e.itag("CONTROLLER") == self.local_player_id and _to_int(val) == 1:
                         self.own_gained_armor_this_turn = True
                 if tag in ("ZONE", "CONTROLLER", "DAMAGE", "ARMOR", "RESOURCES_USED", "RESOURCES", "TEMP_RESOURCES", "CURRENT_PLAYER", "STEP", "EXHAUSTED", "NUM_ATTACKS_THIS_TURN", "ATK", "HEALTH", "COST", "QUEST_PROGRESS", "LOCATION_ACTION_COOLDOWN", "DURABILITY", "DIVINE_SHIELD", "TAUNT", "FROZEN", "DORMANT", "TAG_SCRIPT_DATA_NUM_1", "451", "TAG_SCRIPT_DATA_ENT_1", "LITERALLY_UNPLAYABLE",
+                           "SCORE_VALUE_1", "SCORE_VALUE_2", "452", "DORMANT_AWAKEN_CONDITION_ENCHANT", "1512",
                            "CANT_PLAY", "UNPLAYABLE_VISUALS", "CANT_ATTACK", "PREPARE", "PREPARING",
                            "PREPARED", "TRADEABLE", "DECK_ACTION_COST", "ATTACHED", "NUM_TURNS_IN_PLAY",
                            "ATTACKABLE_BY_RUSH", "JUST_PLAYED", "POWERED_UP",
@@ -1195,11 +1225,12 @@ class PowerLogTracker:
         ms = RE_CHOICE_SRC.match(body)
         if ms:
             src_raw = ms.group(1)
-            source_id = RE_BRACKET_ID.search(src_raw)
-            if source_id:
-                self.pending_choice["source_entity_id"] = int(source_id.group(1))
+            self.pending_choice["source_entity_id"] = self._resolve_entity_ref(src_raw)
+            source = self.entities.get(self.pending_choice["source_entity_id"])
+            if source and source.card_id:
+                self.pending_choice["source_card_id"] = normalize_card_id(source.card_id)
             mcid = re.search(r"cardId=(\S+)", src_raw)
-            if mcid:
+            if mcid and not self.pending_choice["source_card_id"]:
                 self.pending_choice["source_card_id"] = normalize_card_id(mcid.group(1))
             return None
         me = RE_CHOICE_ENT.match(body)
@@ -1217,6 +1248,8 @@ class PowerLogTracker:
         if not cid and card:
             cid = normalize_card_id(card.group(1))
             entity.card_id = cid
+        if cid in CTHUN_ABILITIES and self._lash_triggers:
+            self._observe_lash(entity.itag("CONTROLLER"))
         if self.pending_choice["type"] == "MULLIGAN":
             choice = self.pending_choice
             player = re.search(r"\bplayer=(\d+)\b", ref)
@@ -1292,9 +1325,15 @@ class PowerLogTracker:
             if (not other.card_id or other.tag("CARDTYPE") != "ENCHANTMENT"
                     or other.tag("ZONE") != "PLAY" or other.itag("ATTACHED") != entity.id):
                 continue
-            if other.card_id not in {"JAIL_850e", "JAIL_997e3"} and other.itag("DORMANT") != 1:
+            if not (other.card_id in {"JAIL_850e", "JAIL_997e3"} or other.itag("DORMANT") == 1
+                    or other.itag("DORMANT_AWAKEN_CONDITION_ENCHANT") == 1 or other.itag("1512") == 1):
                 continue
-            timer = max(other.itag("TAG_SCRIPT_DATA_NUM_1"), other.itag("451"), other.itag("DORMANT"))
+            total = max(other.itag("SCORE_VALUE_1"), other.itag("451"))
+            elapsed = max(other.itag("SCORE_VALUE_2"), other.itag("452"))
+            if total > 0:
+                timer = max(0, total - elapsed)
+            else:
+                timer = max(other.itag("TAG_SCRIPT_DATA_NUM_1"), other.itag("DORMANT"))
             turns = max(turns, timer)
         return turns
 
@@ -1339,8 +1378,8 @@ class PowerLogTracker:
         player = self.entities.get(self.players.get(pid))
         if player is None or not player.tag("RESOURCES"):
             return None
-        return (player.itag("RESOURCES") + player.itag("TEMP_RESOURCES")
-                - player.itag("RESOURCES_USED") - player.itag("OVERLOAD_LOCKED"))
+        # RESOURCES_USED already includes the crystals locked by overload.
+        return player.itag("RESOURCES") + player.itag("TEMP_RESOURCES") - player.itag("RESOURCES_USED")
 
     def _play_blocked_by_other_option(self, entity, errors, targets):
         pid = entity.itag("CONTROLLER") or self.local_player_id or 1
@@ -1434,6 +1473,7 @@ class PowerLogTracker:
         req = self.build_advise_request()
         req["type"] = "choose"
         req["choiceSource"] = self.pending_choice.get("source_card_id", "")
+        req["choiceSourceEntityId"] = self.pending_choice.get("source_entity_id") or 0
         req["choiceType"] = self.pending_choice.get("type", "GENERAL")
         req["choiceEffect"] = self.pending_choice.get("effect_card_id", "")
         opts = []
@@ -1922,6 +1962,8 @@ class PowerLogTracker:
         return {
             "CthunUsedAbilities": sorted(self.cthun_used_abilities[pid]),
             "CthunDiscount": self.cthun_discount[pid],
+            "PlayedRafaams": sorted({cid for (player_id, _), plays in self.played_cards_by_turn.items()
+                                     if player_id == pid for _, cid in plays if cid in RAFAAM_MINIONS}),
             "HeraldProgress": player.itag("HERALD_PROGRESS", player.itag("4327")),
             "HeraldProfile": player.itag("HERALD_PROFILE", player.itag("4534")),
             "Imbue": player.itag("IMBUE", player.itag("3626")),
@@ -2164,12 +2206,12 @@ class PowerLogTracker:
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["exhausted"],
                    min(2, m["numTurnsInPlay"]), m["attacksThisTurn"],
                    m.get("oldGodActivationsThisTurn", 0), tuple(m.get("usedAbilities", ())),
-                   m["frozen"], m["cantAttack"], m["dormant"], m["cooldown"],
+                   m["frozen"], m["cantAttack"], m["dormant"], m["dormantTurns"], m["cooldown"],
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
                    m["assembleFirstHalfDbfId"], m["assembleSecondHalfDbfId"],
                    tuple(m.get("enchantments", ()))) for m in req["ownBoard"]),
             tuple((m["cardId"], m["attack"], m["health"] - m["damage"], m["taunt"], m["divineShield"],
-                   m["stealth"], m["dormant"], m["cantAttack"],
+                   m["stealth"], m["dormant"], m["dormantTurns"], m["cantAttack"],
                    m["playedByOpponentLastTurn"], m["modularPart1"], m["modularPart2"],
                    m["assembleFirstHalfDbfId"], m["assembleSecondHalfDbfId"],
                    tuple(m.get("enchantments", ()))) for m in req["enemyBoard"]),

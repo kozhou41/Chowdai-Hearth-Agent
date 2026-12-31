@@ -1,4 +1,4 @@
-"""AutoStone V8 model, trajectory data, and training entry point."""
+"""AutoStone v7.1 model, trajectory data, and training entry point."""
 
 import argparse
 from collections import defaultdict, deque
@@ -84,7 +84,7 @@ class AutoConfig:
             raise ValueError(f"eot_mask_version {self.eot_mask_version} requires mask_eot_dead_features")
         if self.history_mode not in HISTORY_MODES:
             raise ValueError(f"Unsupported history_mode: {self.history_mode}")
-        if self.arch_version not in (1, 2, 3):
+        if self.arch_version not in (1, 2, 3, 4):
             raise ValueError(f"Unsupported AutoStone architecture version: {self.arch_version}")
         if self.delta_arch not in (1, 2):
             raise ValueError(f"Unsupported delta_arch: {self.delta_arch}")
@@ -248,7 +248,7 @@ class AutoStoneNet(nn.Module):
             semantic = torch.as_tensor(semantic)
             if semantic.ndim != 2 or semantic.shape[0] != vocab_size:
                 raise ValueError("Card text embedding matrix does not match vocabulary")
-        if c.arch_version == 3:
+        if c.arch_version >= 3:
             self.register_buffer("sem_emb", torch.zeros(vocab_size, c.sem_dim))
             self.sem_proj = nn.Linear(c.sem_dim, e)
             self.sem_norm = nn.LayerNorm(e)
@@ -2099,7 +2099,101 @@ def grouped_advantages(games, group_k):
     return result, deviations
 
 
-def turn_gae(steps, baselines, final_reward, lam_turn, pbrs_coef):
+def progress_pbrs_weight(args, iteration):
+    coef = float(getattr(args, "progress_pbrs_coef", 0.0))
+    zero_iter = int(getattr(args, "progress_pbrs_zero_iter", 0))
+    if coef <= 0.0:
+        return 0.0
+    if zero_iter <= 0:
+        return coef
+    if iteration >= zero_iter or zero_iter == 1:
+        return 0.0
+    return coef * (zero_iter - iteration) / (zero_iter - 1)
+
+
+PORTAL_PROGRESS = {"TIME_020t2": 0., "TIME_020t3": .25, "TIME_020t4": .5, "TIME_020t5": .75}
+NZOTH_PAYOFFS = ("BE_017", "BE_703")
+OWN_CARD_ZONES = (1, 2, 3, 4)  # Worker hand/board are 3/4; accept 1/2 card observations too.
+PROGRESS_TOKEN_NAMES = ("GLOBAL_CTHUN_PROGRESS", "GLOBAL_RAFAAM_PROGRESS",
+                        "GLOBAL_PENDING_QUEST_REWARD", "GLOBAL_COMPLETED_RITUALS",
+                        *PORTAL_PROGRESS, "TIME_020")
+
+
+def public_progress_components(state, has_nzoth_payoff=False, *, opponent=False):
+    """Return weighted milestones, active quests and public payoff evidence for one observation."""
+    def fraction(value):
+        return min(1.0, max(0.0, float(value)))
+
+    dense = state.get("Dense128", ())
+    side = int(opponent)
+
+    def counter(index):
+        return fraction(dense[index + side]) if len(dense) > index + side else 0.
+
+    cthun, herald, imbue = counter(108), counter(110), counter(112)
+    rafaam = broxigar = rituals = pool = 0.
+    quests = {}
+    if not opponent:
+        pool = counter(114)
+        for card in state.get("OwnDeck", ()) or ():
+            if card.get("Count", 1) <= 0:
+                continue
+            card_id = card.get("Id")
+            broxigar = max(broxigar, PORTAL_PROGRESS.get(card_id, 0.))
+            has_nzoth_payoff |= card_id in NZOTH_PAYOFFS
+    for tok in state.get("Tokens", ()) or ():
+        zone, card_id = tok.get("Zone"), tok.get("CardId") or ""
+        if not opponent and zone in OWN_CARD_ZONES:
+            has_nzoth_payoff |= card_id in NZOTH_PAYOFFS
+            if card_id == "TIME_020":
+                broxigar = 1.
+            else:
+                broxigar = max(broxigar, PORTAL_PROGRESS.get(card_id, 0.))
+        if zone != 6 + side:
+            continue
+        if not opponent:
+            broxigar = max(broxigar, PORTAL_PROGRESS.get(card_id, 0.))
+        attrs = tok.get("Attrs") or ()
+        if len(attrs) <= 8:
+            continue
+        value = fraction(attrs[8])
+        if card_id == "GLOBAL_CTHUN_PROGRESS":
+            cthun = max(cthun, value)
+        elif card_id == "GLOBAL_RAFAAM_PROGRESS":
+            rafaam = max(rafaam, value)
+        elif card_id == "GLOBAL_COMPLETED_RITUALS":
+            rituals = max(rituals, fraction(float(attrs[8]) * 3))
+        elif card_id == "GLOBAL_NZOTH_DR_POOL":
+            pool = max(pool, value)
+        elif card_id != "GLOBAL_PENDING_QUEST_REWARD" and float(attrs[2]) > .5:
+            quests[card_id] = max(quests.get(card_id, 0.), value)
+
+    return (cthun, rafaam, broxigar, .5 * herald, .5 * imbue,
+            .5 * pool if has_nzoth_payoff else 0., .4 * rituals), quests, has_nzoth_payoff
+
+
+def trajectory_progress_potentials(steps):
+    """Accumulate public progress for one chronological game/seat trajectory."""
+    phis = np.zeros(len(steps), dtype=np.float32)
+    peaks = ()
+    has_nzoth_payoff = False
+    quest_progress = {}
+    for i, step in enumerate(steps):
+        state = step.get("State") or {}
+        components, active_quests, has_nzoth_payoff = public_progress_components(state, has_nzoth_payoff)
+        peaks = tuple(map(max, peaks, components)) if peaks else components
+        # A missing observation is not evidence that an active quest completed.
+        if step.get("State") is not None:
+            for qid in quest_progress:
+                quest_progress[qid] = max(quest_progress[qid], active_quests.get(qid, 1.0))
+            for qid, value in active_quests.items():
+                quest_progress.setdefault(qid, value)
+        phis[i] = sum(peaks) + sum(quest_progress.values())
+    return phis
+
+
+def turn_gae(steps, baselines, final_reward, lam_turn, pbrs_coef, progress_pbrs_coef=0.0,
+             progress_pbrs_gamma=1.0):
     rewards = np.zeros(len(steps), dtype=np.float32)
     rewards[-1] = final_reward
     boundaries = [step["Actions"][step["ChosenIdx"]]["ActionType"] == END_TURN for step in steps]
@@ -2112,6 +2206,14 @@ def turn_gae(steps, baselines, final_reward, lam_turn, pbrs_coef):
                 rewards[i] += pbrs_coef * (new_potential - potential)
                 potential = new_potential
         rewards[-1] -= pbrs_coef * potential
+    if progress_pbrs_coef:
+        # Keep intermediate differences and terminal cancellation above float32 precision.
+        rewards = rewards.astype(np.float64)
+        phis = trajectory_progress_potentials(steps).astype(np.float64)
+        for i in range(len(steps) - 1):
+            rewards[i] += progress_pbrs_coef * (progress_pbrs_gamma * phis[i + 1] - phis[i])
+        # The absorbing terminal state has zero potential.
+        rewards[-1] -= progress_pbrs_coef * phis[-1]
     next_value = running = 0.0
     advantages = np.zeros_like(rewards)
     for i in reversed(range(len(steps))):
@@ -2139,7 +2241,8 @@ def apply_eot_td_targets(fair, games, eot_rows, old_values, args):
     fair[rows] = fair.new_tensor(eot_targets).clamp(0, 1)
 
 
-def prepare_online_targets(games, targets, args, group_adv, private_values, rollout_value_logits=None):
+def prepare_online_targets(games, targets, args, group_adv, private_values, rollout_value_logits=None,
+                           *, fresh_values=None, progress_pbrs_coef=0.0):
     is_exit = getattr(args, "mode", "grpo") == "exit"
     fair = targets["outcome"].clone()
     policy = np.zeros(len(fair), dtype=np.float32)
@@ -2151,17 +2254,21 @@ def prepare_online_targets(games, targets, args, group_adv, private_values, roll
         game = games[game_index]
         rows, steps = zip(*entries)
         reward = outcome(game, seat)
-        base = np.array([0.5 if step.get("OldValueProb") is None else step["OldValueProb"]
-                         for step in steps], dtype=np.float32)
+        if fresh_values is None:
+            base = np.array([0.5 if step.get("OldValueProb") is None else step["OldValueProb"]
+                             for step in steps], dtype=np.float32)
+        else:
+            base = np.array([fresh_values[row] for row in rows], dtype=np.float32)
         baseline = np.array([private_values.get(row, value) for row, value in zip(rows, base)], dtype=np.float32)
-        unshaped = turn_gae(steps, base, reward, args.lam_turn, 0.0) + base
+        unshaped = turn_gae(steps, base, reward, args.lam_turn, 0.0, progress_pbrs_coef=0.0) + base
         fair[list(rows)] = torch.as_tensor((1 - args.td_weight) * reward + args.td_weight * unshaped,
                                          device=args.device).clamp(0, 1)
         recorded = [i for i, step in enumerate(steps) if step.get("OldLogProb") is not None]
         if recorded and not is_exit:
             paired_adv = group_adv[game_index] if seat == game["Seat"] else -group_adv[game_index]
             shaped = turn_gae(
-                steps, baseline, reward, args.lam_turn, args.pbrs_coef)
+                steps, baseline, reward, args.lam_turn, args.pbrs_coef,
+                progress_pbrs_coef=progress_pbrs_coef, progress_pbrs_gamma=getattr(args, "progress_pbrs_gamma", 1.0))
             policy[[rows[i] for i in recorded]] = paired_adv + args.gae_weight * shaped[recorded]
     if is_exit and rollout_value_logits is not None and targets["eot_rows"]:
         old_values = rollout_value_logits.detach().float().sigmoid().tolist()
@@ -2362,7 +2469,8 @@ def reverse_policy_kl(logp, anchor_logp, mask):
 
 
 def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, group_adv, kl_weight,
-                  bc_weight, expert_game, *, prior_keys=None, prior_models=None, init_policy=None):
+                  bc_weight, expert_game, *, prior_keys=None, prior_models=None, init_policy=None,
+                  progress_pbrs_coef=0.0):
     privileged = model.priv_critic is not None and args.omniscient_critic is not False
     inputs, targets = trajectory_batch(group, vocab, args.device, args, privileged=privileged, config=model.config)
     batch = inputs[0]
@@ -2453,7 +2561,7 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
     private_values = (dict(zip(private_rows.tolist(), private[private_rows].sigmoid().tolist()))
                       if private is not None else {})
     fair_target, advantage = prepare_online_targets(group, targets, args, group_adv, private_values,
-                                                    rollout.get("value_logit"))
+                                                    rollout.get("value_logit"), progress_pbrs_coef=progress_pbrs_coef)
 
     def selected_log_probs(logits):
         logits = logits[rows]
@@ -3925,6 +4033,7 @@ def train_online(args):
                 group["lr"] = lr
             games, results, elapsed = collect_online(args, iteration, port, pool, rng)
             kl_weight = bc_anchor_weight(args, iteration, fraction)
+            prog_pbrs = progress_pbrs_weight(args, iteration)
             bc_weight = schedule(args.bc_aux_weight, 0, fraction)
             rollout_policy = None
             if is_exit or args.kl_self_weight or (model.priv_critic is not None and args.omniscient_critic is not False):
@@ -3941,19 +4050,25 @@ def train_online(args):
                                          val_games, vocab, args,
                                          init_policy=init_policy)
             adv, deviations = grouped_advantages(update_games, args.group_k if not is_exit else 1)
-            ids = list(range(len(update_games)))
-            rng.shuffle(ids)
-            updates = []
-            for indices in batches(ids, args.batch_games):
-                expert_game = rng.choice(expert) if bc_weight else None
-                updates.extend(online_update(model, anchor, rollout_policy, optimizer, [update_games[i] for i in indices],
-                                             vocab, args, adv[indices], kl_weight, bc_weight, expert_game,
-                                             init_policy=init_policy))
+            stats = {}
+            if v2:
+                updates, stats = ppo_v2_iteration(model, anchor, rollout_policy, optimizer, games, vocab, args,
+                                                  adv, kl_weight, bc_weight, expert, rng, progress_pbrs_coef=prog_pbrs)
+            else:
+                ids = list(range(len(update_games)))
+                rng.shuffle(ids)
+                updates = []
+                for indices in batches(ids, args.batch_games):
+                    expert_game = rng.choice(expert) if bc_weight else None
+                    updates.extend(online_update(model, anchor, rollout_policy, optimizer, [update_games[i] for i in indices],
+                                                 vocab, args, adv[indices], kl_weight, bc_weight, expert_game,
+                                                 init_policy=init_policy, progress_pbrs_coef=prog_pbrs))
             if not sum(u["policy_steps"] for u in updates):
                 raise RuntimeError("No eligible online policy steps in this iteration")
             metrics = {key: float(np.mean([u[key] for u in updates])) for key in updates[0]}
             metrics.update(iteration=iteration, games=len(games), games_per_sec=len(games) / elapsed, lr=lr,
                            kl_bc_weight=kl_weight, kl_self_weight=args.kl_self_weight,
+                           progress_pbrs_coef=prog_pbrs,
                            group_reward_std=float(np.mean(deviations)) if deviations else 0.0,
                            paired_groups=len(deviations))
             if is_exit:
@@ -4173,6 +4288,12 @@ def main():
         online.add_argument("--eot-vf-weight", type=float, default=2.5 if is_exit else 1.0)
         online.add_argument("--pbrs-coef", type=float, default=0.0)
         online.add_argument("--pbrs-unistone")
+        online.add_argument("--progress-pbrs-coef", type=float, default=0.0,
+                            help="Initial weight for public progress shaping of policy advantages")
+        online.add_argument("--progress-pbrs-zero-iter", type=int, default=0,
+                            help="Iteration when linear progress shaping decay reaches zero (0 keeps it constant)")
+        online.add_argument("--progress-pbrs-gamma", type=float, default=1.0,
+                            help="Discount for the next progress potential in (0, 1]")
         online.add_argument("--anchor-mode", choices=("decay", "self", "bc"), default="decay" if is_exit else "bc")
         online.add_argument("--kl-self-weight", type=float, default=0.02 if is_exit else 0.0)
         online.add_argument("--kl-bc-start", type=float, default=0.01 if is_exit else 0.02)
@@ -4392,6 +4513,12 @@ def main():
             parser.error("Invalid temperature, lambda, or TD weight")
         if args.pbrs_coef and not args.pbrs_unistone:
             parser.error("--pbrs-coef requires --pbrs-unistone")
+        if not math.isfinite(args.progress_pbrs_coef) or args.progress_pbrs_coef < 0:
+            parser.error("--progress-pbrs-coef must be finite and nonnegative")
+        if args.progress_pbrs_zero_iter < 0:
+            parser.error("--progress-pbrs-zero-iter must be nonnegative")
+        if not math.isfinite(args.progress_pbrs_gamma) or not 0 < args.progress_pbrs_gamma <= 1:
+            parser.error("--progress-pbrs-gamma must be finite and in (0, 1]")
         if args.bc_aux_weight < 0 or (args.bc_aux_weight and not args.bc_aux_dirs):
             parser.error("A positive --bc-aux-weight requires --bc-aux-dirs")
     torch.set_num_threads(2)

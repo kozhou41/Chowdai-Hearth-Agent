@@ -3,9 +3,11 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using SabberStoneCore.Conditions;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
+using SabberStoneCore.Model.Entities;
 using SabberStoneCore.Tasks;
 using SabberStoneCore.Tasks.SimpleTasks;
 using SabberStoneCore.Triggers;
@@ -13,7 +15,7 @@ using SabberStoneCore.Triggers;
 namespace SabberStoneCore.Loader
 {
     /// <summary>Pinned tag-4533 identities; only separately audited recipes enter executable pools.</summary>
-    public static class AssembleCatalog
+    public static partial class AssembleCatalog
     {
         // 37.0.0.254477 enUS, export SHA256 754a2f91f01122226cf7ab90c1fe7cd7bb4ce029cad4eab61b4e7b9262c5e7e6.
         public static readonly IReadOnlyDictionary<string, (int DbfId, string Text)> Entries =
@@ -342,8 +344,9 @@ namespace SabberStoneCore.Loader
                 ["YOP_034"] = (61972, "[x]At the end of your turn,&\ndeal 10 damage to a\nrandom enemy minion."),
             });
 
-        // Each payload is a complete non-targeted recipe; its trigger can be exchanged independently.
-        // shortcut: remaining catalog entries need audited split recipes before admission.
+        // Standard exclusions: CORE_BAR_551 and CORE_OG_330 have no installed power;
+        // CATA_300/488 require Colossal appendages; BE_994/TLC_606 require a selected
+        // target; FIR_927/952 have a suspended Discover before the split.
         private static readonly HashSet<string> Executable = new HashSet<string>(StringComparer.Ordinal) {
             "CORE_EX1_559",
             "CORE_LOOT_413",
@@ -398,6 +401,44 @@ namespace SabberStoneCore.Loader
             "CATA_469",
             "JAIL_440",
             "CORE_RLK_657",
+            "CORE_GVG_114",
+            "TLC_480",
+            "MEND_045",
+            "CATA_EVENT_000",
+            "BE_996",
+            "CORE_CFM_781",
+            "CORE_BOT_256",
+            "EDR_485",
+            "BE_008", "BE_270", "BE_734", "BE_749", "BE_997", "CORE_CATA_004", "JAIL_379",
+            "BE_150", "BE_152", "BE_204", "BE_256", "BE_264", "BE_337",
+            "BE_349", "BE_550", "BE_552", "BE_701", "BE_723", "BE_873",
+            "BE_900", "BE_998", "BE_999", "CAP_003", "CAP_005", "CATA_130",
+            "CATA_305", "CATA_464", "CATA_474", "CATA_478", "CATA_483", "CATA_484",
+            "CATA_487", "CATA_528", "CATA_556", "CATA_723", "CORE_BAR_313", "CORE_BAR_878",
+            "CORE_BT_321", "CORE_BT_351", "CORE_BT_416", "CORE_BT_480", "CORE_BT_493", "CORE_BT_510",
+            "CORE_CATA_001", "CORE_CFM_790", "CORE_DRG_024", "CORE_DRG_256", "CORE_EDR_001", "CORE_EDR_003",
+            "CORE_EX1_131", "CORE_EX1_310", "CORE_EX1_323", "CORE_GVG_059", "CORE_KAR_061", "CORE_KAR_069",
+            "CORE_LOE_039", "CORE_LOOT_368", "CORE_NEW1_020", "CORE_NEW1_021", "CORE_NX2_028", "CORE_OG_031",
+            "CORE_ONY_022", "CORE_REV_308", "CORE_RLK_066", "CORE_RLK_083", "CORE_RLK_121", "CORE_RLK_814",
+            "CORE_SCH_713", "CORE_SW_047", "CORE_SW_072", "CORE_TRL_900", "CORE_TTN_843", "CORE_TTN_866",
+            "CORE_ULD_133", "CORE_UNG_912", "CORE_WON_096", "CORE_WW_329", "CORE_YOD_026", "CORE_YOP_034",
+            "DINO_130", "DINO_132", "DINO_138", "DINO_404", "DINO_416", "DINO_421",
+            "DINO_431", "DINO_434", "EDR_014", "EDR_031", "EDR_102", "EDR_230",
+            "EDR_253", "EDR_457", "EDR_462", "EDR_464", "EDR_470", "EDR_471",
+            "EDR_530", "EDR_540", "EDR_780", "EDR_841", "EDR_847", "EDR_853",
+            "END_004", "END_008", "END_013", "END_015", "END_019", "END_021",
+            "END_026", "FIR_778", "FIR_901", "FIR_902", "FIR_904", "FIR_913",
+            "FIR_924", "FIR_953", "FIR_955", "FIR_956", "FIR_960", "FIR_961",
+            "JAIL_123", "JAIL_328", "JAIL_380", "JAIL_435", "JAIL_446", "JAIL_450",
+            "JAIL_457", "JAIL_462", "JAIL_718", "JAIL_730", "JAIL_733", "JAIL_872",
+            "JAIL_878", "JAIL_883", "JAIL_912", "MEND_301", "MEND_800", "MEND_801",
+            "MEND_803", "TIME_013", "TIME_019", "TIME_021", "TIME_035", "TIME_037",
+            "TIME_040", "TIME_049", "TIME_052", "TIME_059", "TIME_062", "TIME_213",
+            "TIME_444", "TIME_601", "TIME_603", "TIME_605", "TIME_613", "TIME_871",
+            "TIME_872", "TLC_220", "TLC_226", "TLC_232", "TLC_256", "TLC_257",
+            "TLC_427", "TLC_429", "TLC_443", "TLC_450", "TLC_461", "TLC_469",
+            "TLC_478", "TLC_479", "TLC_522", "TLC_623", "TLC_630", "TLC_814",
+            "TLC_822", "TLC_833", "TLC_840", "TLC_903", "TLC_EVENT_402",
         };
 
         private static readonly Dictionary<string, string[]> Halves =
@@ -424,32 +465,54 @@ namespace SabberStoneCore.Loader
             Regex.Replace(text ?? "", @"<[^>]*>|\[x\]|_", " "), @"\s+", " ").Trim();
 
         public static bool Supports(Card card) => card != null && card.Implemented && Executable.Contains(card.Id)
-            && Entries.TryGetValue(card.Id, out var entry) && entry.DbfId == card.AssetId && Payload(card) != null;
+            && Entries.TryGetValue(card.Id, out var entry) && entry.DbfId == card.AssetId;
 
         private static string Header(Card card) => NormalizedHalf(card, true);
         public static bool HasBattlecry(Card card) => Header(card).Contains("Battlecry");
         public static bool HasDeathrattle(Card card) => Header(card).Contains("Deathrattle");
         public static bool HasOwnerEnd(Card card) => Header(card).Contains("At the end of your turn,");
 
-        internal static ISimpleTask Payload(Card card) => HasBattlecry(card) ? card.Power?.PowerTask
-            : HasDeathrattle(card) ? card.Power?.DeathrattleTask : card.Power?.Trigger?.SingleTask;
+        // Resolve printed definitions even when the offered card is itself a composition.
+        internal static ISimpleTask Payload(Card card)
+        {
+            if (SplitRecipes.TryGetValue(card.Id, out var split)) return split;
+            var summon = Actions.AssembleRules.SummonCallback(card);
+            if (summon != null) return new CustomTask(summon);
+            var power = card.Power;
+            if (HasDeathrattle(card)) return power?.DeathrattleTask;
+            return power?.PowerTask ?? power?.ComboTask ?? power?.Trigger?.SingleTask;
+        }
 
         internal static Power ComposePower(Card top, Card bottom)
         {
-            var summon = Actions.AssembleRules.SummonCallback(bottom);
-            var payload = summon != null ? new CustomTask(summon)
-                : Payload(bottom) ?? throw new ArgumentException("Missing split payload.");
+            top = Cards.FromAssetId(top.AssetId);
+            bottom = Cards.FromAssetId(bottom.AssetId);
+            var payload = Payload(bottom) ?? throw new ArgumentException("Missing split payload: " + bottom.Id);
             var power = new Power();
-            if (HasBattlecry(top)) power.PowerTask = payload;
-            if (HasDeathrattle(top)) power.DeathrattleTask = payload;
-            if (top.Power.Trigger != null)
+            if (top.Id == "CORE_CATA_001" || top.Id == "END_004") power.Aura = top.Power.Aura;
+            if (HasBattlecry(top) || Header(top).Contains("Outcast") || Header(top).Contains("Kindred"))
+                power.PowerTask = Gated(top.Id, payload);
+            if (HasDeathrattle(top)) power.DeathrattleTask = Gated(top.Id, payload, death: true);
+            if (Header(top).Contains("Combo")) power.ComboTask = payload;
+            if (top.Id == "BE_873" || top.Id == "TLC_232")
+                power.Trigger = new Trigger(TriggerType.TURN_START) { RemoveAfterTriggered = true, SingleTask = payload };
+            else if (top.Id != "BE_734" && top.Power?.Trigger != null)
             {
                 var trigger = top.Power.Trigger;
                 power.Trigger = new Trigger(trigger.Type) {
                     TriggerSource = trigger.TriggerSource, TriggerActivation = trigger.TriggerActivation,
-                    Condition = trigger.Condition, EitherTurn = trigger.EitherTurn,
+                    Condition = trigger.Condition,
+                    OwnerCondition = top.Id is "CORE_SW_047" or "MEND_801"
+                        ? SelfCondition.IsNotSilenced
+                        : trigger.OwnerCondition,
+                    EitherTurn = trigger.EitherTurn,
                     FastExecution = trigger.FastExecution, RemoveAfterTriggered = trigger.RemoveAfterTriggered,
-                    OrderDeathByPlay = trigger.OrderDeathByPlay, SingleTask = payload
+                    OrderDeathByPlay = trigger.OrderDeathByPlay,
+                    DormantHelperAfterCounteredPlay = trigger.DormantHelperAfterCounteredPlay,
+                    SingleTask = top.Id == "TIME_213" ? trigger.SingleTask
+                        : top.Id is "CORE_SW_047" or "MEND_801"
+                            ? ComplexTask.Conditional(SelfCondition.IsNotSilenced, Gated(top.Id, payload))
+                            : Gated(top.Id, payload)
                 };
             }
             return power;

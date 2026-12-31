@@ -35,11 +35,18 @@ namespace SabberStoneCore.Model.Snapshots
             var seen = new HashSet<object>(ReferenceEquality.Instance);
             foreach (Card card in Cards.All.OrderBy(c => c.Id, StringComparer.Ordinal))
                 Visit(card, "card/" + card.Id + "/v1", seen);
+            // Append lookup-only recipes after printed cards to preserve existing callback keys.
+            foreach (Card card in CardSets.Client.Sets.LivePastMinionCatalog.Definitions)
+                Visit(card, "card/" + card.Id + "/v1", seen);
             foreach (var recipe in Actions.AssembleRules.SummonRecipes)
             {
                 _keys.Add(recipe.Run, recipe.Key);
                 _definitions.Add(recipe.Key, recipe.Run);
             }
+            foreach (var header in Loader.AssembleCatalog.Headers)
+                Visit(header.Value, "assemble/header/" + header.Key + "/v1", seen);
+            foreach (var recipe in Loader.AssembleCatalog.SplitRecipes)
+                Visit(recipe.Value, "assemble/split/" + recipe.Key + "/v1", seen);
             // Bus entries persist their ordinal beside these recipes; callback targets are graph
             // references, so restored subscription owners and trigger/aura owners stay identical.
             Handler<TriggerManager.TriggerHandler>("trigger/process/v1", typeof(Trigger), "Process");

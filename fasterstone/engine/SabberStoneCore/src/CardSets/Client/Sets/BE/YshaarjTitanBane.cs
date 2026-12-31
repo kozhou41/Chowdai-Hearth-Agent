@@ -22,12 +22,12 @@ namespace SabberStoneCore.CardSets.Client.Sets
         private static int Paid(IPlayable s) {
             var q = s.Game.HistoryFacts.Query;
             var plays = q.Plays().Where(f => f.ControllerId == s.Controller.Id && f.CardType == CardType.MINION).Select(f => f.PlayId).ToHashSet();
-            return q.Payments().Where(f => f.ControllerId == s.Controller.Id && plays.Contains(f.RelatedPlayId)).Sum(f => f.Mana);
+            var paid = q.Payments().Where(f => f.ControllerId == s.Controller.Id && plays.Contains(f.RelatedPlayId)).ToArray();
+            // Only mana spent before this card counts: 21 spent + its own 9 is not enough.
+            int own = s.Zone == s.Controller.HandZone || s.Zone == s.Controller.DeckZone ? 0 : paid.LastOrDefault(f => f.EntityId == s.Id)?.Mana ?? 0;
+            return paid.Sum(f => f.Mana) - own;
         }
-        private static bool Ready(IPlayable s) {
-            var quote = CostRules.Quote(s.Controller,s);
-            return Paid(s) + (s.Zone == s.Controller.HandZone && quote.Kind == CostPaymentKind.Mana ? quote.Amount : 0) >= 30;
-        }
+        private static bool Ready(IPlayable s) => Paid(s) >= 30;
         private static int Remaining(IPlayable s) => Math.Max(0,30-Paid(s));
         [StandardCard("BE_784",DbfId)]
         internal static void Configure(Card card) {
@@ -45,8 +45,11 @@ namespace SabberStoneCore.CardSets.Client.Sets
                 OldGodRules.Power((g,c,s,t,stack) => {
                     var body = (Minion)s;
                     var adjacent = body.GetAdjacentMinions().Where(m => !m.IsDead).ToArray();
+                    // Sum in long before capping the gain. Health buffs increase maximum Health without healing damage.
+                    int addAtk = DamageArithmetic.Cap(Math.Min(adjacent.Sum(m => (long)m.AttackDamage), int.MaxValue - body.AttackDamage));
+                    int addHp = DamageArithmetic.Cap(Math.Min(adjacent.Sum(m => (long)m.Health), (long)int.MaxValue - body.BaseHealth));
                     Generic.AddEnchantmentBlock(g,Cards.FromId("BE_784t2e"),g.IdEntityDic[stack.Number2],body,
-                        adjacent.Sum(m => m.AttackDamage),adjacent.Sum(m => m.Health));
+                        addAtk,addHp);
                 })),
             OldGodRules.Branch("engine/old-god/yshaarj/spawn/v1",2,
                 OldGodRules.Power((g,c,s,t,stack) => {

@@ -134,6 +134,7 @@ def add_mixed_options(parser):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--v62", action="store_true", help="Serve a V62 checkpoint or ensemble")
     mode.add_argument("--v7", action="store_true", help="Serve the frozen S8 V62 + AutoStoneNet ensemble")
+    mode.add_argument("--v71", "--v7.1", action="store_true", help="Serve the frozen v7.1 ensemble")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--raw-heads", type=int)
     for option in ("policy-ensemble", "policy-weights", "value-ensemble", "value-weights",
@@ -162,15 +163,15 @@ def main(argv=None):
     parser.add_argument("--label", default="HearthPilot")
     parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--rollout-k", type=int, default=16)
-    parser.add_argument("--gumbel-m", type=int, default=8)
+    parser.add_argument("--rollout-k", type=int)
+    parser.add_argument("--gumbel-m", type=int)
     parser.add_argument("--lethal-k", type=int, default=64)
     parser.add_argument("--q-agg", default="world2max")
     parser.add_argument("--eot-eval")
     parser.add_argument("--q-norm", default="minmax")
     parser.add_argument("--delta-v-beta", type=float, default=0.0)
     parser.add_argument("--lethal-ms", type=int, default=15)
-    parser.add_argument("--mull-draws", type=int, default=16)
+    parser.add_argument("--mull-draws", type=int)
     parser.add_argument("--two-layer", type=int, default=None)
     parser.add_argument("--root-dedupe-pos", type=int, default=None)
     parser.add_argument("--anti-optimism", type=int, default=None)
@@ -181,24 +182,39 @@ def main(argv=None):
     parser.add_argument("--ev-worlds", type=int, default=None)
     parser.add_argument("--ev-rerank-rollout", type=int, choices=(0, 1), default=None)
     parser.add_argument("--end-turn-completion", type=int, choices=(0, 1), default=None)
+    for key in ("ev-max-per-root", "reply-top", "trunc-plies", "trunc-worlds", "trunc-rollout-k", "trunc-lethal-k"):
+        parser.add_argument("--" + key, type=int)
+    for key in ("ev-keep-policy-top", "ev-fresh-worlds"):
+        parser.add_argument("--" + key, type=int, choices=(0, 1))
+    for key in ("reply-blend", "reply-beta", "trunc-margin", "trunc-temp"):
+        parser.add_argument("--" + key, type=float)
+    parser.add_argument("--reply-mode", choices=("none", "ev_reply_crn", "ev_reply_own_sot", "trunc_crn", "neural"))
     parser.add_argument("--deck-plans", type=str, default="")
     add_mixed_options(parser)
     args = parser.parse_args(argv)
-    if args.v7:
+    defaults = dict(rollout_k=16, gumbel_m=8, mull_draws=16)
+    if args.v7 or args.v71:
         if args.ckpt is not None:
-            parser.error("--v7 selects its own frozen checkpoints; omit --ckpt")
-        from v62.v7_manifest import V7_BASELINE, frozen_v7_slot
+            parser.error("Frozen presets select their own checkpoints; omit --ckpt")
+        from v62 import v7_manifest as manifest
+
+        baseline = manifest.V71_BASELINE if args.v71 else manifest.V7_BASELINE
+        if args.v71:
+            defaults.update(baseline["live_advisor_defaults"])
 
         try:
-            args.ckpt, options = frozen_v7_slot()
+            args.ckpt, options = manifest.frozen_v71_slot() if args.v71 else manifest.frozen_v7_slot()
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         vars(args).update(options)
-        args.v62_eot_only_value = V7_BASELINE["eot_only_value"]
+        args.v62_eot_only_value = baseline["eot_only_value"]
+    for key, default in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, default)
     # The legacy bridge defaults to AutoStone's delta head, which V62 does not have.
-    args.eot_eval = args.eot_eval or ("neural" if args.v62 or args.v7 else "delta")
+    args.eot_eval = args.eot_eval or ("neural" if args.v62 or args.v7 or args.v71 else "delta")
     if args.ckpt is None and not (args.v62 and args.v62_policy_ensemble0):
-        parser.error("--ckpt, --v7 or a --v62 policy ensemble is required")
+        parser.error("--ckpt, --v7, --v71 or a --v62 policy ensemble is required")
     ckpt = args.ckpt.resolve() if args.ckpt else None
     dll = args.worker.resolve()
     deck_plans = (exp_dir / args.deck_plans).resolve() if args.deck_plans else None
@@ -220,7 +236,7 @@ def main(argv=None):
     if device == "cpu":
         torch.set_num_threads(1)
     bf16 = device == "cuda" if args.bf16 is None else args.bf16
-    mixed = args.v62 or args.v7
+    mixed = args.v62 or args.v7 or args.v71
     if mixed:
         from v62.gpu_server import MixedAutoServer, MixedWorker
 
@@ -255,7 +271,10 @@ def main(argv=None):
                 command = [dotnet, str(dll), "autostone-advisor-serve", f"model=gpu:127.0.0.1:{port}/0",
                            f"decks={args.decks.resolve()}", *(f"{key}={getattr(args, key)}" for key in settings)]
                 optional_settings = ("two_layer", "root_dedupe_pos", "anti_optimism", "exact_lethal",
-                                     "ev_prior_lambda", "ev_rerank_top", "ev_worlds", "ev_rerank_rollout", "end_turn_completion")
+                                     "ev_prior_lambda", "ev_rerank_top", "ev_worlds", "ev_rerank_rollout", "end_turn_completion",
+                                     "ev_max_per_root", "ev_keep_policy_top", "ev_fresh_worlds", "reply_mode",
+                                     "trunc_plies", "trunc_worlds", "reply_top", "trunc_rollout_k", "trunc_lethal_k",
+                                     "reply_blend", "reply_beta", "trunc_margin", "trunc_temp")
                 for key in optional_settings:
                     value = getattr(args, key)
                     if value is not None:

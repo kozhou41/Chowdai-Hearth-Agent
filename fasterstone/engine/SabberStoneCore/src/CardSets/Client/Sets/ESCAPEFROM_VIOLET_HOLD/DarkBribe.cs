@@ -34,14 +34,7 @@ namespace SabberStoneCore.CardSets.Client.Sets
                         if (t.AppliedEnchantments != null)
                             foreach (var enchantment in t.AppliedEnchantments.ToArray())
                                 enchantment.RebindController(c.Opponent);
-                        if (t.ChooseOnePlayables != null)
-                            foreach (var option in t.ChooseOnePlayables)
-                            {
-                                option.Zone?.Remove(option);
-                                option.Controller = c.Opponent;
-                                option[GameTag.CONTROLLER] = c.Opponent.PlayerId;
-                                c.Opponent.SetasideZone.Add(option);
-                            }
+                        SwapRules.SyncOptions(t);
                         Generic.AddHandPhase(c.Opponent, t);
                         QuestRules.SettleHandCountChanges(c);
                         QuestRules.SettleHandCountChanges(c.Opponent);

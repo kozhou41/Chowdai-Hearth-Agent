@@ -146,6 +146,8 @@ internal static class Experiment
             return TurnValueExperiment.MullTest(args[1..]);
         if (args.FirstOrDefault() == "mulligan-sampling-verify")
             return TurnValueExperiment.MulliganSamplingVerify();
+        if (args.FirstOrDefault() == "live-shadow-audit")
+            return TurnValueExperiment.LiveShadowAudit();
         if (args.FirstOrDefault() == "advisor-serve")
             return TurnValueExperiment.AdvisorServe(args[1..]);
         if (args.FirstOrDefault() == "autostone-advisor-serve")
